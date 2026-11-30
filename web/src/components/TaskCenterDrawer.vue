@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { CheckCircle2, CircleAlert, Loader2, RotateCcw, X } from "lucide-vue-next";
 import { t } from "../lib/i18n";
 import { api, type ActivityRun, type ActivityToday } from "../api";
@@ -52,6 +52,22 @@ const TABS = computed(() => [
   { value: "receipt", label: t("tasks.tabReceipt") },
   { value: "history", label: t("tasks.tabHistory") },
 ]);
+
+const panel = ref<HTMLElement | null>(null);
+
+/**
+ * 抽屉之外的地方都算关闭区域：顶栏菜单、侧栏、页面空白都走这里。
+ * 用捕获阶段的 click 而不是遮罩上的 click.self —— 顶栏 z-index 比遮罩高，
+ * 点菜单时事件根本到不了遮罩；但抽屉本身仍在，页面不会误触。
+ */
+function onDocumentClick(event: MouseEvent): void {
+  const target = event.target;
+  if (target instanceof Node && panel.value?.contains(target)) return;
+  taskDrawerOpen.value = false;
+}
+
+onMounted(() => window.addEventListener("click", onDocumentClick, true));
+onBeforeUnmount(() => window.removeEventListener("click", onDocumentClick, true));
 
 const runs = ref<ActivityRun[]>([]);
 const today = ref<ActivityToday | null>(null);
@@ -116,6 +132,7 @@ watch(taskDrawerTab, (tab) => {
       @click.self="taskDrawerOpen = false"
     >
       <aside
+        ref="panel"
         class="absolute inset-y-0 right-0 flex w-full max-w-[480px] flex-col border-l border-line bg-surface shadow-2xl"
       >
         <header class="flex items-start gap-2 border-b border-line-soft px-4 py-3">

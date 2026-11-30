@@ -15,6 +15,7 @@
 const { app, BrowserWindow, Menu, Tray, shell, dialog, ipcMain, globalShortcut, nativeImage, nativeTheme, session, Notification, screen } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const { spawn, spawnSync } = require('child_process');
+const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -23,6 +24,8 @@ const net = require('net');
 const BACKEND_HOST = '127.0.0.1';
 const BACKEND_PORT = 57910;
 const APP_URL = `http://${BACKEND_HOST}:${BACKEND_PORT}/`;
+//: 桌面端一次性密钥 Header：后端见到同名环境变量后，只放行带这个头的请求。
+const DESKTOP_HEADER = 'X-Chaierww-Desktop';
 /** 帮助 → 关于 里「打开个人主站」的目标；换域名只改这里。 */
 const PERSONAL_SITE = 'https://www.chaierss.fun/';
 
@@ -106,6 +109,8 @@ app.on('child-process-gone', (_event, details) => {
 
 // 后端是否由本进程拉起（用于退出时决定要不要一并回收）。
 let backendProcess = null;
+/** 每次启动生成的桌面访问密钥；开发模式默认空，避免挡住 Vite/浏览器调试。 */
+let desktopToken = '';
 /** 自动重启预算：10 分钟内最多 3 次，避免后端持续崩溃时无限拉起。 */
 const RESTART_WINDOW_MS = 10 * 60 * 1000;
 const RESTART_LIMIT = 3;
@@ -214,6 +219,33 @@ function devPython() {
   return 'python';
 }
 
+/**
+ * 桌面端独占密钥。
+ *
+ * 打包后强制开启：后端只接受带 `X-Chaierww-Desktop` 的请求，本机浏览器
+ * 直接打开 57910 会 403，不能再顺手套用网页版。开发模式默认关闭，方便
+ * `npm run dev` + 浏览器调试；需要验证时用 `CHAIERWW_DESKTOP_ONLY=1`。
+ */
+function desktopAccessToken() {
+  if (desktopToken) return desktopToken;
+  const forced = process.env.CHAIERWW_DESKTOP_ONLY === '1';
+  if (!app.isPackaged && !forced) return '';
+  desktopToken = crypto.randomBytes(32).toString('hex');
+  return desktopToken;
+}
+
+/** 给所有发往本地后端的请求注入桌面 Header；浏览器无法设置这个头。 */
+function installDesktopRequestHeader() {
+  if (!desktopToken) return;
+  session.defaultSession.webRequest.onBeforeSendHeaders(
+    { urls: [`http://${BACKEND_HOST}:${BACKEND_PORT}/*`] },
+    (details, callback) => {
+      details.requestHeaders[DESKTOP_HEADER] = desktopToken;
+      callback({ requestHeaders: details.requestHeaders });
+    }
+  );
+}
+
 function startBackend() {
   const webui = webuiDir();
   const env = {
@@ -224,6 +256,13 @@ function startBackend() {
     // 导致重装时提示「chaierww 无法关闭」。
     CHAIERWW_PARENT_PID: String(process.pid),
   };
+
+  const token = desktopAccessToken();
+  if (token) {
+    env.CHAIERWW_DESKTOP_TOKEN = token;
+    // 桌面端的安全边界不跟随外部环境的调试开关。
+    env.CHAIERWW_API_GUARD = '1';
+  }
 
   const exe = backendExecutable();
   const docs = docsDir();
@@ -1606,6 +1645,7 @@ app.whenReady().then(async () => {
   // 与旧 assets，界面会和安装包里的产物对不上。
   await clearCacheOnUpgrade();
 
+  installDesktopRequestHeader();
   createWindow();
   createTray();
   loadUpdatePrefs(); // 必须在 setupAutoUpdater 之前：那里要读 autoCheck 决定是否定时检查

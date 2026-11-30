@@ -230,6 +230,9 @@ Grouped by the four things you actually use, keeping only the hardest bullets in
   AES-256-GCM on Linux (derived from machine-id + uid, not root-proof); logs are always redacted
 - The local API has a same-origin guard by default: same-origin browser cookies pass, external scripts use
   `~/.chaierww/api-token`, and any non-loopback `Host` / `Origin` is rejected ([details](docs/README.md))
+- When launched by the desktop shell, a per-launch secret is injected through a dedicated header, so opening
+  `127.0.0.1:57910` in a normal browser returns 403; the web UI stays available only when the backend is started
+  standalone with `python -m chaierww.main`
 - Config and database writes are atomic: temp file + fsync + rename, and corrupt JSON is quarantined with evidence
   instead of silently overwritten
 - All data lives in `~/.chaierww` (override with `CHAIERWW_HOME`); copying that directory migrates the whole install
@@ -292,7 +295,8 @@ and the client process name (no `.exe`). Linux AES **protects against ciphertext
 local root** — see [SECURITY.md](SECURITY.md).
 
 **CentOS 7 users**: the packaged build will not run. Either `pip install -e .` and run
-`python -m chaierww.main` on the machine, then open `http://127.0.0.1:57910` in a browser, or build it
+`python -m chaierww.main` on the machine (a standalone start keeps the web UI open), then open
+`http://127.0.0.1:57910` in a browser, or build it
 yourself on that machine (PyInstaller cannot cross-compile). Full steps are in [docs/LINUX.md](docs/LINUX.md).
 
 macOS is not ported: the backend has no Keychain implementation. The Electron shell, tray and build

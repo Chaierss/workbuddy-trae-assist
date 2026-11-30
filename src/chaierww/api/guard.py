@@ -2,11 +2,14 @@
 
 威胁模型（详见 `SECURITY.md`）：
 - 拦截**浏览器跨站**请求、DNS 重绑定、以及没有本机会话的直接调用；
+- 桌面端启动时额外要求一次性 Header：Electron 生成密钥并注入到自己的
+  请求里，本机浏览器直接打开 `127.0.0.1` 会 403，不能顺手套用网页版；
+- 独立用 `python -m chaierww.main` 启动时没有桌面密钥，网页版照常可用；
 - **不**拦截同一用户下的本机进程 —— 能读 `~/.chaierww/api-token` 的进程
   本来就能读整个数据目录，鉴权在这里只负责把「不需要授权的网页」挡在外面。
 
-浏览器/桌面端通过同源 Cookie 自动放行，用户不需要登录；外部脚本用
-`~/.chaierww/api-token` 的 Bearer 令牌调用。
+桌面端内部通过同源 Cookie 自动放行，用户不需要登录；外部脚本用
+`~/.chaierww/api-token` 的 Bearer 令牌调用（桌面端运行时仍可用）。
 """
 
 from __future__ import annotations
@@ -30,6 +33,8 @@ logger = logging.getLogger("chaierww")
 TOKEN_COOKIE = "chaierww_api"
 CLIENT_HEADER = "X-Chaierww-Client"
 CLIENT_VALUE = "web"
+#: 桌面端启动密钥 Header：由 Electron 主进程注入，浏览器无法伪造。
+DESKTOP_HEADER = "X-Chaierww-Desktop"
 #: 公开路径：健康检查与「领取会话」本身不能要求已持有会话。
 EXEMPT_PATHS = {"/api/health", "/api/auth/session"}
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
@@ -116,17 +121,33 @@ def install_api_guard(app: FastAPI, settings: Settings) -> str | None:
             return _deny(403, "来源不被允许")
 
         path = request.url.path
-        if path.startswith("/api/") and path not in EXEMPT_PATHS:
-            cookie = request.cookies.get(TOKEN_COOKIE, "")
-            header = request.headers.get("authorization", "")
-            bearer = header[7:].strip() if header.lower().startswith("bearer ") else ""
-            configured = request.app.state.api_token
-            cookie_ok = bool(cookie) and compare_digest(cookie, configured)
-            bearer_ok = bool(bearer) and compare_digest(
-                sha256(bearer.encode("utf-8")).digest(), token_digest
+        cookie = request.cookies.get(TOKEN_COOKIE, "")
+        header = request.headers.get("authorization", "")
+        bearer = header[7:].strip() if header.lower().startswith("bearer ") else ""
+        configured = request.app.state.api_token
+        cookie_ok = bool(cookie) and compare_digest(cookie, configured)
+        bearer_ok = bool(bearer) and compare_digest(
+            sha256(bearer.encode("utf-8")).digest(), token_digest
+        )
+
+        # 桌面端独占：Electron 每次启动都会生成一个一次性密钥，并给所有
+        # 127.0.0.1:57910 请求注入专用 Header。没有这个 Header 的本机浏览器
+        # 连首页和静态资源都拿不到，避免桌面壳开着时网页版被顺手打开。
+        # 显式 Bearer 的本机脚本仍放行 —— 它本来就能读 api-token 和数据目录。
+        if settings.desktop_token:
+            presented = request.headers.get(DESKTOP_HEADER, "")
+            desktop_ok = bool(presented) and compare_digest(
+                presented, settings.desktop_token
             )
-            if not (cookie_ok or bearer_ok):
-                return _deny(401, "需要本机访问令牌")
+            if not desktop_ok and not (path.startswith("/api/") and bearer_ok):
+                return _deny(403, "仅允许桌面端访问")
+
+        if (
+            path.startswith("/api/")
+            and path not in EXEMPT_PATHS
+            and not (cookie_ok or bearer_ok)
+        ):
+            return _deny(401, "需要本机访问令牌")
 
         # 反 CSRF：即使 Cookie 被同站页面带上，也必须显式声明是网页客户端。
         if (

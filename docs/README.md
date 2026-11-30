@@ -69,8 +69,10 @@ Windows 卸载向导里选择「删除程序，同时删除我的资料」才会
 离线或内网也能打开。用 `CHAIERWW_DISABLE_DOCS=1` 可以整体关掉，
 此时设置页会显示明确原因而不是套一层空白 iframe。
 
-`/api/*` 默认启用本机访问守卫：浏览器/桌面端靠同源 Cookie 自动放行，外部脚本要带
+`/api/*` 默认启用本机访问守卫：同源 Cookie 放行，外部脚本要带
 `~/.chaierww/api-token` 的 Bearer 令牌；写方法还必须带 `X-Chaierww-Client: web`。
+桌面端启动时还会要求 Electron 注入的一次性 `X-Chaierww-Desktop`，本机浏览器直接打开
+`127.0.0.1:57910` 会 403；只有独立 `python -m chaierww.main` 启动时才开放网页版。
 
 ```bash
 TOKEN=$(cat ~/.chaierww/api-token)

@@ -207,8 +207,10 @@
 
 - 凭据加密后落盘，密钥不落文件：Windows 用 DPAPI（绑当前用户），Linux 用 AES-256-GCM
   （按 machine-id + uid 派生，不防本机 root）；日志里一律脱敏
-- 本机接口默认带同源守卫：浏览器同源 Cookie 放行，外部脚本用 `~/.chaierww/api-token`；
+- 本机接口默认带同源守卫：同源 Cookie 放行，外部脚本用 `~/.chaierww/api-token`；
   非回环 `Host` / `Origin` 一律拒绝（[细节](docs/README.md)）
+- 桌面端启动时生成一次性密钥并注入专用 Header，本机浏览器直接开 `57910` 会 403；
+  只有独立 `python -m chaierww.main` 启动时才开放网页版
 - 配置与数据库写入走原子写：临时文件 + fsync + 替换，损坏的 JSON 隔离留证，不静默覆盖
 - 所有数据在 `~/.chaierww`（可用 `CHAIERWW_HOME` 覆盖），整个目录拷走就是完整迁移
 - 没有服务端。断网、拔网线，切号照样能用
@@ -268,8 +270,9 @@ Linux 与 Windows 的实现差异只有三处：凭据加密（Windows DPAPI / L
 客户端进程名（去 `.exe`）。Linux 的 AES **挡得住「密文被拷到别的机器」但不防本机 root**，
 理由见 [SECURITY.md](SECURITY.md)。
 
-**CentOS 7 用户**：安装包跑不起来，可 `pip install -e .` 后 `python -m chaierww.main` 跑后端，
-浏览器打开 `http://127.0.0.1:57910`；或在目标机器上自行打包（PyInstaller 不能交叉编译）。
+**CentOS 7 用户**：安装包跑不起来，可 `pip install -e .` 后 `python -m chaierww.main` 跑后端
+（独立启动不启用桌面独占），浏览器打开 `http://127.0.0.1:57910`；或在目标机器上自行打包
+（PyInstaller 不能交叉编译）。
 完整步骤见 [docs/LINUX.md](docs/LINUX.md)。
 
 macOS 未适配：后端没有 Keychain 实现。Electron 外壳、托盘与构建脚本都是跨平台的，

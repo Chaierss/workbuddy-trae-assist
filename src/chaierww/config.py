@@ -8,6 +8,9 @@ APP_NAME = "chaierww"
 HOME_ENV = "CHAIERWW_HOME"
 #: 监听端口覆盖。只覆盖端口不覆盖 host —— 服务始终只监听回环地址，远程访问走 SSH 隧道。
 PORT_ENV = "CHAIERWW_PORT"
+#: 桌面端每次启动生成的一次性密钥。存在时只放行带对应 Header 的请求，
+#: 用来把本机浏览器挡在桌面壳外面；独立启动不设置，网页版照常可用。
+DESKTOP_TOKEN_ENV = "CHAIERWW_DESKTOP_TOKEN"
 DEFAULT_PORT = 57910
 
 DB_FILENAME = "chaierww.db"
@@ -38,6 +41,9 @@ class Settings:
     # 本机 `/api/*` 守卫。显式构造默认关闭（测试/嵌入式），生产入口
     # `load_settings()` 默认开启，可用 `CHAIERWW_API_GUARD=0` 关闭。
     api_guard: bool = False
+    # 桌面端启动密钥；非空时所有请求（含静态页）都必须带专用 Header，
+    # 只有显式 Bearer 的 API 调用可以例外。
+    desktop_token: str = ""
     # 每个客户端作用域保留的常驻备份份数（按次数滚动，与 domain/backup.py 的
     # KEEP_SNAPSHOTS 一致）。常驻备份 = 每日自动 + 手动；切换前/恢复前的临时
     # 备份在流程成功后即删除，不占用这里的配额。
@@ -102,4 +108,10 @@ def port_from_env() -> int:
 def load_settings(home: Path | str | None = None) -> Settings:
     resolved = Path(home).expanduser() if home is not None else default_home()
     guard = os.environ.get("CHAIERWW_API_GUARD", "1").strip() != "0"
-    return Settings(home=resolved, port=port_from_env(), api_guard=guard)
+    desktop_token = os.environ.get(DESKTOP_TOKEN_ENV, "").strip()
+    return Settings(
+        home=resolved,
+        port=port_from_env(),
+        api_guard=guard,
+        desktop_token=desktop_token,
+    )

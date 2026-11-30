@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
-from chaierww.api.guard import CLIENT_HEADER, TOKEN_COOKIE
-from chaierww.config import Settings
+from chaierww.api.guard import CLIENT_HEADER, DESKTOP_HEADER, TOKEN_COOKIE
+from chaierww.config import DESKTOP_TOKEN_ENV, Settings, load_settings
 from chaierww.main import create_app
 
 
-def _client(tmp_path) -> TestClient:
-    app = create_app(Settings(home=tmp_path, api_guard=True))
+def _client(tmp_path, **overrides) -> TestClient:
+    app = create_app(Settings(home=tmp_path, api_guard=True, **overrides))
     return TestClient(app, base_url="http://127.0.0.1:57910")
 
 
@@ -71,6 +71,46 @@ def test_unsafe_method_needs_client_header(tmp_path):
             ).status_code
             == 200
         )
+
+
+def test_desktop_token_blocks_local_browser(tmp_path):
+    with _client(tmp_path, desktop_token="desktop-secret") as client:
+        # 没有 Electron 注入的 Header：首页、健康检查和领会话都拿不到。
+        assert client.get("/").status_code == 403
+        assert client.get("/api/health").status_code == 403
+        assert client.get("/api/auth/session").status_code == 403
+        assert client.get("/api/health", headers={DESKTOP_HEADER: "wrong"}).status_code == 403
+
+        # 桌面端请求带 Header 后正常放行。
+        assert (
+            client.get("/api/health", headers={DESKTOP_HEADER: "desktop-secret"}).status_code
+            == 200
+        )
+        session = client.get(
+            "/api/auth/session", headers={DESKTOP_HEADER: "desktop-secret"}
+        )
+        assert session.status_code == 200
+        assert TOKEN_COOKIE in session.cookies
+        assert (
+            client.get("/api/scopes", headers={DESKTOP_HEADER: "desktop-secret"}).status_code
+            == 200
+        )
+
+
+def test_desktop_token_keeps_bearer_scripts_working(tmp_path):
+    with _client(tmp_path, desktop_token="desktop-secret") as client:
+        token = (tmp_path / "api-token").read_text(encoding="utf-8").strip()
+        headers = {"Authorization": f"Bearer {token}"}
+        # 本机脚本持有 api-token，等价于能读数据目录，继续放行 API。
+        assert client.get("/api/scopes", headers=headers).status_code == 200
+        # 但网页本身仍只给桌面壳，浏览器拿不到 SPA。
+        assert client.get("/").status_code == 403
+
+
+def test_load_settings_reads_desktop_token(monkeypatch, tmp_path):
+    monkeypatch.setenv("CHAIERWW_HOME", str(tmp_path))
+    monkeypatch.setenv(DESKTOP_TOKEN_ENV, "desktop-secret")
+    assert load_settings().desktop_token == "desktop-secret"
 
 
 def test_guard_off_allows_everything(tmp_path):

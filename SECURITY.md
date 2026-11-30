@@ -37,6 +37,7 @@ https://github.com/Chaierss/workbuddy-trae-assist/security/advisories/new
 | **网关只对内** | `domain/gateway.py`：默认 `127.0.0.1:8788`，`loopbackOnly` 生效；对外暴露要显式改配置 |
 | **网关鉴权** | Key 由本机签发、可随时吊销，不落明文到日志 |
 | **本机 API 鉴权** | `api/guard.py`：`/api/*` 要求同源 Cookie 或 `Authorization: Bearer <~/.chaierww/api-token>`；非回环 `Host`/`Origin`、`Sec-Fetch-Site: cross-site` 一律 403；写方法必须带 `X-Chaierww-Client: web`（含 Bearer 调用方） |
+| **桌面端独占** | `desktop/main.js` 每次启动生成一次性密钥，经环境变量交给后端，并给自己的所有本地请求注入 `X-Chaierww-Desktop`；后端存在该密钥时，缺失或不匹配的请求连首页与静态资源都 403，本机浏览器不能顺手套用网页版。独立 `python -m chaierww.main` 启动不启用，方便 Linux/服务器直接开网页 |
 | **配置原子写** | `infra/fsutil.py`：临时文件 + fsync + `os.replace`；损坏 JSON 隔离为 `*.corrupt-<时间戳>`，不静默覆盖用户配置 |
 | **数据库启动保护** | `infra/db.py`：启动/迁移前后 `PRAGMA quick_check`，失败抛 `DatabaseIntegrityError` 并提示可恢复来源；迁移前自动备份到 `backups/pre-migrate/`；关闭前 `wal_checkpoint(TRUNCATE)` |
 | **全局备份可恢复** | `domain/restore.py`：只登记 `restore-pending.json`，下次启动、数据库打开前覆盖；覆盖前留 `backups/restore-safety/`，失败自动回滚 |
