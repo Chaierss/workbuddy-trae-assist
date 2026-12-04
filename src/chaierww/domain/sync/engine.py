@@ -30,9 +30,11 @@ from chaierww.adapters.base import AdapterError, PlatformAdapter
 from chaierww.domain.accounts.repository import AccountRepository
 from chaierww.domain.scopes import require_implemented
 from chaierww.domain.session_migration import (
+    _copy_session_companion_rows,
     _insert_edge_sync_mapping,
     _insert_session_row,
     backup_session_db,
+    ensure_space_for_target,
     lineage_root,
     register_copy,
 )
@@ -599,10 +601,16 @@ class SyncEngine:
                 report.backup = backup
                 report.add("备份", "ok", f"备份点 {backup}")
 
+                # 同一批会话共用一份空间映射：同一个分组只复制一次。
+                space_cache: dict[str, str] = {}
                 for item in pending:
-                    self._materialize(conn, account, item, report, kind="create")
+                    self._materialize(
+                        conn, account, item, report, kind="create", space_cache=space_cache
+                    )
                 for item in reapply:
-                    self._materialize(conn, account, item, report, kind="reapply")
+                    self._materialize(
+                        conn, account, item, report, kind="reapply", space_cache=space_cache
+                    )
                 for item, tail in appends:
                     self._append_tail(item, tail, report)
                 for item, text in merges:
@@ -610,9 +618,19 @@ class SyncEngine:
                 for item, text in forwards:
                     self._write_timeline(account, item, text, report, merged=False)
                 for item in conflicts:
-                    self._materialize_conflict(conn, account, item, report)
+                    self._materialize_conflict(
+                        conn, account, item, report, space_cache=space_cache
+                    )
                 for item in tombstones:
                     self._soft_delete(conn, account, item, report)
+                repaired = self._repair_session_spaces(conn, account, space_cache)
+                if repaired:
+                    report.add(
+                        "补齐会话分组",
+                        "ok",
+                        f"{repaired} 条会话的分组已对齐到当前账号",
+                    )
+                self._repair_session_companions(conn, account, landed)
 
                 conn.commit()
             finally:
@@ -800,9 +818,12 @@ class SyncEngine:
         report: SyncReport,
         *,
         kind: str,
+        space_cache: dict[str, str] | None = None,
     ) -> None:
         new_cid = str(uuid.uuid4())
-        ok, error = self._write_conversation(conn, account, item, new_cid)
+        ok, error = self._write_conversation(
+            conn, account, item, new_cid, space_cache=space_cache
+        )
         if not ok:
             report.counts["failed"] += 1
             report.errors.append({"stableKey": item["stable_key"], "error": error})
@@ -819,6 +840,8 @@ class SyncEngine:
         account: Any,
         item: dict[str, Any],
         report: SyncReport,
+        *,
+        space_cache: dict[str, str] | None = None,
     ) -> None:
         new_cid = str(uuid.uuid4())
         title = item.get("title") or "(无标题)"
@@ -833,6 +856,7 @@ class SyncEngine:
                 account.external_id,
                 str(item.get("local_cid") or ""),
             ),
+            space_cache=space_cache,
         )
         if not ok:
             report.counts["failed"] += 1
@@ -852,6 +876,7 @@ class SyncEngine:
         *,
         title_override: str | None = None,
         ledger_source: tuple[str, str] | None = None,
+        space_cache: dict[str, str] | None = None,
     ) -> tuple[bool, str]:
         meta = SyncRepository.meta(item)
         mirror = self._blobs.get(item.get("content_sha256") or "")
@@ -906,7 +931,14 @@ class SyncEngine:
         vals: list[Any] = [new_cid, account.external_id, _now_ms(), _now_ms(), None]
         vals.extend(columns.values())
         inserted = _insert_session_row(
-            conn, dst_cols, cols, vals, new_cid, account.external_id
+            conn,
+            dst_cols,
+            cols,
+            vals,
+            new_cid,
+            account.external_id,
+            space_cache,
+            source_cid=str(meta.get("sourceCid") or item.get("local_cid") or ""),
         )
         if not inserted:
             return False, "写入会话索引失败"
@@ -922,6 +954,64 @@ class SyncEngine:
                     root_cid,
                 )
         return True, ""
+
+    def _repair_session_spaces(
+        self,
+        conn: sqlite3.Connection,
+        account: Any,
+        space_cache: dict[str, str] | None = None,
+    ) -> int:
+        """把该账号下会话的 ``space_id`` 对齐到它自己的空间。
+
+        历史切号只复制了 sessions 行，``space_id`` 仍指向源账号的空间；
+        客户端按当前账号过滤空间时，会话与分组会一起消失。这里扫一遍该账号的
+        未删除会话就地修复，让旧数据也随这次同步恢复分组。
+        """
+        if "space_id" not in _table_columns(conn, "sessions"):
+            return 0
+        uid = account.external_id
+        cache = space_cache if space_cache is not None else {}
+        try:
+            rows = conn.execute(
+                "SELECT id, space_id FROM sessions "
+                "WHERE user_id = ? AND deleted_at IS NULL "
+                "AND space_id IS NOT NULL AND space_id != ''",
+                (uid,),
+            ).fetchall()
+        except sqlite3.Error:
+            return 0
+        fixed = 0
+        for cid, current in rows:
+            mapped = ensure_space_for_target(conn, uid, current, cache=cache)
+            if not mapped or mapped == str(current):
+                continue
+            try:
+                conn.execute(
+                    "UPDATE sessions SET space_id = ? WHERE id = ? AND user_id = ?",
+                    (mapped, cid, uid),
+                )
+            except sqlite3.Error:
+                continue
+            fixed += 1
+        return fixed
+
+    def _repair_session_companions(
+        self, conn: sqlite3.Connection, account: Any, landed: list[dict[str, Any]]
+    ) -> None:
+        """给已落地但缺伴生状态的旧会话补一份（用量 / 中断 / 模型切换）。
+
+        ``_copy_session_companion_rows`` 对目标已有记录会直接跳过，所以这里每次
+        应用都跑一遍也是幂等的，不会覆盖目标账号后来产生的状态。
+        """
+        uid = account.external_id
+        for item in landed:
+            cid = item.get("local_cid")
+            if not cid:
+                continue
+            meta = SyncRepository.meta(item)
+            source = str(meta.get("sourceCid") or "")
+            if source:
+                _copy_session_companion_rows(conn, source, str(cid), uid)
 
     def _soft_delete(
         self,

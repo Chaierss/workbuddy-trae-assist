@@ -238,7 +238,7 @@ sudo sed -i 's|#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org
 
 ## 4. 首次使用，以及它在这台机器上能做什么
 
-1. 打开 `http://127.0.0.1:57910/` → 号池 → 扫码加号（WorkBuddy / Trae）。
+1. 打开 `http://127.0.0.1:57910/` → 号池 → 扫码登录（弹窗内切换 WorkBuddy / Trae）。
 2. 点「切换」先看预演，确认后才会真正写入。
 3. 之后按需用活动、用量、备份、计划任务。
 

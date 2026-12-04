@@ -25,9 +25,34 @@ def data_dir(tmp_path, monkeypatch):
         CREATE TABLE sessions (
             id TEXT, cwd TEXT, user_id TEXT, title TEXT, custom_title TEXT,
             created_at INTEGER, updated_at INTEGER, deleted_at INTEGER,
-            is_playground INTEGER
+            is_playground INTEGER, space_id TEXT
         )
         """
+    )
+    conn.execute(
+        """
+        CREATE TABLE spaces (
+            id TEXT, user_id TEXT, name TEXT, primary_folder_path TEXT,
+            create_folder_path TEXT, sort_order INTEGER, status TEXT,
+            deleted_at INTEGER, created_at INTEGER, updated_at INTEGER
+        )
+        """
+    )
+    conn.execute(
+        "CREATE TABLE space_folders (space_id TEXT, path TEXT, sort_order INTEGER)"
+    )
+    conn.execute(
+        "CREATE TABLE session_usage (session_id TEXT PRIMARY KEY, used INTEGER, size INTEGER, "
+        "updated_at INTEGER, credit_json TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE session_turn_interruptions (session_id TEXT, request_id TEXT, "
+        "reason_code TEXT, presentation TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE session_model_switch_events (id TEXT, session_id TEXT, user_id TEXT, "
+        "anchor_request_id TEXT, created_at INTEGER, from_model_id TEXT, from_model_name TEXT, "
+        "to_model_id TEXT, to_model_name TEXT)"
     )
     conn.commit()
     conn.close()
@@ -48,13 +73,30 @@ def data_dir(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _seed_session(data_dir, cid, uid, title, cwd="/workspace"):
+def _seed_session(data_dir, cid, uid, title, cwd="/workspace", space_id=None):
     conn = sqlite3.connect(str(data_dir / "workbuddy.db"))
     conn.execute(
-        "INSERT INTO sessions (id, cwd, user_id, title, created_at, updated_at, deleted_at) "
-        "VALUES (?, ?, ?, ?, 1000, 1000, NULL)",
-        (cid, cwd, uid, title),
+        "INSERT INTO sessions "
+        "(id, cwd, user_id, title, created_at, updated_at, deleted_at, space_id) "
+        "VALUES (?, ?, ?, ?, 1000, 1000, NULL, ?)",
+        (cid, cwd, uid, title, space_id),
     )
+    conn.commit()
+    conn.close()
+
+
+def _seed_space(data_dir, space_id, uid, name, path=None):
+    conn = sqlite3.connect(str(data_dir / "workbuddy.db"))
+    conn.execute(
+        "INSERT INTO spaces (id, user_id, name, primary_folder_path, sort_order, status, "
+        "deleted_at, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 'active', -1, 1000, 1000)",
+        (space_id, uid, name, path),
+    )
+    if path:
+        conn.execute(
+            "INSERT INTO space_folders (space_id, path, sort_order) VALUES (?, ?, 0)",
+            (space_id, path),
+        )
     conn.commit()
     conn.close()
 
@@ -148,6 +190,108 @@ def test_copy_all_when_no_ids_given(data_dir):
 
     report = sm.copy_sessions_for_switch(src_uid, dst_uid, [])
     assert len(report.copied) == 2
+
+
+def test_copy_session_migrates_space_group(data_dir):
+    """源账号的分组（spaces）要随会话复制到目标账号，否则会话会失去归属。"""
+    src, dst = "uid-src", "uid-dst"
+    cid = "00000000-0000-0000-0000-000000000060"
+    _seed_space(data_dir, "space-src", src, "项目甲", path="/proj/a")
+    _seed_session(data_dir, cid, src, "分组会话", space_id="space-src")
+
+    report = sm.copy_sessions_for_switch(src, dst, [cid])
+    assert report.errors == []
+    new_cid = report.copied[0]["newId"]
+
+    conn = sqlite3.connect(str(data_dir / "workbuddy.db"))
+    space_id = conn.execute(
+        "SELECT space_id FROM sessions WHERE id = ?", (new_cid,)
+    ).fetchone()[0]
+    assert space_id and space_id != "space-src"
+    owner, name, path = conn.execute(
+        "SELECT user_id, name, primary_folder_path FROM spaces WHERE id = ?", (space_id,)
+    ).fetchone()
+    folders = [row[0] for row in conn.execute(
+        "SELECT path FROM space_folders WHERE space_id = ?", (space_id,)
+    )]
+    conn.close()
+    assert owner == dst
+    assert name == "项目甲"
+    assert path == "/proj/a"
+    assert folders == ["/proj/a"]
+
+
+def test_copy_session_migrates_companion_state(data_dir):
+    """上下文用量 / 中断标记 / 模型切换记录要跟着会话一起复制。"""
+    src, dst = "uid-src3", "uid-dst3"
+    cid = "00000000-0000-0000-0000-000000000062"
+    _seed_session(data_dir, cid, src, "带伴生状态的会话")
+    conn = sqlite3.connect(str(data_dir / "workbuddy.db"))
+    conn.execute(
+        "INSERT INTO session_usage (session_id, used, size, updated_at, credit_json) "
+        "VALUES (?, 123, 456, 1000, '{\"credit\":7}')",
+        (cid,),
+    )
+    conn.execute(
+        "INSERT INTO session_turn_interruptions "
+        "(session_id, request_id, reason_code, presentation) "
+        "VALUES (?, 'req-1', 'user_cancel', 'toast')",
+        (cid,),
+    )
+    conn.execute(
+        "INSERT INTO session_model_switch_events "
+        "(id, session_id, user_id, anchor_request_id, created_at, from_model_id, from_model_name, "
+        "to_model_id, to_model_name) "
+        "VALUES ('evt-1', ?, ?, 'req-1', 1000, 'm1', '模型一', 'm2', '模型二')",
+        (cid, src),
+    )
+    conn.commit()
+    conn.close()
+
+    report = sm.copy_sessions_for_switch(src, dst, [cid])
+    new_cid = report.copied[0]["newId"]
+
+    conn = sqlite3.connect(str(data_dir / "workbuddy.db"))
+    used, size, credit = conn.execute(
+        "SELECT used, size, credit_json FROM session_usage WHERE session_id = ?", (new_cid,)
+    ).fetchone()
+    interruption = conn.execute(
+        "SELECT request_id, reason_code FROM session_turn_interruptions WHERE session_id = ?",
+        (new_cid,),
+    ).fetchone()
+    event = conn.execute(
+        "SELECT id, user_id, anchor_request_id, to_model_name "
+        "FROM session_model_switch_events WHERE session_id = ?",
+        (new_cid,),
+    ).fetchone()
+    conn.close()
+    assert (used, size, credit) == (123, 456, '{"credit":7}')
+    assert interruption == ("req-1", "user_cancel")
+    assert event[0] != "evt-1"
+    assert event[1:] == (dst, "req-1", "模型二")
+
+
+def test_copy_session_reuses_existing_target_space(data_dir):
+    """目标账号已有同名分组时复用，往返切号不堆重复分组。"""
+    src, dst = "uid-src2", "uid-dst2"
+    cid = "00000000-0000-0000-0000-000000000061"
+    _seed_space(data_dir, "space-src2", src, "项目乙", path="/proj/b")
+    _seed_space(data_dir, "space-dst2", dst, "项目乙", path="/proj/b")
+    _seed_session(data_dir, cid, src, "复用分组", space_id="space-src2")
+
+    report = sm.copy_sessions_for_switch(src, dst, [cid])
+    new_cid = report.copied[0]["newId"]
+
+    conn = sqlite3.connect(str(data_dir / "workbuddy.db"))
+    space_id = conn.execute(
+        "SELECT space_id FROM sessions WHERE id = ?", (new_cid,)
+    ).fetchone()[0]
+    total = conn.execute(
+        "SELECT COUNT(*) FROM spaces WHERE user_id = ? AND name = ?", (dst, "项目乙")
+    ).fetchone()[0]
+    conn.close()
+    assert space_id == "space-dst2"
+    assert total == 1
 
 
 def test_copy_session_round_trip_does_not_duplicate(data_dir):

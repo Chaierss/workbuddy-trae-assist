@@ -110,16 +110,18 @@ export const healthAutoStats = ref<{
   lastAt: string | null;
 } | null>(null);
 
-export async function loadHealthBadge(): Promise<void> {
-  try {
-    const data = await api.healthEvents("active", 1);
-    healthUnhandled.value = data.summary.unhandled;
-    healthAutoStats.value = data.summary.auto ?? null;
-  } catch {
-    // 角标取不到就不亮，不影响主界面。
-    healthUnhandled.value = 0;
-    healthAutoStats.value = null;
-  }
+export function loadHealthBadge(): Promise<void> {
+  return once("healthBadge", async () => {
+    try {
+      const data = await api.healthEvents("active", 1);
+      healthUnhandled.value = data.summary.unhandled;
+      healthAutoStats.value = data.summary.auto ?? null;
+    } catch {
+      // 角标取不到就不亮，不影响主界面。
+      healthUnhandled.value = 0;
+      healthAutoStats.value = null;
+    }
+  });
 }
 
 /**
@@ -130,14 +132,16 @@ export function setActivityActionable(campaigns: ActivityCampaign[]): void {
   activityActionable.value = campaigns.filter((item) => item.actionable > 0).length;
 }
 
-export async function loadActivityActionable(): Promise<void> {
-  try {
-    const data = await api.overviewActionables();
-    setActivityActionable(data.campaigns ?? []);
-  } catch {
-    // 角标是辅助信息，取不到就不亮，不影响主界面。
-    activityActionable.value = 0;
-  }
+export function loadActivityActionable(): Promise<void> {
+  return once("activityActionable", async () => {
+    try {
+      const data = await api.overviewActionables();
+      setActivityActionable(data.campaigns ?? []);
+    } catch {
+      // 角标是辅助信息，取不到就不亮，不影响主界面。
+      activityActionable.value = 0;
+    }
+  });
 }
 
 const CREDENTIAL_WARN_MS = 7 * 24 * 60 * 60 * 1000;
@@ -203,20 +207,51 @@ export async function loadDetection(): Promise<void> {
   }
 }
 
-/** 合并检测所有客户端，用于号池页顶部的安装检测状态条。 */
-export async function loadDetections(): Promise<void> {
-  try {
-    const data = await api.detectAll();
-    clientDetections.value = data.clients;
-  } catch {
-    clientDetections.value = [];
-  }
+/**
+ * 请求去重：并发调用共享同一份在途请求，避免启动、进页、后台轮询叠加时
+ * 重复打同一接口，也避免先发后到的旧响应覆盖新数据。
+ */
+const inflight = new Map<string, Promise<unknown>>();
+
+function once<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const existing = inflight.get(key) as Promise<T> | undefined;
+  if (existing) return existing;
+  const task = run().finally(() => {
+    if (inflight.get(key) === task) inflight.delete(key);
+  });
+  inflight.set(key, task);
+  return task;
 }
 
-export async function loadAccounts(): Promise<void> {
+/** 号池最近一次同步是否有请求失败：页面据此给出可感知的重试入口。 */
+export const syncError = ref(false);
+
+/**
+ * 并行刷新一组共享数据：单块失败不影响其它块，失败时保留旧数据并置 syncError。
+ */
+async function settleLoaders(loaders: Array<() => Promise<unknown>>): Promise<void> {
+  const results = await Promise.allSettled(loaders.map((run) => run()));
+  syncError.value = results.some((item) => item.status === "rejected");
+}
+
+/** 合并检测所有客户端，用于号池页顶部的安装检测状态条。 */
+export function loadDetections(): Promise<void> {
+  return once("detections", async () => {
+    try {
+      const data = await api.detectAll();
+      clientDetections.value = data.clients;
+    } catch {
+      clientDetections.value = [];
+    }
+  });
+}
+
+export function loadAccounts(): Promise<void> {
   // 合并号池：不分平台，一张表拿全。平台归属在 account.platform。
-  const data = await api.mergedAccounts();
-  accounts.value = data.accounts;
+  return once("accounts", async () => {
+    const data = await api.mergedAccounts();
+    accounts.value = data.accounts;
+  });
 }
 
 /**
@@ -225,18 +260,23 @@ export async function loadAccounts(): Promise<void> {
  */
 export const credentialHealth = ref<CredentialHealth | null>(null);
 
-export async function loadCredentialHealth(): Promise<void> {
-  try {
-    credentialHealth.value = await api.credentialHealth();
-  } catch {
-    // 体检失败不影响号池，顶多不显示凭据提示。
-    credentialHealth.value = null;
-  }
+export function loadCredentialHealth(): Promise<void> {
+  return once("credentialHealth", async () => {
+    try {
+      credentialHealth.value = await api.credentialHealth();
+    } catch {
+      // 体检失败不影响号池，顶多不显示凭据提示。
+      credentialHealth.value = null;
+    }
+  });
 }
 
-export async function loadBackups(): Promise<void> {
-  const data = await api.backups(scope.value);
-  snapshots.value = data.snapshots;
+export function loadBackups(): Promise<void> {
+  const current = scope.value;
+  return once(`backups:${current}`, async () => {
+    const data = await api.backups(current);
+    snapshots.value = data.snapshots;
+  });
 }
 
 /** 积分与到期时间。单独加载：它要发网络请求，失败不应拖垮号池列表。 */
@@ -256,23 +296,41 @@ export async function loadCredits(refresh = false): Promise<void> {
   }
 }
 
+/**
+ * 号池页每次进入时的轻量同步：只刷号池页直接依赖的共享数据。
+ * 健康中心处置完（续期 / 重登）回到号池时，账号凭据状态与体检结论必须重拉，
+ * 否则页面还挂着旧结论，看起来「修好了但号池还说有问题」。
+ */
+export function refreshPool(): Promise<void> {
+  return settleLoaders([
+    loadAccounts,
+    loadCredentialHealth,
+    loadHealthBadge,
+    loadActivityActionable,
+  ]);
+}
+
 /** 全量刷新。顺序很重要：切换按钮的可用性依赖 detection，必须先拿到。 */
+let refreshDepth = 0;
+
 export async function refreshAll(): Promise<void> {
+  refreshDepth += 1;
   loading.value = true;
   try {
     await loadDetection();
-    await Promise.all([
-      loadDetections(),
-      loadAccounts(),
-      loadCredentialHealth(),
-      loadBackups(),
-      loadActivityActionable(),
-      loadHealthBadge(),
+    await settleLoaders([
+      loadDetections,
+      loadAccounts,
+      loadCredentialHealth,
+      loadBackups,
+      loadActivityActionable,
+      loadHealthBadge,
     ]);
     // 账号列表就绪后再查积分（需要账号 ID 集合）。
     await loadCredits();
   } finally {
-    loading.value = false;
+    refreshDepth -= 1;
+    if (refreshDepth === 0) loading.value = false;
   }
 }
 

@@ -24,7 +24,14 @@ const state = reactive({
   accountName: "",
 });
 
-const platformLabel = computed(() => (props.platform === "trae" ? "Trae" : "WorkBuddy"));
+const platformLabel = computed(() => (active.value === "trae" ? "Trae" : "WorkBuddy"));
+
+/** 平台在对话框内切换：入口只保留一个「扫码登录」，不再放两个几乎一样的按钮。 */
+const active = ref<Platform>(props.platform);
+const platforms: Array<{ id: Platform; label: string }> = [
+  { id: "workbuddy", label: "WorkBuddy" },
+  { id: "trae", label: "Trae" },
+];
 
 let timer: number | null = null;
 
@@ -49,7 +56,7 @@ async function start(): Promise<void> {
   state.error = "";
   try {
     const res =
-      props.platform === "trae" ? await api.traeOauthStart() : await api.oauthStart();
+      active.value === "trae" ? await api.traeOauthStart() : await api.oauthStart();
     state.loginId = res.loginId;
     state.uri = res.verificationUri;
     // 桌面端把授权页放进自己的窗口；浏览器端才新开标签页。
@@ -64,7 +71,7 @@ async function start(): Promise<void> {
 
 /** WorkBuddy 在桌面端用内嵌窗口，避免用户跳出应用后回不来。 */
 async function openAuthPage(uri: string): Promise<void> {
-  if (props.platform === "workbuddy" && desktop?.webLogin) {
+  if (active.value === "workbuddy" && desktop?.webLogin) {
     const res = await desktop.webLogin.open(uri);
     if (res.ok) return;
   }
@@ -77,7 +84,7 @@ async function reopen(): Promise<void> {
 }
 
 function closeEmbedded(): void {
-  if (props.platform === "workbuddy" && desktop?.webLogin) {
+  if (active.value === "workbuddy" && desktop?.webLogin) {
     void desktop.webLogin.close().catch(() => {});
   }
 }
@@ -86,7 +93,7 @@ async function poll(): Promise<void> {
   if (!state.loginId) return;
   try {
     const res =
-      props.platform === "trae"
+      active.value === "trae"
         ? await api.traeOauthStatus(state.loginId)
         : await api.oauthStatus(state.loginId);
     if (res.done) {
@@ -111,7 +118,7 @@ function close(): void {
   const imported = state.done;
   const loginId = state.loginId;
   // 取消未完成的 Trae 登录，释放 17388 回调端口。
-  if (props.platform === "trae" && loginId && !imported) {
+  if (active.value === "trae" && loginId && !imported) {
     void api.traeOauthCancel(loginId).catch(() => {});
   }
   reset();
@@ -122,13 +129,22 @@ function close(): void {
 watch(
   () => props.open,
   (open) => {
-    if (open) reset();
-    else {
+    if (open) {
+      active.value = props.platform;
+      reset();
+    } else {
       clearTimer();
       closeEmbedded();
     }
   },
 );
+
+/** 只在还没发起登录时允许切换平台，避免半个流程切走后端口/轮询状态对不上。 */
+function switchPlatform(next: Platform): void {
+  if (next === active.value || state.loginId || state.done) return;
+  active.value = next;
+  reset();
+}
 
 onBeforeUnmount(() => {
   clearTimer();
@@ -156,6 +172,28 @@ onBeforeUnmount(() => {
 
         <!-- 未发起 -->
         <div v-if="!state.loginId && !state.done" class="mt-4">
+          <div
+            class="mb-3 inline-flex rounded-control border border-line p-0.5"
+            role="tablist"
+            :aria-label="t('accounts.scanLogin')"
+          >
+            <button
+              v-for="p in platforms"
+              :key="p.id"
+              type="button"
+              role="tab"
+              :aria-selected="active === p.id"
+              class="rounded-[calc(var(--radius-control)-2px)] px-3 py-1 text-body-sm transition-colors"
+              :class="
+                active === p.id
+                  ? 'bg-line-soft font-medium text-ink'
+                  : 'text-muted hover:text-ink'
+              "
+              @click="switchPlatform(p.id)"
+            >
+              {{ p.label }}
+            </button>
+          </div>
           <button
             type="button"
             class="flex w-full items-center justify-center gap-2 rounded-control bg-brand px-3.5 py-2.5 text-body font-medium text-white transition-colors hover:bg-brand-dark disabled:opacity-60"

@@ -49,9 +49,34 @@ def wb(tmp_path, monkeypatch):
         CREATE TABLE sessions (
             id TEXT, cwd TEXT, user_id TEXT, title TEXT, custom_title TEXT,
             created_at INTEGER, updated_at INTEGER, deleted_at INTEGER,
-            is_playground INTEGER
+            is_playground INTEGER, space_id TEXT
         )
         """
+    )
+    conn.execute(
+        """
+        CREATE TABLE spaces (
+            id TEXT, user_id TEXT, name TEXT, primary_folder_path TEXT,
+            create_folder_path TEXT, sort_order INTEGER, status TEXT,
+            deleted_at INTEGER, created_at INTEGER, updated_at INTEGER
+        )
+        """
+    )
+    conn.execute(
+        "CREATE TABLE space_folders (space_id TEXT, path TEXT, sort_order INTEGER)"
+    )
+    conn.execute(
+        "CREATE TABLE session_usage (session_id TEXT PRIMARY KEY, used INTEGER, size INTEGER, "
+        "updated_at INTEGER, credit_json TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE session_turn_interruptions (session_id TEXT, request_id TEXT, "
+        "reason_code TEXT, presentation TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE session_model_switch_events (id TEXT, session_id TEXT, user_id TEXT, "
+        "anchor_request_id TEXT, created_at INTEGER, from_model_id TEXT, from_model_name TEXT, "
+        "to_model_id TEXT, to_model_name TEXT)"
     )
     conn.commit()
     conn.close()
@@ -112,13 +137,32 @@ def env(tmp_path, wb):
     conn.close()
 
 
-def _seed_session(db: Path, cid: str, uid: str, title: str, cwd: str = "/ws") -> None:
+def _seed_session(
+    db: Path, cid: str, uid: str, title: str, cwd: str = "/ws", space_id: str | None = None
+) -> None:
     conn = sqlite3.connect(str(db))
     conn.execute(
-        "INSERT INTO sessions (id, cwd, user_id, title, created_at, updated_at, deleted_at) "
-        "VALUES (?, ?, ?, ?, 1000, 1000, NULL)",
-        (cid, cwd, uid, title),
+        "INSERT INTO sessions "
+        "(id, cwd, user_id, title, created_at, updated_at, deleted_at, space_id) "
+        "VALUES (?, ?, ?, ?, 1000, 1000, NULL, ?)",
+        (cid, cwd, uid, title, space_id),
     )
+    conn.commit()
+    conn.close()
+
+
+def _seed_space(db: Path, space_id: str, uid: str, name: str, path: str | None = None) -> None:
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "INSERT INTO spaces (id, user_id, name, primary_folder_path, sort_order, status, "
+        "deleted_at, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 'active', -1, 1000, 1000)",
+        (space_id, uid, name, path),
+    )
+    if path:
+        conn.execute(
+            "INSERT INTO space_folders (space_id, path, sort_order) VALUES (?, ?, 0)",
+            (space_id, path),
+        )
     conn.commit()
     conn.close()
 
@@ -208,6 +252,114 @@ def test_capture_then_apply_creates_conversation(env):
     again = env["engine"].apply(SCOPE, b.id)
     assert again.counts["created"] == 0
     assert len(_rows(env["db"], "uid-b")) == 1
+
+
+def test_apply_copies_session_companion_state(env):
+    """上下文用量等伴生状态要跟着会话落地到目标账号。"""
+    a = env["make"]("uid-a", "账号甲")
+    b = env["make"]("uid-b", "账号乙")
+    cid = "14141414-1414-1414-1414-141414141414"
+    _seed_session(env["db"], cid, "uid-a", "带用量的会话")
+    _write_jsonl(env["projects"], "ws-1", cid, [{"sessionId": cid}])
+    conn = sqlite3.connect(str(env["db"]))
+    conn.execute(
+        "INSERT INTO session_usage (session_id, used, size, updated_at, credit_json) "
+        "VALUES (?, 11, 22, 1000, '{}')",
+        (cid,),
+    )
+    conn.commit()
+    conn.close()
+
+    env["engine"].capture(SCOPE, a.id)
+    applied = env["engine"].apply(SCOPE, b.id)
+    assert applied.state == "ok"
+
+    conn = sqlite3.connect(str(env["db"]))
+    new_cid = conn.execute("SELECT id FROM sessions WHERE user_id = 'uid-b'").fetchone()[0]
+    usage = conn.execute(
+        "SELECT used, size FROM session_usage WHERE session_id = ?", (new_cid,)
+    ).fetchone()
+    assert usage == (11, 22)
+
+    # 模拟旧版本落地时漏掉的伴生状态：再次应用应当补齐，且不重复写已有记录。
+    conn.execute("DELETE FROM session_usage WHERE session_id = ?", (new_cid,))
+    conn.commit()
+    conn.close()
+    env["engine"].apply(SCOPE, b.id)
+
+    conn = sqlite3.connect(str(env["db"]))
+    usage = conn.execute(
+        "SELECT used, size FROM session_usage WHERE session_id = ?", (new_cid,)
+    ).fetchone()
+    count = conn.execute(
+        "SELECT COUNT(*) FROM session_usage WHERE session_id = ?", (new_cid,)
+    ).fetchone()[0]
+    conn.close()
+    assert usage == (11, 22)
+    assert count == 1
+
+
+def test_apply_migrates_session_space_group(env):
+    """落地时把会话分组（spaces）复制给目标账号，会话不再挂到别人的空间下。"""
+    a = env["make"]("uid-a", "账号甲")
+    b = env["make"]("uid-b", "账号乙")
+    cid = "12121212-1212-1212-1212-121212121212"
+    _seed_space(env["db"], "space-a", "uid-a", "项目甲", path="/proj/a")
+    _seed_session(env["db"], cid, "uid-a", "分组会话", space_id="space-a")
+    _write_jsonl(env["projects"], "ws-1", cid, [{"sessionId": cid}])
+
+    env["engine"].capture(SCOPE, a.id)
+    applied = env["engine"].apply(SCOPE, b.id)
+    assert applied.state == "ok"
+
+    conn = sqlite3.connect(str(env["db"]))
+    new_cid, space_id = conn.execute(
+        "SELECT id, space_id FROM sessions WHERE user_id = 'uid-b'"
+    ).fetchone()
+    owner, name = conn.execute(
+        "SELECT user_id, name FROM spaces WHERE id = ?", (space_id,)
+    ).fetchone()
+    folder = conn.execute(
+        "SELECT path FROM space_folders WHERE space_id = ?", (space_id,)
+    ).fetchone()
+    conn.close()
+    assert new_cid != cid
+    assert space_id != "space-a"
+    assert owner == "uid-b"
+    assert name == "项目甲"
+    assert folder == ("/proj/a",)
+
+
+def test_apply_repairs_space_of_already_landed_session(env):
+    """历史切号留下的旧会话（space_id 指向源账号）在下次应用时就地修复。"""
+    a = env["make"]("uid-a", "账号甲")
+    b = env["make"]("uid-b", "账号乙")
+    cid = "13131313-1313-1313-1313-131313131313"
+    _seed_space(env["db"], "space-a2", "uid-a", "项目乙", path="/proj/b")
+    _seed_session(env["db"], cid, "uid-a", "旧会话", space_id="space-a2")
+    _write_jsonl(env["projects"], "ws-1", cid, [{"sessionId": cid}])
+    env["engine"].capture(SCOPE, a.id)
+    env["engine"].apply(SCOPE, b.id)
+
+    # 模拟旧版本留下的坏数据：目标账号的会话仍指向源账号的空间。
+    conn = sqlite3.connect(str(env["db"]))
+    b_cid = conn.execute("SELECT id FROM sessions WHERE user_id = 'uid-b'").fetchone()[0]
+    conn.execute("UPDATE sessions SET space_id = 'space-a2' WHERE id = ?", (b_cid,))
+    conn.commit()
+    conn.close()
+
+    env["engine"].apply(SCOPE, b.id)
+
+    conn = sqlite3.connect(str(env["db"]))
+    space_id = conn.execute(
+        "SELECT space_id FROM sessions WHERE id = ?", (b_cid,)
+    ).fetchone()[0]
+    owner = conn.execute(
+        "SELECT user_id FROM spaces WHERE id = ?", (space_id,)
+    ).fetchone()[0]
+    conn.close()
+    assert space_id != "space-a2"
+    assert owner == "uid-b"
 
 
 def test_apply_blocked_when_client_running(env):

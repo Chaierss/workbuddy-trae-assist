@@ -411,6 +411,7 @@ def copy_sessions_for_switch(
     edge_conn = _open_db(edge_path) if edge_path else None
 
     # ---- phase A + B：复制正文 + 写索引行 + 云端映射 + 台账 ----
+    space_cache: dict[str, str] = {}
     for plan in plans:
         cid = plan["cid"]
         new_cid = plan["new_cid"]
@@ -428,7 +429,14 @@ def copy_sessions_for_switch(
         if plan["row"] is not None and dst_conn is not None and dst_cols:
             cols, vals = plan["row"]
             session_row_written = _insert_session_row(
-                dst_conn, dst_cols, cols, vals, new_cid, target_uid
+                dst_conn,
+                dst_cols,
+                cols,
+                vals,
+                new_cid,
+                target_uid,
+                space_cache,
+                source_cid=cid,
             )
 
         # 注册云端映射
@@ -674,6 +682,176 @@ def _copy_companions(src_jsonl: Path, old_cid: str, new_cid: str) -> dict[str, b
     return out
 
 
+def ensure_space_for_target(
+    conn: sqlite3.Connection,
+    target_uid: str,
+    source_space_id: Any,
+    cache: dict[str, str] | None = None,
+) -> str | None:
+    """把源账号的会话空间（会话分组）复制到目标账号，返回目标账号的空间 id。
+
+    会话行的 ``space_id`` 指向 ``spaces`` 表里的账号级空间。切号只复制 sessions 行时，
+    目标账号的会话会挂在一个不属于它的空间下；客户端按当前账号过滤空间后，
+    会话与分组会**一起消失**。这里按「同名 / 同目录」复用目标账号已有空间，
+    没有才复制一份，保证往返切换不会堆出重复分组。
+    """
+    space_id = str(source_space_id or "").strip()
+    if not space_id:
+        return None
+    if cache is not None and space_id in cache:
+        return cache[space_id]
+
+    cols = _table_columns(conn, "spaces")
+    if not cols:
+        return space_id  # 客户端没有空间表：保持原值，不凭空造结构
+    try:
+        row = conn.execute("SELECT * FROM spaces WHERE id = ?", (space_id,)).fetchone()
+    except sqlite3.Error:
+        return space_id
+    if row is None:
+        return space_id
+    data = dict(zip(cols, row, strict=False))
+    if str(data.get("user_id") or "") == target_uid:
+        if cache is not None:
+            cache[space_id] = space_id
+        return space_id
+
+    name = str(data.get("name") or "")
+    primary = str(data.get("primary_folder_path") or "")
+    existing = None
+    try:
+        if name and primary:
+            existing = conn.execute(
+                "SELECT id FROM spaces WHERE user_id = ? AND name = ? "
+                "AND COALESCE(primary_folder_path, '') = ? AND COALESCE(deleted_at, -1) < 0 "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (target_uid, name, primary),
+            ).fetchone()
+        elif name:
+            existing = conn.execute(
+                "SELECT id FROM spaces WHERE user_id = ? AND name = ? "
+                "AND COALESCE(deleted_at, -1) < 0 ORDER BY updated_at DESC LIMIT 1",
+                (target_uid, name),
+            ).fetchone()
+        # 名字可能被改过，但目录是同一个项目：按目录复用，避免堆出同目录的重复分组。
+        if existing is None and primary:
+            existing = conn.execute(
+                "SELECT id FROM spaces WHERE user_id = ? AND primary_folder_path = ? "
+                "AND COALESCE(deleted_at, -1) < 0 LIMIT 1",
+                (target_uid, primary),
+            ).fetchone()
+    except sqlite3.Error:
+        existing = None
+    if existing is not None:
+        mapped = str(existing[0])
+        if cache is not None:
+            cache[space_id] = mapped
+        return mapped
+
+    new_id = str(uuid.uuid4())
+    insert_cols: list[str] = []
+    insert_vals: list[Any] = []
+    for col in cols:
+        value = data.get(col)
+        if col == "id":
+            value = new_id
+        elif col == "user_id":
+            value = target_uid
+        elif col in ("created_at", "updated_at"):
+            value = _now_ms()
+        insert_cols.append(col)
+        insert_vals.append(value)
+    try:
+        conn.execute(
+            f"INSERT INTO spaces ({', '.join(insert_cols)}) "
+            f"VALUES ({', '.join(['?'] * len(insert_cols))})",
+            insert_vals,
+        )
+    except sqlite3.Error:
+        return space_id
+    _copy_space_folders(conn, space_id, new_id)
+    if cache is not None:
+        cache[space_id] = new_id
+    return new_id
+
+
+def _copy_space_folders(
+    conn: sqlite3.Connection, source_space_id: str, target_space_id: str
+) -> None:
+    """空间里的文件夹列表一并复制，避免分组有了、目录对不上。"""
+    cols = _table_columns(conn, "space_folders")
+    if not cols:
+        return
+    try:
+        rows = conn.execute(
+            "SELECT * FROM space_folders WHERE space_id = ?", (source_space_id,)
+        ).fetchall()
+    except sqlite3.Error:
+        return
+    for row in rows:
+        data = dict(zip(cols, row, strict=False))
+        data["space_id"] = target_space_id
+        names = list(data.keys())
+        try:
+            conn.execute(
+                f"INSERT INTO space_folders ({', '.join(names)}) "
+                f"VALUES ({', '.join(['?'] * len(names))})",
+                [data[name] for name in names],
+            )
+        except sqlite3.Error:
+            continue
+
+
+#: 按会话 id 索引的伴生表：切号时随会话一起复制，避免上下文用量 /
+#: 模型切换记录 / 中断标记在目标账号里凭空消失。
+SESSION_COMPANION_TABLES = (
+    "session_usage",
+    "session_turn_interruptions",
+    "session_model_switch_events",
+)
+
+
+def _copy_session_companion_rows(
+    conn: sqlite3.Connection, old_cid: str, new_cid: str, target_uid: str
+) -> None:
+    """复制会话伴生表里属于 ``old_cid`` 的行，主键与会话 id 换成目标账号的。"""
+    if not old_cid or old_cid == new_cid:
+        return
+    for table in SESSION_COMPANION_TABLES:
+        cols = _table_columns(conn, table)
+        if "session_id" not in cols:
+            continue
+        try:
+            if conn.execute(
+                f"SELECT 1 FROM {table} WHERE session_id = ? LIMIT 1", (new_cid,)
+            ).fetchone():
+                continue  # 目标已有伴生状态：不重复写，也保住目标账号后续的修改
+        except sqlite3.Error:
+            continue
+        try:
+            rows = conn.execute(
+                f"SELECT * FROM {table} WHERE session_id = ?", (old_cid,)
+            ).fetchall()
+        except sqlite3.Error:
+            continue
+        for row in rows:
+            data = dict(zip(cols, row, strict=False))
+            data["session_id"] = new_cid
+            if "user_id" in data:
+                data["user_id"] = target_uid
+            if "id" in data:
+                data["id"] = str(uuid.uuid4())
+            names = list(data.keys())
+            try:
+                conn.execute(
+                    f"INSERT INTO {table} ({', '.join(names)}) "
+                    f"VALUES ({', '.join(['?'] * len(names))})",
+                    [data[name] for name in names],
+                )
+            except sqlite3.Error:
+                continue
+
+
 def _insert_session_row(
     conn: sqlite3.Connection,
     dst_cols: list[str],
@@ -681,6 +859,8 @@ def _insert_session_row(
     vals: list[Any],
     new_cid: str,
     target_uid: str,
+    space_cache: dict[str, str] | None = None,
+    source_cid: str | None = None,
 ) -> bool:
     insert_cols: list[str] = []
     insert_vals: list[Any] = []
@@ -695,6 +875,8 @@ def _insert_session_row(
             insert_vals.append(_now_ms())
         elif col == "deleted_at":
             insert_vals.append(None)
+        elif col == "space_id":
+            insert_vals.append(ensure_space_for_target(conn, target_uid, val, cache=space_cache))
         else:
             insert_vals.append(val)
         insert_cols.append(col)
@@ -705,6 +887,12 @@ def _insert_session_row(
     sql = f"INSERT OR REPLACE INTO sessions ({colnames}) VALUES ({placeholders})"
     try:
         conn.execute(sql, insert_vals)
+        _copy_session_companion_rows(
+            conn,
+            source_cid or str(_col_value(cols, vals, "id") or ""),
+            new_cid,
+            target_uid,
+        )
         conn.commit()
         return True
     except sqlite3.Error:

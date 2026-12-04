@@ -461,7 +461,7 @@ def demo_fixtures() -> dict[str, dict[str, object]]:
         # 侧栏版本号的唯一来源；演示数据必须跟着当前版本走，否则截图会停在旧版本。
         "/api/health": {
             "status": "ok",
-            "version": "2.7.1",
+            "version": "2.7.2",
             "secrets": "keyring",
             "dataDir": r"C:\Users\demo\AppData\Roaming\chaierww",
         },

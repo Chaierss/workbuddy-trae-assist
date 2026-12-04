@@ -69,9 +69,11 @@ import {
   loadDetection,
   loading,
   refreshAll,
+  refreshPool,
   scopedPath,
   switchBlockedAction,
   switchBlockedReason,
+  syncError,
 } from "../stores/app";
 import { track } from "../lib/metrics";
 import { openSwitch, switchFlow } from "../lib/switchFlow";
@@ -88,7 +90,7 @@ const groupFilter = ref("");
 const importing = ref(false);
 const exporting = ref(false);
 /** 凭据巡检进行中的模式：check 验活 / due 续期，null 表示空闲。 */
-const credentialBusy = ref<"check" | "due" | null>(null);
+const credentialBusy = ref(false);
 const toast = ref<string | null>(null);
 
 /**
@@ -366,16 +368,16 @@ function credentialReportText(report: CredentialRefreshReport): string {
   });
 }
 
-/** 凭据巡检统一入口：验活 / 续期都走 `/credentials/refresh`，不写两套。 */
-async function runCredentialSweep(mode: "check" | "due", accountIds?: string[]): Promise<void> {
+/** 凭据续期统一入口：批量条与单卡都走 `/credentials/refresh`，不写第二套修复逻辑。 */
+async function runCredentialRenew(accountIds?: string[]): Promise<void> {
   const ids = accountIds ?? [...selectedIds.value];
   if (!ids.length || credentialBusy.value) return;
-  credentialBusy.value = mode;
+  credentialBusy.value = true;
   try {
     const report = await runTask({
-      kind: `credential-${mode}`,
-      title: mode === "check" ? t("tasks.credentialCheck") : t("tasks.credentialRefresh"),
-      run: () => api.refreshCredentials(mode, ids),
+      kind: "credential-due",
+      title: t("tasks.credentialRefresh"),
+      run: () => api.refreshCredentials("due", ids),
       message: t("tasks.receiptCredential", { count: ids.length }),
     });
     showToast(credentialReportText(report));
@@ -383,7 +385,7 @@ async function runCredentialSweep(mode: "check" | "due", accountIds?: string[]):
   } catch (error) {
     showToast((error as Error).message);
   } finally {
-    credentialBusy.value = null;
+    credentialBusy.value = false;
   }
 }
 
@@ -483,7 +485,7 @@ async function handleCheckupIssue(issue: PoolCheckupIssue): Promise<void> {
     return;
   }
   if (issue.next === "refresh") {
-    await runCredentialSweep("due", [account.id]);
+    await runCredentialRenew([account.id]);
     return;
   }
   if (issue.next === "release_isolation") {
@@ -1336,6 +1338,8 @@ onMounted(() => {
   window.addEventListener("keydown", onKeydown);
 });
 onMounted(() => {
+  // 从健康中心 / 其他页面切回来时，共享 store 可能还是旧的：重拉账号与体检结论。
+  void refreshPool();
   void loadPulse();
   void loadActivityBrief();
   void loadSyncStatus();
@@ -1675,18 +1679,10 @@ const confirmText = computed(() => {
         <button
           type="button"
           class="inline-flex items-center gap-1.5 rounded-control bg-brand px-3.5 py-2 text-body-sm font-medium text-white transition-colors hover:bg-brand-dark"
-          @click="oauthPlatform = 'workbuddy'; oauthOpen = true"
+          @click="oauthOpen = true"
         >
           <QrCode :size="14" :stroke-width="1.9" />
-          {{ t("accounts.scanWorkbuddy") }}
-        </button>
-        <button
-          type="button"
-          class="inline-flex items-center gap-1.5 rounded-control border border-line bg-surface px-3 py-2 text-body-sm text-ink-soft transition-colors hover:border-line-strong hover:text-ink"
-          @click="oauthPlatform = 'trae'; oauthOpen = true"
-        >
-          <QrCode :size="14" :stroke-width="1.9" />
-          {{ t("accounts.scanTrae") }}
+          {{ t("accounts.scanLogin") }}
         </button>
         <button
           type="button"
@@ -1718,8 +1714,36 @@ const confirmText = computed(() => {
             {{ recycle.items.length }}
           </span>
         </button>
+        <!-- 手动同步：启动、进页、后台轮询共用同一份去重后的请求，不会重复打接口 -->
+        <button
+          type="button"
+          class="inline-flex items-center justify-center rounded-control p-2 text-muted transition-colors hover:bg-line-soft hover:text-ink disabled:opacity-60"
+          :disabled="loading"
+          :title="loading ? t('accounts.sync.refreshing') : t('accounts.sync.refreshHint')"
+          :aria-label="loading ? t('accounts.sync.refreshing') : t('accounts.sync.refresh')"
+          @click="refreshAll"
+        >
+          <Loader2 v-if="loading" :size="14" :stroke-width="1.9" class="animate-spin" />
+          <RefreshCw v-else :size="14" :stroke-width="1.9" />
+        </button>
       </template>
     </PageHeader>
+
+    <div
+      v-if="syncError"
+      class="mt-3 flex flex-wrap items-center gap-2 rounded-control border border-warn/30 bg-warn-soft px-3 py-2 text-body-sm text-warn"
+    >
+      <AlertTriangle :size="14" :stroke-width="1.9" class="shrink-0" />
+      <span class="flex-1">{{ t("accounts.sync.failed") }}</span>
+      <button
+        type="button"
+        class="shrink-0 font-medium underline decoration-dotted"
+        :disabled="loading"
+        @click="refreshAll"
+      >
+        {{ t("accounts.sync.retry") }}
+      </button>
+    </div>
 
     <!-- 首启清单跟着首页走：工作台下线后，号池是新用户第一屏。 -->
     <OnboardingChecklist class="mt-4" />
@@ -1752,7 +1776,7 @@ const confirmText = computed(() => {
         <button
           type="button"
           class="inline-flex items-center gap-1.5 rounded-control border border-brand/40 bg-surface px-2.5 py-1.5 text-body-sm font-medium text-brand-dark transition-colors hover:bg-brand-soft disabled:opacity-60"
-          :disabled="checkupBusy || Boolean(credentialBusy) || activityBusy || !accounts.length"
+          :disabled="checkupBusy || credentialBusy || activityBusy || !accounts.length"
           :title="t('accounts.checkup.hint')"
           @click="runPoolCheckup"
         >
@@ -1855,39 +1879,14 @@ const confirmText = computed(() => {
       <button
         type="button"
         class="inline-flex items-center gap-1.5 rounded-control border border-line bg-surface px-2.5 py-1.5 text-body-sm text-ink-soft transition-colors hover:border-line-strong hover:text-ink disabled:opacity-60"
-        :disabled="Boolean(credentialBusy) || checkupBusy"
-        :title="t('accounts.credential.checkHint')"
-        @click="runCredentialSweep('check')"
-      >
-        <Loader2
-          v-if="credentialBusy === 'check'"
-          :size="12"
-          :stroke-width="2"
-          class="animate-spin"
-        />
-        <ShieldCheck v-else :size="12" :stroke-width="2" />
-        {{
-          credentialBusy === "check"
-            ? t("accounts.credential.checking")
-            : t("accounts.credential.check")
-        }}
-      </button>
-      <button
-        type="button"
-        class="inline-flex items-center gap-1.5 rounded-control border border-line bg-surface px-2.5 py-1.5 text-body-sm text-ink-soft transition-colors hover:border-line-strong hover:text-ink disabled:opacity-60"
-        :disabled="Boolean(credentialBusy) || checkupBusy"
+        :disabled="credentialBusy || checkupBusy"
         :title="t('accounts.credential.refreshHint')"
-        @click="runCredentialSweep('due')"
+        @click="runCredentialRenew()"
       >
-        <Loader2
-          v-if="credentialBusy === 'due'"
-          :size="12"
-          :stroke-width="2"
-          class="animate-spin"
-        />
+        <Loader2 v-if="credentialBusy" :size="12" :stroke-width="2" class="animate-spin" />
         <RefreshCw v-else :size="12" :stroke-width="2" />
         {{
-          credentialBusy === "due"
+          credentialBusy
             ? t("accounts.credential.refreshing")
             : t("accounts.credential.refresh")
         }}
@@ -1895,7 +1894,7 @@ const confirmText = computed(() => {
       <button
         type="button"
         class="inline-flex items-center gap-1.5 rounded-control border border-brand/40 bg-surface px-2.5 py-1.5 text-body-sm text-brand-dark transition-colors hover:bg-brand-soft disabled:opacity-60"
-        :disabled="activityBusy || Boolean(credentialBusy) || checkupBusy"
+        :disabled="activityBusy || credentialBusy || checkupBusy"
         :title="t('accounts.batchRun.hint', { count: selectedActivityItems })"
         @click="runActivitiesFor()"
       >
@@ -2107,18 +2106,10 @@ const confirmText = computed(() => {
           <button
             type="button"
             class="inline-flex items-center gap-1.5 rounded-control bg-brand px-3 py-1.5 text-body-sm font-medium text-white transition-colors hover:bg-brand-dark"
-            @click="oauthPlatform = 'workbuddy'; oauthOpen = true"
+            @click="oauthOpen = true"
           >
             <QrCode :size="13" :stroke-width="1.9" />
-            {{ t("accounts.scanWorkbuddy") }}
-          </button>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 rounded-control border border-line px-3 py-1.5 text-body-sm text-ink-soft transition-colors hover:border-line-strong hover:text-ink"
-            @click="oauthPlatform = 'trae'; oauthOpen = true"
-          >
-            <QrCode :size="13" :stroke-width="1.9" />
-            {{ t("accounts.scanTrae") }}
+            {{ t("accounts.scanLogin") }}
           </button>
           <button
             type="button"
@@ -2177,7 +2168,7 @@ const confirmText = computed(() => {
           @edit-note="openNote"
           @filter="applyRisk"
           @preview="loadPreview"
-          @refresh-credential="(item) => runCredentialSweep('due', [item.id])"
+          @refresh-credential="(item) => runCredentialRenew([item.id])"
           @relogin="openRelogin"
           @reimport="reimportFromClient"
           @run-activity="(item) => runActivitiesFor([item.id])"
