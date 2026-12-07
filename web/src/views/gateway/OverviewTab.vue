@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onActivated, onDeactivated, ref, watch } from "vue";
 import { Activity, KeyRound, Radar, ScrollText, Users } from "lucide-vue-next";
 import SectionCard from "../../components/SectionCard.vue";
 import SelectMenu from "../../components/SelectMenu.vue";
@@ -31,13 +31,18 @@ const pool = computed(() => store.pool);
 /** 额度闭环台账：最近一轮评估看到谁耗尽/偏低、做了什么、为什么。 */
 const quota = ref<QuotaState | null>(null);
 const quotaBusy = ref(false);
+const quotaLoading = ref(false);
 
 async function loadQuota(): Promise<void> {
+  if (quotaBusy.value || quotaLoading.value) return;
+  quotaLoading.value = true;
   try {
     quota.value = await api.quota();
   } catch {
     // 台账读不到不影响本页其余信息。
     quota.value = null;
+  } finally {
+    quotaLoading.value = false;
   }
 }
 
@@ -54,7 +59,21 @@ async function runQuota(dryRun: boolean): Promise<void> {
   }
 }
 
-onMounted(loadQuota);
+// KeepAlive 子页：切回时重读额度台账；容器手动 / 定时刷新时，只有当前可见才重读。
+const active = ref(false);
+onActivated(() => {
+  active.value = true;
+  void loadQuota();
+});
+onDeactivated(() => {
+  active.value = false;
+});
+watch(
+  () => store.refreshSignal,
+  () => {
+    if (active.value) void loadQuota();
+  },
+);
 
 /** 账号池状态的中文文案存 key：常量在模块级，直接调 t() 切语言不会更新。 */
 const STATE_TEXT_KEY: Record<string, MessageKey> = {

@@ -3,14 +3,22 @@ import { t } from "../lib/i18n";
 import {
   api,
   type Account,
+  type ActivityBrief,
   type ActivityCampaign,
+  type ActivityCatalog,
+  type ActivityCatalogEntry,
+  type ActivityCatalogVersion,
+  type ActivityRun,
+  type ActivityToday,
   type ClientDetection,
   type CredentialHealth,
   type CreditInfo,
   type Detection,
   type HealthInfo,
+  type OverviewPulse,
+  type Preferences,
+  type PreferencesPatch,
   type ScopeInfo,
-  type Snapshot,
 } from "../api";
 
 /**
@@ -26,7 +34,6 @@ export const clientDetections = ref<ClientDetection[]>([]);
 export const accounts = ref<Account[]>([]);
 export const credits = ref<Record<string, CreditInfo>>({});
 export const creditsLoading = ref(false);
-export const snapshots = ref<Snapshot[]>([]);
 export const health = ref<HealthInfo | null>(null);
 export const loading = ref(false);
 
@@ -88,10 +95,6 @@ export function isImplementedScope(key: string): boolean {
   return scopes.value.some((item) => item.key === key && item.implemented);
 }
 
-export const currentScope = computed(
-  () => scopes.value.find((item) => item.key === scope.value) ?? null,
-);
-
 export const accountCount = computed(() => accounts.value.length);
 
 /** 侧栏活动角标：有可执行项的活动个数（不是账号数，避免和号池徽标重复）。 */
@@ -101,8 +104,8 @@ export const activityActionable = ref(0);
 export const healthUnhandled = ref(0);
 
 /**
- * 近 24 小时自动处置次数：和健康角标同一次请求返回，概览横幅直接复用，
- * 不额外打一次接口。读不到就是 null，横幅不渲染，不编 0。
+ * 近 24 小时自动处置次数：和健康角标同一次请求返回，健康页摘要直接复用，
+ * 不额外打一次接口。读不到就是 null，摘要不渲染，不编 0。
  */
 export const healthAutoStats = ref<{
   ok24h: number;
@@ -132,16 +135,133 @@ export function setActivityActionable(campaigns: ActivityCampaign[]): void {
   activityActionable.value = campaigns.filter((item) => item.actionable > 0).length;
 }
 
+/**
+ * 今日速览：和活动角标同一次请求返回，号池「今日待做」直接复用，
+ * 不再单独打一次 overview 接口，也避免两处数字各算一遍。
+ */
+export const activityPulse = ref<OverviewPulse | null>(null);
+
+/**
+ * 每个账号的活动余量：和角标、今日速览来自同一次 overview 请求。
+ * 号池卡片直接读这里，不再单独请求 `/api/activities`，同一份检测只拉一次。
+ */
+export const activityBriefs = ref<Record<string, ActivityBrief>>({});
+
 export function loadActivityActionable(): Promise<void> {
   return once("activityActionable", async () => {
     try {
       const data = await api.overviewActionables();
       setActivityActionable(data.campaigns ?? []);
+      activityPulse.value = data.pulse ?? null;
+      activityBriefs.value = data.activityBriefs ?? {};
     } catch {
       // 角标是辅助信息，取不到就不亮，不影响主界面。
       activityActionable.value = 0;
+      activityPulse.value = null;
+      activityBriefs.value = {};
     }
   });
+}
+
+// ---------- 活动执行流水 ----------
+//
+// 活动页与任务中心抽屉看的是同一份流水：30 秒内重复打开不再各打一次接口，
+// 执行 / 重跑后传 force=true 立即回读最新结果。
+
+export const activityRuns = ref<ActivityRun[]>([]);
+export const activityToday = ref<ActivityToday | null>(null);
+let activityRunsAt = 0;
+let activityTodayAt = 0;
+
+function fresh(at: number): boolean {
+  return at > 0 && Date.now() - at < 30_000;
+}
+
+export function loadActivityRuns(force = false): Promise<ActivityRun[]> {
+  if (!force && fresh(activityRunsAt)) return Promise.resolve(activityRuns.value);
+  return once("activityRuns", async () => {
+    const data = await api.activityRuns(7, 200);
+    activityRuns.value = data.runs;
+    activityRunsAt = Date.now();
+    return activityRuns.value;
+  });
+}
+
+export function loadActivityToday(force = false): Promise<ActivityToday> {
+  if (!force && activityToday.value && fresh(activityTodayAt)) {
+    return Promise.resolve(activityToday.value);
+  }
+  return once("activityToday", async () => {
+    const data = await api.activityToday();
+    activityToday.value = data;
+    activityTodayAt = Date.now();
+    return data;
+  });
+}
+
+// ---------- 活动目录 ----------
+//
+// 活动页与计划任务的「可执行活动」选择器读同一份目录；目录很少变，
+// 但没必要在每次切页时重拉一次，这里只保留一份。
+
+export const activityCatalog = ref<ActivityCatalogEntry[]>([]);
+export const activityCatalogMeta = ref<ActivityCatalog | null>(null);
+export const activityCatalogVersion = ref<ActivityCatalogVersion | null>(null);
+let activityCatalogAt = 0;
+let activityCatalogVersionAt = 0;
+
+export function loadActivityCatalog(force = false): Promise<ActivityCatalog> {
+  if (
+    !force &&
+    activityCatalog.value.length &&
+    activityCatalogMeta.value &&
+    Date.now() - activityCatalogAt < 5 * 60_000
+  ) {
+    return Promise.resolve(activityCatalogMeta.value);
+  }
+  return once("activityCatalog", async () => {
+    const data = await api.activityCatalog();
+    activityCatalog.value = data.entries;
+    activityCatalogMeta.value = data;
+    activityCatalogAt = Date.now();
+    return data;
+  });
+}
+
+export function loadActivityCatalogVersion(force = false): Promise<ActivityCatalogVersion> {
+  if (!force && activityCatalogVersion.value && Date.now() - activityCatalogVersionAt < 60_000) {
+    return Promise.resolve(activityCatalogVersion.value);
+  }
+  return once("activityCatalogVersion", async () => {
+    const data = await api.activityCatalogVersion();
+    activityCatalogVersion.value = data;
+    activityCatalogVersionAt = Date.now();
+    return data;
+  });
+}
+
+// ---------- 偏好设置 ----------
+//
+// 偏好被设置页的多个分栏同时读取（外观 / 账号与切换 / 自动化 / 数据与备份 /
+// 客户端与环境 / 首启引导）。以前每处各打一次 GET /api/preferences，改一处
+// 其它页面也不会同步；现在只从这里读写，一次请求、处处一致。
+
+export const preferences = ref<Preferences | null>(null);
+
+/** 拉取共享偏好；失败照常抛错，旧值保留，由调用方决定是否提示。 */
+export function loadPreferences(): Promise<Preferences> {
+  return once("preferences", async () => {
+    const data = await api.preferences();
+    preferences.value = data;
+    return data;
+  });
+}
+
+/** 保存偏好并回写共享状态；失败照常抛错，由调用方提示。 */
+export async function savePreferences(patch: PreferencesPatch): Promise<Preferences> {
+  const next = await api.savePreferences(patch);
+  preferences.value = next;
+  return next;
 }
 
 const CREDENTIAL_WARN_MS = 7 * 24 * 60 * 60 * 1000;
@@ -199,11 +319,13 @@ export async function loadHealth(): Promise<void> {
   health.value = await api.health();
 }
 
-export async function loadDetection(): Promise<void> {
+export async function loadDetection(): Promise<boolean> {
   try {
     detection.value = await api.detect(scope.value);
+    return true;
   } catch {
     detection.value = null;
+    return false;
   }
 }
 
@@ -271,26 +393,20 @@ export function loadCredentialHealth(): Promise<void> {
   });
 }
 
-export function loadBackups(): Promise<void> {
-  const current = scope.value;
-  return once(`backups:${current}`, async () => {
-    const data = await api.backups(current);
-    snapshots.value = data.snapshots;
-  });
-}
-
 /** 积分与到期时间。单独加载：它要发网络请求，失败不应拖垮号池列表。 */
-export async function loadCredits(refresh = false): Promise<void> {
+export async function loadCredits(refresh = false): Promise<boolean> {
   if (!accounts.value.length) {
     credits.value = {};
-    return;
+    return true;
   }
   creditsLoading.value = true;
   try {
     const data = await api.credits(refresh);
     credits.value = data.credits;
+    return true;
   } catch {
     // 查询失败时保留旧值（可能只是网络抖动），不清空以免界面闪成「未知」。
+    return false;
   } finally {
     creditsLoading.value = false;
   }
@@ -322,7 +438,6 @@ export async function refreshAll(): Promise<void> {
       loadDetections,
       loadAccounts,
       loadCredentialHealth,
-      loadBackups,
       loadActivityActionable,
       loadHealthBadge,
     ]);
@@ -336,7 +451,6 @@ export async function refreshAll(): Promise<void> {
 
 export async function changeScope(next: string): Promise<void> {
   scope.value = next;
-  snapshots.value = [];
   detection.value = null;
   // 账号列表是合并的，不随客户端切换清空；只刷新检测与备份。
   await refreshAll();

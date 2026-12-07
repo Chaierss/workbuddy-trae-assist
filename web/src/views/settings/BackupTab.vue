@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onActivated, ref } from "vue";
 import { AlertTriangle, CheckCircle2, FileLock2, RotateCcw, ShieldAlert } from "lucide-vue-next";
 import ConfirmDialog from "../../components/ConfirmDialog.vue";
 import SectionCard from "../../components/SectionCard.vue";
@@ -10,13 +10,13 @@ import {
   formatBytes,
   formatTime,
   type GlobalBackupPart,
-  type Preferences,
   type RestorePending,
   type RestoreResult,
   type Snapshot,
 } from "../../api";
 import { desktop } from "../../lib/desktop";
 import { t } from "../../lib/i18n";
+import { loadPreferences, preferences as prefs, savePreferences } from "../../stores/app";
 import { runTask } from "../../stores/tasks";
 // ---------- 全局备份（本工具自己的数据，按分区勾选） ----------
 //
@@ -29,15 +29,13 @@ const busy = ref(false);
 
 // ---------- 每日自动备份开关（`autoGlobalBackup`，默认开） ----------
 
-const prefs = ref<Preferences | null>(null);
 const prefsBusy = ref(false);
 
 async function loadPrefs(): Promise<void> {
   try {
-    prefs.value = await api.preferences();
+    await loadPreferences();
   } catch (error) {
     // 开关拿不到就置灰，不拦着用户手动备份。
-    prefs.value = null;
     globalFailed.value = true;
     globalMessage.value = (error as Error).message;
   }
@@ -47,9 +45,7 @@ async function toggleAuto(): Promise<void> {
   if (!prefs.value || prefsBusy.value) return;
   prefsBusy.value = true;
   try {
-    prefs.value = await api.savePreferences({
-      autoGlobalBackup: !prefs.value.autoGlobalBackup,
-    });
+    await savePreferences({ autoGlobalBackup: !prefs.value.autoGlobalBackup });
   } catch (error) {
     globalFailed.value = true;
     globalMessage.value = (error as Error).message;
@@ -161,7 +157,7 @@ async function loadGlobal(): Promise<void> {
 /** 把当前勾选写进偏好，自动备份从此用这个范围。 */
 async function persistParts(next: string[]): Promise<void> {
   try {
-    prefs.value = await api.savePreferences({ autoGlobalParts: next });
+    await savePreferences({ autoGlobalParts: next });
   } catch (error) {
     globalFailed.value = true;
     globalMessage.value = (error as Error).message;
@@ -280,7 +276,8 @@ async function verifyGlobal(snapshot: Snapshot): Promise<void> {
   }
 }
 
-onMounted(() => {
+// KeepAlive 子页：每次切回都刷新备份点与恢复状态，避免看到过期的列表。
+onActivated(() => {
   void loadPrefs();
   void loadGlobal();
   void loadRestoreStatus();

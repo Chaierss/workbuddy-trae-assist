@@ -6,7 +6,13 @@ import {
   type MigrationPreview,
   type SwitchReport,
 } from "../api";
-import { accounts, clientDetections, refreshAll } from "../stores/app";
+import {
+  accounts,
+  clientDetections,
+  loadPreferences,
+  preferences,
+  refreshAll,
+} from "../stores/app";
 import { refreshOnboarding } from "./onboarding";
 import { track } from "./metrics";
 
@@ -96,7 +102,8 @@ export async function confirmSwitch(): Promise<void> {
     // 读不到就按默认（自动重启），不因为一次偏好请求失败阻断切换本身。
     let relaunchAfterSwitch = true;
     try {
-      relaunchAfterSwitch = (await api.preferences()).relaunchAfterSwitch;
+      await loadPreferences();
+      relaunchAfterSwitch = preferences.value?.relaunchAfterSwitch ?? true;
     } catch {
       relaunchAfterSwitch = true;
     }

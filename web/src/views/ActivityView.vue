@@ -42,20 +42,29 @@ import OfficialActivitiesPanel from "../components/activity/OfficialActivitiesPa
 import { safeActivityUrl } from "../lib/activity";
 import { normalizeActivityReport } from "../lib/runReport";
 import { acknowledgeGrowthNotice, growthNoticeAcknowledged } from "../lib/growthNotice";
+import { pushToast, toastError, toastSuccess } from "../lib/toast";
 import { runTask, taskDrawerOpen, taskDrawerTab } from "../stores/tasks";
-import { setActivityActionable } from "../stores/app";
+import {
+  activityCatalog as catalog,
+  activityCatalogMeta as catalogMeta,
+  activityCatalogVersion as catalogVersion,
+  activityRuns as runs,
+  loadAccounts,
+  loadActivityCatalog,
+  loadActivityCatalogVersion,
+  loadActivityRuns,
+  setActivityActionable,
+  accounts as poolAccounts,
+} from "../stores/app";
 import { t, type MessageKey } from "../lib/i18n";
 import { refreshOnboardingSignals } from "../lib/onboarding";
 import {
   api,
   type AccountActivities,
   type ActivityCampaign,
-  type ActivityCatalog,
   type ActivityCatalogEntry,
-  type ActivityCatalogVersion,
   type ActivityDeadline,
   type ActivityItem,
-  type ActivityRun,
   type ActivityRunReport,
   type ActivityState,
   type ActivitySummary,
@@ -71,7 +80,12 @@ function readTab(raw: unknown): Tab {
   return raw === "accounts" || raw === "todo" || raw === "runs" ? "accounts" : "official";
 }
 
-const tab = ref<Tab>(readTab(route.query.tab));
+const tab = ref<Tab>(route.query.account && !route.query.tab ? "accounts" : readTab(route.query.tab));
+
+// 从号池卡片 / 批量条跳来时带 `?account=`：地址栏补上 tab，刷新后仍落在账号任务。
+if (route.query.account && route.query.tab !== "accounts") {
+  void router.replace({ query: { ...route.query, tab: "accounts" } });
+}
 
 function normalizeLegacyTab(raw: unknown): void {
   if (raw !== "todo" && raw !== "runs") return;
@@ -245,9 +259,7 @@ interface AccountBase {
   scope: string;
 }
 
-const catalog = ref<ActivityCatalogEntry[]>([]);
-const catalogMeta = ref<ActivityCatalog | null>(null);
-const knownAccounts = ref<AccountBase[]>([]);
+
 const pool = ref<AccountActivities[]>([]);
 const summary = ref<ActivitySummary | null>(null);
 const campaigns = ref<ActivityCampaign[]>([]);
@@ -260,11 +272,8 @@ const error = ref<string | null>(null);
 const platformFilter = ref<"all" | "workbuddy" | "trae">("all");
 const hideDone = ref(false);
 const runReport = ref<ActivityRunReport | null>(null);
-/** 最近执行流水：落库的是每轮最终结论，用来回看「为什么失败」。 */
-const runs = ref<ActivityRun[]>([]);
 const runningTargets = ref<Set<string>>(new Set());
 const expanded = ref<Set<string>>(new Set());
-const toast = ref<string | null>(null);
 /** 截止雷达：只读本地快照，没有 periodEnd 的活动不会出现在这里。 */
 const deadlines = ref<ActivityDeadline[]>([]);
 
@@ -338,8 +347,13 @@ function entryOf(
 
 /** 号池清单的兜底：账号接口失败但检测成功时，用检测结果里的账号补上，避免整页空白。 */
 const accountBases = computed<AccountBase[]>(() =>
-  knownAccounts.value.length
-    ? knownAccounts.value
+  poolAccounts.value.length
+    ? poolAccounts.value.map((account) => ({
+        id: account.id,
+        displayName: account.displayName,
+        platform: account.platform,
+        scope: account.scope,
+      }))
     : pool.value.map((item) => ({
         id: item.accountId,
         displayName: item.displayName,
@@ -489,11 +503,26 @@ function selectAllAutomatable(): void {
   selectedAccountIds.value = new Set(automatableAccounts.value.map((item) => item.id));
 }
 
+/**
+ * 号池带过来的 `?account=`：首次拿到检测结果时预选这一个号。
+ * 只生效一次，后续轮询不会反复覆盖用户手动勾选。
+ */
+let linkedAccountApplied = false;
+function applyLinkedAccount(): void {
+  if (linkedAccountApplied) return;
+  const id = typeof route.query.account === "string" ? route.query.account : "";
+  if (!id) return;
+  linkedAccountApplied = true;
+  if ((accountActionables.value.get(id) ?? 0) > 0) {
+    selectedAccountIds.value = new Set([id]);
+  }
+}
+
 function runSelectedAccounts(): void {
   // 只跑仍然「可自动」的账号：筛选/检测变化后留下的过期选中项直接丢弃。
   const targets = [...selectedAccountIds.value].filter((id) => accountActionables.value.has(id));
   if (!targets.length) {
-    showToast(t("activity.toastNothingToRun"));
+    pushToast(t("activity.toastNothingToRun"));
     return;
   }
   void execute(targets);
@@ -541,30 +570,14 @@ const runAllHint = computed(() => {
     : t("activity.runAllHint");
 });
 
-function showToast(message: string): void {
-  toast.value = message;
-  window.clearTimeout((showToast as unknown as { timer?: number }).timer);
-  (showToast as unknown as { timer?: number }).timer = window.setTimeout(() => {
-    toast.value = null;
-  }, 2600);
-}
-
 async function load(refresh = false): Promise<void> {
   busy.value = true;
   error.value = null;
   try {
-    const [catalogResult, accountsResult] = await Promise.all([
-      api.activityCatalog(),
-      api.mergedAccounts(),
-    ]);
-    catalog.value = catalogResult.entries;
-    catalogMeta.value = catalogResult;
-    knownAccounts.value = accountsResult.accounts.map((account) => ({
-      id: account.id,
-      displayName: account.displayName,
-      platform: account.platform,
-      scope: account.scope,
-    }));
+    // 账号清单与号池共用同一份 store：不再单独打一次账号接口，
+    // 号池里刚导入 / 删除的号，活动页进来就能看到。
+    // 目录与号池清单都读共享状态：切页回来不重复拉目录。
+    await Promise.all([loadActivityCatalog(), loadAccounts()]);
 
     const data = await api.activities(refresh);
     pool.value = data.accounts;
@@ -574,7 +587,9 @@ async function load(refresh = false): Promise<void> {
     // 不必等下一次整页刷新，避免「已经处理过还一直挂个 1」。
     setActivityActionable(campaigns.value);
     detectedAt.value = data.detectedAt;
-    void loadRuns();
+    applyLinkedAccount();
+    // 手动刷新 / 执行完成后强制回读流水；普通进入则复用 30 秒内的共享结果。
+    void loadRuns(refresh);
     void loadCatalogVersion();
     void loadDeadlines();
   } catch (cause) {
@@ -584,12 +599,11 @@ async function load(refresh = false): Promise<void> {
   }
 }
 
-async function loadRuns(): Promise<void> {
+async function loadRuns(force = false): Promise<void> {
   try {
-    runs.value = (await api.activityRuns(7, 200)).runs;
+    await loadActivityRuns(force);
   } catch {
-    // 流水只是辅助信息，读不到不影响活动页主流程。
-    runs.value = [];
+    // 流水只是辅助信息：读不到保留上一次结果，不影响活动页主流程。
   }
 }
 
@@ -603,13 +617,11 @@ async function loadDeadlines(): Promise<void> {
 }
 
 /** 目录版本：只提示「上次执行用的目录与现在不同」，不改任何东西。 */
-const catalogVersion = ref<ActivityCatalogVersion | null>(null);
-
 async function loadCatalogVersion(): Promise<void> {
   try {
-    catalogVersion.value = await api.activityCatalogVersion();
+    await loadActivityCatalogVersion();
   } catch {
-    catalogVersion.value = null;
+    // 目录版本只是提示信息，读不到保留上一次结果。
   }
 }
 
@@ -623,13 +635,13 @@ async function rerunFailed(): Promise<void> {
     const report = await api.rerunActivities();
     runReport.value = report;
     if (report.rerun) {
-      showToast(t("activity.rerunDone", { count: report.rerun }));
+      toastSuccess(t("activity.rerunDone", { count: report.rerun }));
     } else {
-      showToast(t("activity.rerunNone"));
+      pushToast(t("activity.rerunNone"));
     }
     await load(true);
   } catch (cause) {
-    showToast((cause as Error).message);
+    toastError((cause as Error).message);
   } finally {
     rerunBusy.value = false;
   }
@@ -639,7 +651,7 @@ async function rerunFailed(): Promise<void> {
 async function recheck(): Promise<void> {
   if (busy.value) return;
   await load(true);
-  if (!error.value) showToast(t("activity.rechecked"));
+  if (!error.value) toastSuccess(t("activity.rechecked"));
 }
 
 /**
@@ -684,7 +696,7 @@ async function execute(accountIds?: string[], keys?: string[]): Promise<void> {
           group.entries.filter((entry) => entry.actionable).map((entry) => entry.accountId),
         );
   if (!targets.length && !keys?.length) {
-    showToast(t("activity.toastNothingToRun"));
+    pushToast(t("activity.toastNothingToRun"));
     return;
   }
   const unique = Array.from(new Set(targets));
@@ -732,10 +744,10 @@ async function runTargets(targets: string[], keys?: string[]): Promise<void> {
     // 再叠一个「执行完成」只是重复告知。只有跳过 / 失败 / 未知才需要说明。
     if (!report.summary.total) {
       runReport.value = null;
-      showToast(t("activity.toastNothingToRun"));
+      pushToast(t("activity.toastNothingToRun"));
     } else if (skipped || failed || unknown) {
       runReport.value = report;
-      showToast(t("activity.toastRunDone", { ok: report.summary.ok, skipped, failed }));
+      pushToast(t("activity.toastRunDone", { ok: report.summary.ok, skipped, failed }));
     } else {
       runReport.value = null;
     }
@@ -744,7 +756,7 @@ async function runTargets(targets: string[], keys?: string[]): Promise<void> {
     refreshOnboardingSignals();
     await load(true);
   } catch (cause) {
-    showToast((cause as Error).message);
+    toastError((cause as Error).message);
   } finally {
     running.value = false;
     runningKeys.value = null;
@@ -1283,15 +1295,6 @@ const runReportView = computed(() =>
       </article>
     </SectionCard>
     </template>
-
-    <Teleport to="body">
-      <div
-        v-if="toast"
-        class="fixed bottom-8 left-1/2 z-[60] -translate-x-1/2 rounded-control bg-ink px-4 py-2.5 text-body-sm text-white"
-      >
-        {{ toast }}
-      </div>
-    </Teleport>
 
     <ConfirmDialog
       :open="pendingRun !== null"

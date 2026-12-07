@@ -28,6 +28,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import shutil
 import time
 from dataclasses import dataclass
@@ -62,7 +63,9 @@ OBSERVATION_SUFFIX = ".observation.json"
 # `~/.workbuddy/binaries/python/...` 这类运行时路径同样含 "workbuddy"，
 # 子串判断会把 chaierww 自身后端等无关进程一并杀掉。
 # Linux 上同一个二进制没有 .exe 后缀，按小写产品名匹配。
-CLIENT_EXE_NAMES = ("workbuddy.exe",) if os.name == "nt" else ("workbuddy",)
+CLIENT_EXE_NAMES = (
+    ("workbuddy.exe", "workbuddy-app.exe") if os.name == "nt" else ("workbuddy",)
+)
 _BOM = b"\xef\xbb\xbf"
 
 
@@ -284,28 +287,68 @@ def default_paths() -> WorkBuddyPaths:
     return _linux_paths()
 
 
+def _versioned_apps(launcher: Path) -> tuple[Path, ...]:
+    """新版客户端把真正的 Electron 主程序放进 ``versions/<版本>/WorkBuddy-app.exe``。
+
+    外层 ``WorkBuddy.exe`` 只是启动器；拿它跑 ``ELECTRON_RUN_AS_NODE`` 只会输出
+    启动日志，protector key 会变成每次不同的哈希，导致信封解不开。
+    """
+    root = launcher.parent / "versions"
+    if not root.is_dir():
+        return ()
+    try:
+        apps = sorted(
+            root.glob("*/WorkBuddy-app.exe"),
+            key=lambda item: [int(part) for part in re.findall(r"\d+", item.parent.name)],
+            reverse=True,
+        )
+    except OSError:
+        return ()
+    return tuple(app for app in apps if app.is_file())
+
+
+def _launcher_for(app: Path) -> Path:
+    """版本目录主程序 → 外层启动器；普通安装路径原样返回。"""
+    if len(app.parents) < 3 or app.parents[1].name.lower() != "versions":
+        return app
+    root = app.parents[2]
+    for name in ("WorkBuddy.exe", "workbuddy.exe"):
+        candidate = root / name
+        if candidate.is_file():
+            return candidate
+    return app
+
+
 def _windows_paths() -> WorkBuddyPaths:
     state_dir = _local_appdata() / "CodeBuddyExtension" / "Data" / "Public" / "auth"
     # 装在非默认位置（比如自选盘符）的用户用这个变量指定，比猜路径可靠。
     override = os.environ.get("CHAIERWW_WORKBUDDY_APP")
-    candidates = tuple(
-        c
-        for c in (
-            Path(override) if override else None,
-            *_registry_app_candidates(),
-            _local_appdata() / "Programs" / "WorkBuddy" / "WorkBuddy.exe",
-            (
-                Path(os.environ.get("PROGRAMFILES", "C:/Program Files"))
-                / "WorkBuddy"
-                / "WorkBuddy.exe"
-            ),
-        )
-        if c is not None
+    bases = (
+        Path(override) if override else None,
+        *_registry_app_candidates(),
+        _local_appdata() / "Programs" / "WorkBuddy" / "WorkBuddy.exe",
+        (
+            Path(os.environ.get("PROGRAMFILES", "C:/Program Files"))
+            / "WorkBuddy"
+            / "WorkBuddy.exe"
+        ),
     )
+    candidates: list[Path] = []
+    seen: set[str] = set()
+    for base in bases:
+        if base is None:
+            continue
+        # 版本目录里的 WorkBuddy-app.exe 优先，外层启动器只作兜底。
+        for path in (*_versioned_apps(base), base):
+            key = str(path).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append(path)
     return WorkBuddyPaths(
         state_dir=state_dir,
         state_file=state_dir / STATE_FILENAME,
-        app_candidates=candidates,
+        app_candidates=tuple(candidates),
     )
 
 
@@ -964,18 +1007,21 @@ class WorkBuddyAdapter:
         app = self.app_path()
         if app is None:
             return False
+        # app_path 现在优先版本目录里的主程序；启动仍交给外层启动器，
+        # 单实例/更新检查这些逻辑都在启动器里。
+        target = _launcher_for(app)
         try:
             # 同 Trae：用 ShellExecute（`os.startfile`）而非 `Popen`。真机排障确认，
             # 从 WorkBuddy 派生的进程用 `Popen` 启动 Electron 客户端，渲染进程必崩
             # （renderer gone, -2147483645），而 ShellExecute（等价双击）能稳定拉起。
             if os.name == "nt":
-                os.startfile(str(app))  # type: ignore[attr-defined]
+                os.startfile(str(target))  # type: ignore[attr-defined]
             else:
                 import subprocess
 
                 env = sanitize_child_env(os.environ)
                 subprocess.Popen(
-                    [str(app)],
+                    [str(target)],
                     env=env,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,

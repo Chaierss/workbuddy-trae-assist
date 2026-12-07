@@ -5,6 +5,7 @@ import { activityEn, activityZh } from "./locales/activity";
 import { usageEn, usageZh } from "./locales/usage";
 import { settingsEn, settingsZh } from "./locales/settings";
 import { gatewayEn, gatewayZh } from "./locales/gateway";
+import { healthEn, healthZh } from "./locales/health";
 import { updateEn, updateZh } from "./locales/update";
 
 /**
@@ -27,6 +28,7 @@ const pairs = [
   { name: "usage", zh: usageZh, en: usageEn },
   { name: "settings", zh: settingsZh, en: settingsEn },
   { name: "gateway", zh: gatewayZh, en: gatewayEn },
+  { name: "health", zh: healthZh, en: healthEn },
   { name: "update", zh: updateZh, en: updateEn },
 ] as const;
 

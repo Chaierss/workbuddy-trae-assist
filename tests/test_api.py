@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
@@ -200,6 +201,36 @@ def test_switch_corrupt_credential_is_400_not_500(client):
     response = client.post("/api/switch/dry-run", json={"accountId": account.id})
     assert response.status_code == 400
     assert "凭据" in response.json()["detail"]
+
+
+def test_switch_history_merges_scopes_and_uses_camel_case(client):
+    """合并号池拿不到单一平台：不传 scope 时应把两个平台的记录一起返回。"""
+    now = "2026-12-07T08:00:00+00:00"
+    rows = [
+        ("job-wb", "workbuddy-cn", "acc-wb"),
+        ("job-trae", "trae-cn", "acc-trae"),
+    ]
+    for job_id, scope, account_id in rows:
+        client.app.state.conn.execute(
+            """
+            INSERT INTO switch_jobs (
+                id, scope, source_account_id, target_account_id, snapshot_id,
+                state, dry_run, failed_step, error, started_at, finished_at
+            ) VALUES (?, ?, NULL, ?, NULL, 'succeeded', 0, NULL, NULL, ?, ?)
+            """,
+            (job_id, scope, account_id, now, now),
+        )
+    client.app.state.conn.commit()
+
+    body = client.get("/api/switch/history").json()
+    assert {job["scope"] for job in body["jobs"]} == {"workbuddy-cn", "trae-cn"}
+    job = body["jobs"][0]
+    # 界面直接消费驼峰字段；蛇形键只在数据库里出现。
+    assert "targetAccountId" in job
+    assert "target_account_id" not in job
+
+    scoped = client.get("/api/switch/history", params={"scope": "trae-cn"}).json()
+    assert [item["id"] for item in scoped["jobs"]] == ["job-trae"]
 
 
 # ---------- 会话同步 ----------
@@ -705,6 +736,42 @@ def test_preferences_auto_global_parts_cleaned(client):
     assert empty.json()["autoGlobalParts"] == ["config"]
 
 
+def test_client_settings_write_then_restore_from_backup(client, tmp_path):
+    """写入自动落的备份必须能从界面恢复：否则「改坏了自己改回来」无从谈起。"""
+    from chaierww.domain.client_settings import ClientSettingsService
+
+    settings_file = tmp_path / "client" / "settings.json"
+    settings_file.parent.mkdir(parents=True)
+    settings_file.write_text('{\n  "autoLaunchDesired": false\n}\n', encoding="utf-8")
+    client.app.state.client_settings = ClientSettingsService(
+        settings_file, tmp_path / "client-backups"
+    )
+
+    snapshot = client.get("/api/client/settings").json()
+    written = client.put(
+        "/api/client/settings",
+        json={
+            "updates": {"autoLaunchDesired": True},
+            "confirmFingerprint": snapshot["fingerprint"],
+        },
+    ).json()
+    assert written["backupId"]
+    assert '"autoLaunchDesired": true' in settings_file.read_text(encoding="utf-8")
+
+    restored = client.post(
+        "/api/client/settings/restore", json={"backupId": written["backupId"]}
+    )
+    assert restored.status_code == 200
+    assert '"autoLaunchDesired": false' in settings_file.read_text(encoding="utf-8")
+    # 恢复前会把当前内容再备份一次，所以备份点不会因为恢复而减少。
+    assert restored.json()["backups"]
+
+    missing = client.post(
+        "/api/client/settings/restore", json={"backupId": "settings-not-there"}
+    )
+    assert missing.status_code == 400
+
+
 def test_migration_preview_is_read_only(client, tmp_path, monkeypatch):
     """GET /api/migration/preview 只读推演，不写任何文件 / 库 / 台账。"""
     import chaierww.domain.migration as migration_mod
@@ -1082,7 +1149,7 @@ def test_health_events_snapshot_and_ack(client):
     assert client.get("/api/health/events?state=bogus").status_code == 400
 
 
-def test_health_auto_actions_and_dispose(client):
+def test_health_auto_actions_and_dispose(client, monkeypatch):
     """自动处置对外只暴露「记录 + 立即执行」两个入口；默认开启，结果结构稳定。"""
     body = client.get("/api/health/auto-actions?limit=5").json()
     assert set(body) == {"items", "total", "checkedAt"}
@@ -1091,6 +1158,17 @@ def test_health_auto_actions_and_dispose(client):
     assert {"enabled", "busy", "refreshed", "rerunPairs"} <= set(result)
     assert result["enabled"] is True
     assert result["busy"] is False
+
+    # 用户显式点「立即处置」时带 force=true：开关关着也要执行这一轮。
+    calls: dict[str, bool] = {}
+
+    def _fake_dispose(*, force: bool = False) -> dict:
+        calls["force"] = force
+        return {"enabled": True, "busy": False, "message": "ok"}
+
+    monkeypatch.setattr(client.app.state.health, "auto_dispose", _fake_dispose)
+    assert client.post("/api/health/auto-dispose?force=true").json()["message"] == "ok"
+    assert calls["force"] is True
 
     # limit 越界由服务端收敛，不返回 400 —— 它只是展示上限，不是用户输入错误。
     assert client.get("/api/health/auto-actions?limit=0").status_code == 200
@@ -1366,7 +1444,15 @@ def test_overview_actionables_splits_four_sources(client, monkeypatch):
     )
 
     body = client.get("/api/overview/actionables").json()
-    assert set(body) == {"items", "pulse", "campaigns"}
+    assert set(body) == {"items", "pulse", "campaigns", "activityBriefs"}
+    # 号池卡片复用同一份检测结果，不再单独请求 /api/activities。
+    assert body["activityBriefs"][account_id] == {
+        "total": 1,
+        "done": 0,
+        "automated": 1,
+        "manual": 0,
+        "states": ["auto"],
+    }
     by_kind = {item["kind"]: item for item in body["items"]}
     assert set(by_kind) == {
         "credential",
@@ -1569,6 +1655,8 @@ def test_overview_actionables_is_read_only(client, monkeypatch):
     )
 
     history_before = client.get("/api/switch/history").json()
+    # 不传 scope 也必须是正常响应：合并号池的界面拿不到单一平台。
+    assert "jobs" in history_before
     backups_before = client.get("/api/backups").json()
     accounts_before = client.get("/api/accounts/merged").json()["accounts"]
 
@@ -2166,11 +2254,11 @@ def test_activity_today_splits_skipped_reasons(client):
             },
             {
                 "accountId": account.id,
-                "key": "workbuddy.daily_checkin",
+                "key": "workbuddy.black_cat",
                 "day": day,
                 "attempt": 1,
                 "status": "skipped",
-                "message": "今天已签到",
+                "message": "今天已领取",
                 "reward": None,
             },
             {
@@ -2203,6 +2291,155 @@ def test_activity_today_splits_skipped_reasons(client):
     assert body["reasons"]["detect"] == 1
     assert body["accounts"][0]["done"] == 1
     assert body["reward"] == 20.0
+
+
+def test_streak_substeps_use_readable_titles_and_aggregate_to_parent(client):
+    """连签的子步骤在流水里有中文名，在今日成效/收益里并回「连签里程」。
+
+    回归点：子步骤 key 不在活动目录里，旧实现会把裸 key 直接显示给用户，
+    并且趋势 / 收益把它们当成五个互不相关的活动。
+    """
+    account = _seed(client).account
+    day = datetime.now(UTC).astimezone().date().isoformat()
+    client.app.state.repository.record_activity_runs(
+        [
+            {
+                "accountId": account.id,
+                "key": "workbuddy.streak.gift",
+                "day": day,
+                "attempt": 1,
+                "status": "ok",
+                "message": "领取成功",
+                "reward": 5.0,
+            },
+            {
+                "accountId": account.id,
+                "key": "workbuddy.streak.lottery",
+                "day": day,
+                "attempt": 1,
+                "status": "skipped",
+                "message": "没有抽奖次数",
+                "reward": None,
+            },
+            {
+                "accountId": account.id,
+                "key": "workbuddy.streak.redeem",
+                "day": day,
+                "attempt": 1,
+                "status": "skipped",
+                "message": "没有可兑换的档位",
+                "reward": None,
+            },
+        ]
+    )
+
+    runs = client.get("/api/activities/runs").json()["runs"]
+    titles = {row["key"]: row["title"] for row in runs}
+    assert titles["workbuddy.streak.gift"] == "每日礼包"
+    assert titles["workbuddy.streak.lottery"] == "连签抽奖"
+    assert all(row["ended"] is False for row in runs)
+
+    today = client.get("/api/activities/today").json()
+    by_key = {item["key"]: item for item in today["byKey"]}
+    assert list(by_key) == ["workbuddy.streak"]
+    assert by_key["workbuddy.streak"]["title"] == "连签里程"
+    assert by_key["workbuddy.streak"]["ok"] == 1
+    assert by_key["workbuddy.streak"]["skipped"] == 2
+
+    rewards = client.get("/api/activities/rewards?days=7").json()
+    assert rewards["byKey"] == [
+        {"key": "workbuddy.streak", "title": "连签里程", "reward": 5.0}
+    ]
+
+    # 详情抽屉按父 key 查趋势时也要包含子步骤，否则「连签里程」会显示 0 次。
+    history = client.get(
+        "/api/activities/history?days=7&key=workbuddy.streak"
+    ).json()
+    today_row = next(
+        item for item in history["series"][0]["days"] if item["day"] == day
+    )
+    assert today_row == {
+        "day": day,
+        "ok": 1,
+        "skipped": 2,
+        "failed": 0,
+        "reward": 5.0,
+    }
+
+
+def test_activity_today_uses_latest_conclusion_not_every_attempt(client):
+    """同一天同一活动多次执行时，今日成效看最终结论。
+
+    回归背景：00:06 已签到成功，09:06 计划任务再检测时被上游 444 掐断，
+    09:22 补跑又显示「今日已签到」。流水是追加的，旧实现会把三条都算进去，
+    页面于是挂着「失败 3」，看起来像所有活动都没做成。
+    """
+    repository = client.app.state.repository
+    first = repository.upsert(
+        scope=SCOPE,
+        external_id="ext-ok-then-fail",
+        display_name="账号甲",
+        credential={"t": 1},
+    ).account.id
+    second = repository.upsert(
+        scope=SCOPE,
+        external_id="ext-fail-then-done",
+        display_name="账号乙",
+        credential={"t": 2},
+    ).account.id
+    day = datetime.now(UTC).astimezone().date().isoformat()
+    repository.record_activity_runs(
+        [
+            # 先成功后失败：成功过就不该再翻回失败。
+            {
+                "accountId": first,
+                "key": "trae.daily_checkin",
+                "day": day,
+                "status": "ok",
+                "message": "签到成功",
+                "reward": 5.0,
+            },
+            {
+                "accountId": first,
+                "key": "trae.daily_checkin",
+                "day": day,
+                "status": "failed",
+                "message": "检测失败：响应不是 JSON（HTTP 444）",
+            },
+            # 先失败后补跑确认「今日已签到」：以最后一次为准。
+            {
+                "accountId": second,
+                "key": "trae.daily_checkin",
+                "day": day,
+                "status": "failed",
+                "message": "检测失败：响应不是 JSON（HTTP 444）",
+            },
+            {
+                "accountId": second,
+                "key": "trae.daily_checkin",
+                "day": day,
+                "status": "skipped",
+                "message": "今日已签到",
+            },
+        ]
+    )
+
+    body = client.get("/api/activities/today").json()
+    assert body["total"] == 2
+    assert body["failed"] == 0
+    assert body["ok"] == 1
+    assert body["skipped"] == 1
+    assert body["reasons"]["done"] == 1
+    assert body["reward"] == 5.0
+    account = next(item for item in body["accounts"] if item["accountId"] == first)
+    assert account["ok"] == 1
+    assert account["failed"] == 0
+    row = next(item for item in body["byKey"] if item["key"] == "trae.daily_checkin")
+    assert row["failed"] == 0
+    # 已成功过的项也不该再出现在「失败待补跑」列表里。
+    assert all(
+        item["accountId"] != first for item in repository.activity_failures(day)
+    )
 
 
 def test_quota_state_is_readable_and_evaluable(client):

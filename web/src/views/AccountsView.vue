@@ -44,10 +44,8 @@ import {
   api,
   formatAmount,
   type Account,
-  type ActivityBrief,
   type CredentialRefreshReport,
   type MigrationPreview,
-  type OverviewPulse,
   type PoolCheckupIssue,
   type PoolCheckupReport,
   type PoolHealth,
@@ -58,6 +56,8 @@ import {
 } from "../api";
 import {
   accounts,
+  activityBriefs,
+  activityPulse,
   attentionCount,
   clientDetections,
   credentialHealth,
@@ -77,8 +77,8 @@ import {
 } from "../stores/app";
 import { track } from "../lib/metrics";
 import { openSwitch, switchFlow } from "../lib/switchFlow";
-import { acknowledgeGrowthNotice, growthNoticeAcknowledged } from "../lib/growthNotice";
 import { localeTag, t, type MessageKey } from "../lib/i18n";
+import { pushToast, toastError, toastSuccess } from "../lib/toast";
 import { runTask } from "../stores/tasks";
 
 const keyword = ref("");
@@ -91,7 +91,6 @@ const importing = ref(false);
 const exporting = ref(false);
 /** 凭据巡检进行中的模式：check 验活 / due 续期，null 表示空闲。 */
 const credentialBusy = ref(false);
-const toast = ref<string | null>(null);
 
 /**
  * 筛选口径：点顶部健康度卡片或卡片上的风险徽标即可筛出同一类账号。
@@ -126,8 +125,6 @@ const PAGE_SIZE = 24;
 const pageSize = ref(PAGE_SIZE);
 
 /** 今日待做 / 网关等汇总来自概览接口，取不到就整块不显示，不编数字。 */
-const pulse = ref<OverviewPulse | null>(null);
-
 const VIEW_KEY = "chaierww.pool-view";
 
 interface PoolViewPrefs {
@@ -273,10 +270,10 @@ async function saveNote(note: string): Promise<void> {
   try {
     await api.updateNote(account.id, note);
     noteDialog.open = false;
-    showToast(t("accounts.noteSaved"));
+    toastSuccess(t("accounts.noteSaved"));
     await refreshAll();
   } catch (error) {
-    showToast((error as Error).message);
+    toastError((error as Error).message);
   } finally {
     noteDialog.busy = false;
   }
@@ -328,7 +325,7 @@ async function saveGroup(value: string): Promise<void> {
   try {
     for (const id of targets) await api.updateGroup(id, value);
     groupDialog.open = false;
-    showToast(
+    toastSuccess(
       t("accounts.groupSaved", {
         count: targets.length,
         group: value || t("accounts.groupNone"),
@@ -336,7 +333,7 @@ async function saveGroup(value: string): Promise<void> {
     );
     await refreshAll();
   } catch (error) {
-    showToast((error as Error).message);
+    toastError((error as Error).message);
   } finally {
     groupDialog.busy = false;
   }
@@ -380,10 +377,28 @@ async function runCredentialRenew(accountIds?: string[]): Promise<void> {
       run: () => api.refreshCredentials("due", ids),
       message: t("tasks.receiptCredential", { count: ids.length }),
     });
-    showToast(credentialReportText(report));
+    pushToast(credentialReportText(report));
     await refreshAll();
   } catch (error) {
-    showToast((error as Error).message);
+    toastError((error as Error).message);
+  } finally {
+    credentialBusy.value = false;
+  }
+}
+
+/**
+ * 解除续期熔断：连续认证失败达到上限后自动续期会暂停，
+ * 这里清掉失败计数、把状态退回「未验证」，下一轮巡检即可恢复。
+ */
+async function resumeCredential(account: Account): Promise<void> {
+  if (credentialBusy.value) return;
+  credentialBusy.value = true;
+  try {
+    await api.clearCredentialFailures(account.id);
+    toastSuccess(t("accounts.credential.resumeDone", { name: account.displayName }));
+    await refreshAll();
+  } catch (error) {
+    toastError((error as Error).message);
   } finally {
     credentialBusy.value = false;
   }
@@ -459,7 +474,7 @@ async function runPoolCheckup(): Promise<void> {
     checkupOpen.value = true;
     await refreshAll();
   } catch (error) {
-    showToast((error as Error).message);
+    toastError((error as Error).message);
   } finally {
     checkupBusy.value = false;
   }
@@ -491,7 +506,7 @@ async function handleCheckupIssue(issue: PoolCheckupIssue): Promise<void> {
   if (issue.next === "release_isolation") {
     try {
       await api.releaseIsolation(account.id);
-      showToast(t("accounts.stability.released"));
+      toastSuccess(t("accounts.stability.released"));
       const report = checkup.value;
       if (report) {
         checkup.value = {
@@ -507,7 +522,7 @@ async function handleCheckupIssue(issue: PoolCheckupIssue): Promise<void> {
       }
       await refreshAll();
     } catch (error) {
-      showToast((error as Error).message);
+      toastError((error as Error).message);
     }
   }
 }
@@ -565,7 +580,7 @@ function openJsonImport(): void {
 const confirm = reactive({
   open: false,
   busy: false,
-  mode: "" as "" | "delete" | "batch-delete" | "export" | "purge" | "purge-all" | "activity-notice",
+  mode: "" as "" | "delete" | "batch-delete" | "export" | "purge" | "purge-all",
   /** `purge` / `purge-all` 模式下装的是回收站里的行（RecycleBinAccount 是 Account 的子类型）。 */
   account: null as Account | null,
 });
@@ -611,10 +626,10 @@ async function restoreFromRecycle(item: RecycleBinAccount): Promise<void> {
   recycle.busy = true;
   try {
     await api.restoreAccount(item.id);
-    showToast(t("accounts.recycle.restored", { name: item.displayName }));
+    toastSuccess(t("accounts.recycle.restored", { name: item.displayName }));
     await Promise.all([loadRecycleBin(), refreshAll()]);
   } catch (error) {
-    showToast((error as Error).message);
+    toastError((error as Error).message);
   } finally {
     recycle.busy = false;
   }
@@ -630,7 +645,7 @@ function askPurge(item: RecycleBinAccount): void {
 /** 弹确认框：清空回收站。空的就别弹了，直接说一声。 */
 function askPurgeAll(): void {
   if (!recycle.items.length) {
-    showToast(t("accounts.recycle.purgeNone"));
+    pushToast(t("accounts.recycle.purgeNone"));
     return;
   }
   confirm.mode = "purge-all";
@@ -801,16 +816,14 @@ let highlightTimer: number | null = null;
 /** 已经定位过的账号：避免筛选/加载引起重复滚动，路由变化时清空。 */
 let focusedApplied: string | null = null;
 
-function scrollToFocused(): void {
-  const id = focusedId.value;
-  if (!id || id === focusedApplied) return;
+/** 把某张卡片滚到视野中并高亮 3 秒（深链定位 / 导入完成后共用）。 */
+function flashAccount(id: string): void {
   const index = visible.value.findIndex((item) => item.id === id);
-  if (index < 0) return; // 账号还没加载完或被筛掉，等下一次触发
+  if (index < 0) return; // 不在当前筛选里：用户至少还能从提示知道导入成功
   if (index >= pageSize.value) pageSize.value = index + 1;
   void nextTick(() => {
     const target = document.getElementById(`account-${id}`);
     if (!target) return; // 还没渲染出来，等下一次触发
-    focusedApplied = id;
     target.scrollIntoView({ behavior: "smooth", block: "center" });
     highlightId.value = id;
     if (highlightTimer !== null) window.clearTimeout(highlightTimer);
@@ -819,6 +832,14 @@ function scrollToFocused(): void {
       highlightTimer = null;
     }, 3000);
   });
+}
+
+function scrollToFocused(): void {
+  const id = focusedId.value;
+  if (!id || id === focusedApplied) return;
+  if (!visible.value.some((item) => item.id === id)) return; // 账号还没加载完或被筛掉，等下一次触发
+  focusedApplied = id;
+  flashAccount(id);
 }
 
 // 同页二次深链（路由变化）重新应用筛选与定位。
@@ -973,9 +994,9 @@ const health = computed<HealthStat[]>(() => {
     {
       key: "today",
       label: t("accounts.health.today"),
-      value: pulse.value?.activityActionable ?? 0,
+      value: activityPulse.value?.activityActionable ?? 0,
       hint: t("accounts.health.todayGo"),
-      tone: (pulse.value?.activityActionable ?? 0) ? "brand" : "neutral",
+      tone: (activityPulse.value?.activityActionable ?? 0) ? "brand" : "neutral",
       go: "/activity",
     },
   ];
@@ -1029,112 +1050,18 @@ async function loadPreview(account: Account): Promise<void> {
   }
 }
 
+/* ---------- 活动执行入口 ---------- */
+
 /**
- * 卡片上的活动余量：done / 可自动做的总数，外加仍需手动做的条数。
- * 「可自动做」= 能自动且还没完成，与活动页的「一键执行」口径一致。
+ * 活动执行的唯一入口在活动页：号池只展示进度与「去处理」，
+ * 不再维护第二套执行逻辑，避免两个页面各跑一遍、状态各记一份。
+ * 带上 `?account=` 时，活动页会预选这个号。
  */
-const activityBriefs = ref<Record<string, ActivityBrief>>({});
-
-/** 拉每个账号的活动余量：活动页与号池共用同一份检测结果（带缓存）。 */
-async function loadActivityBrief(ids?: string[], refresh = false): Promise<void> {
-  try {
-    const data = await api.activities(refresh, ids);
-    const next: Record<string, ActivityBrief> = { ...activityBriefs.value };
-    for (const account of data.accounts) {
-      let done = 0;
-      let automated = 0;
-      let manual = 0;
-      const states: ActivityBrief["states"] = [];
-      for (const item of account.activities) {
-        if (item.state === "done") {
-          done += 1;
-          states.push("done");
-          continue;
-        }
-        if (item.automatable) {
-          automated += 1;
-          states.push("auto");
-        } else if (item.state !== "unavailable") {
-          manual += 1;
-          states.push("manual");
-        } else {
-          states.push("unknown");
-        }
-      }
-      next[account.accountId] = {
-        total: account.activities.length,
-        done,
-        automated,
-        manual,
-        states,
-      };
-    }
-    activityBriefs.value = next;
-  } catch {
-    // 活动检测失败不影响号池本身，卡片上不显示这一块即可。
-  }
-}
-
-/* ---------- 一键代做活动 ---------- */
-
-/** 正在执行中的账号：卡片上分段条流光、spinner 都靠它驱动。 */
-const activityRunningIds = ref<Set<string>>(new Set());
-const activityBusy = ref(false);
-/** 刚执行完拿到的积分，卡片上飘 `+N`，几秒后自动消失。 */
-const activityRewards = ref<Record<string, number>>({});
-/** 待首次告知确认的目标账号；确认后从这里取，不依赖当时的勾选状态。 */
-const activityPendingIds = ref<string[] | null>(null);
-let rewardTimer: number | null = null;
-
-/** 选中账号里还能自动完成的项数：确认框把「要做什么」讲清楚。 */
-const selectedActivityItems = computed(() =>
-  [...selectedIds.value].reduce((sum, id) => sum + (activityBriefs.value[id]?.automated ?? 0), 0),
-);
-
-/** 统一入口：没勾选就整池不跑（绝不默认动全号），首次还要过一次成长任务告知。 */
-function runActivitiesFor(ids?: string[]): void {
-  const targets = [...new Set(ids?.length ? ids : [...selectedIds.value])];
-  if (!targets.length || activityBusy.value) return;
-  if (!growthNoticeAcknowledged()) {
-    activityPendingIds.value = targets;
-    confirm.account = null;
-    confirm.mode = "activity-notice";
-    confirm.open = true;
-    return;
-  }
-  void runActivityTargets(targets);
-}
-
-async function runActivityTargets(targets: string[]): Promise<void> {
-  activityBusy.value = true;
-  activityRunningIds.value = new Set(targets);
-  try {
-    const report = await api.runActivities(targets);
-    const rewards: Record<string, number> = {};
-    for (const item of report.results) {
-      if (item.reward) rewards[item.accountId] = (rewards[item.accountId] ?? 0) + item.reward;
-    }
-    const { ok, skipped, failed, total } = report.summary;
-    showToast(
-      total === 0
-        ? t("accounts.batchRun.nothing")
-        : t("accounts.batchRun.done", { ok, skipped, failed }),
-    );
-    if (Object.keys(rewards).length) {
-      activityRewards.value = rewards;
-      if (rewardTimer !== null) window.clearTimeout(rewardTimer);
-      rewardTimer = window.setTimeout(() => {
-        activityRewards.value = {};
-      }, 4000);
-    }
-    // 积分与活动余量都要刷新：代做会直接改变账号的积分与完成度。
-    await Promise.all([refreshAll(), loadActivityBrief(targets, true)]);
-  } catch (error) {
-    showToast((error as Error).message);
-  } finally {
-    activityBusy.value = false;
-    activityRunningIds.value = new Set();
-  }
+function goActivity(ids: string[] = []): void {
+  const query: Record<string, string> = { tab: "accounts" };
+  const first = ids.find((id) => activityBriefs.value[id]);
+  if (first) query.account = first;
+  void router.push({ path: scopedPath("/activity"), query });
 }
 
 /** 平台筛选的可见性：只显示号池里真实存在的平台。 */
@@ -1199,15 +1126,111 @@ function resetFilters(): void {
   riskFilter.value = "";
 }
 
-/** 客户端扫描：已登录但不在号池 → 提示入池（按平台分别判定）。 */
-const pendingPool = computed(() => {
-  const clients = clientDetections.value.filter(
-    (item) => item.loggedIn && item.currentAccountId,
-  );
-  return clients.some(
-    (client) => !accounts.value.some((item) => item.externalId === client.currentAccountId),
-  );
+/** 客户端检测：已登录但不在号池的账号（按平台分别判定，避免同 uid 跨平台误判）。 */
+const pendingClients = computed(() =>
+  clientDetections.value.filter(
+    (client) =>
+      client.loggedIn &&
+      client.currentAccountId &&
+      !accounts.value.some(
+        (item) =>
+          item.externalId === client.currentAccountId &&
+          item.platform === client.platform,
+      ),
+  ),
+);
+/** 一个平台的客户端状态：只展示可行动的一步（下载 / 启动 / 扫码 / 入池）。 */
+interface ClientRow {
+  scope: string;
+  platform: string;
+  label: string;
+  status: string;
+  tone: "ok" | "normal" | "warn";
+  action: "" | "download" | "launch" | "scan" | "import";
+  href?: string;
+}
+
+const clientRows = computed<ClientRow[]>(() => {
+  const rows: ClientRow[] = [];
+  for (const client of clientDetections.value) {
+    const base = {
+      scope: client.scope,
+      platform: client.platform,
+      label: client.label || platformLabel(client.platform),
+    };
+    if (!client.installed) {
+      rows.push({
+        ...base,
+        tone: "normal",
+        status: t("accounts.clients.notInstalled"),
+        action: client.downloadUrl ? "download" : "",
+        href: client.downloadUrl ?? undefined,
+      });
+      continue;
+    }
+    if (!client.loggedIn) {
+      rows.push({
+        ...base,
+        tone: "normal",
+        status: client.running
+          ? t("accounts.clients.notLoggedIn")
+          : t("accounts.clients.notRunning"),
+        action: client.running ? "scan" : "launch",
+      });
+      continue;
+    }
+    if (!client.currentAccountId) {
+      // 客户端运行时会锁住登录态文件，读不到具体账号；退出后即可入池。
+      rows.push({
+        ...base,
+        tone: "warn",
+        status: t("accounts.clients.locked"),
+        action: "",
+      });
+      continue;
+    }
+    const pooled = accounts.value.some(
+      (item) =>
+        item.externalId === client.currentAccountId &&
+        item.platform === client.platform,
+    );
+    if (pooled) {
+      rows.push({
+        ...base,
+        tone: "ok",
+        status: client.running
+          ? t("accounts.clients.current")
+          : t("accounts.clients.inPool"),
+        action: "",
+      });
+      continue;
+    }
+    rows.push({
+      ...base,
+      tone: "warn",
+      status: t("accounts.clients.pending"),
+      action: "import",
+    });
+  }
+  return rows;
 });
+
+const clientBusy = ref<string | null>(null);
+
+/** 启动未运行的客户端；结束后重新检测，状态条即时更新。 */
+async function launchClient(scope: string): Promise<void> {
+  clientBusy.value = scope;
+  try {
+    const res = await api.launchClient(scope);
+    if (res.message) pushToast(res.message);
+    else if (!res.alreadyRunning) toastSuccess(t("accounts.clients.launched"));
+    await refreshAll();
+  } catch (error) {
+    toastError((error as Error).message);
+  } finally {
+    clientBusy.value = null;
+  }
+}
 
 /**
  * 自动刷新频率：号池页内配置，存本地偏好（localStorage）。
@@ -1246,20 +1269,36 @@ const sortOptions = computed<
 ]);
 let refreshTimer: number | null = null;
 
-function applyRefreshTimer(): void {
+function stopRefreshTimer(): void {
   if (refreshTimer !== null) {
     window.clearInterval(refreshTimer);
     refreshTimer = null;
   }
+}
+
+function runAutoRefresh(): void {
+  if (document.hidden || importing.value || jsonDialog.busy) return;
+  void refreshAll();
+  // 活动余量随 refreshAll 里的 overview 请求一起刷新，不再单独打一次 /api/activities。
+  void loadSyncStatus();
+}
+
+function applyRefreshTimer(): void {
+  stopRefreshTimer();
+  if (refreshSeconds.value > 0 && !document.hidden) {
+    refreshTimer = window.setInterval(runAutoRefresh, refreshSeconds.value * 1000);
+  }
+}
+
+/** 页面隐藏时停表省请求；回到前台先补一次最新数据，再恢复定时刷新。 */
+function onVisibilityChange(): void {
+  if (document.hidden) {
+    stopRefreshTimer();
+    return;
+  }
   if (refreshSeconds.value > 0) {
-    refreshTimer = window.setInterval(() => {
-      if (!importing.value && !jsonDialog.busy) {
-        void refreshAll();
-        // 活动状态也一起刷（走服务端 2 分钟缓存，不在每次轮询都打上游）。
-        void loadActivityBrief();
-        void loadSyncStatus();
-      }
-    }, refreshSeconds.value * 1000);
+    runAutoRefresh();
+    applyRefreshTimer();
   }
 }
 
@@ -1267,15 +1306,6 @@ watch(refreshSeconds, (value) => {
   localStorage.setItem(REFRESH_KEY, String(value));
   applyRefreshTimer();
 });
-
-async function loadPulse(): Promise<void> {
-  try {
-    const data = await api.overviewActionables();
-    pulse.value = data.pulse;
-  } catch {
-    pulse.value = null;
-  }
-}
 
 /**
  * 会话同步状态：每个平台各拉一次，按 accountId 合并。
@@ -1328,6 +1358,16 @@ async function loadStability(): Promise<void> {
   }
 }
 
+/** 手动重查积分：整次请求失败时给出可重试提示，不再点了没反应。 */
+async function reloadCredits(): Promise<void> {
+  if (!(await loadCredits(true))) toastError(t("accounts.creditsReloadFailed"));
+}
+
+/** 手动重检客户端：失败时说明原因，按钮不会静默停在「检测中」。 */
+async function redetectClient(): Promise<void> {
+  if (!(await loadDetection())) toastError(t("accounts.detectFailed"));
+}
+
 function setStabilityDays(days: 7 | 30): void {
   stabilityDays.value = days;
   void loadStability();
@@ -1336,12 +1376,11 @@ function setStabilityDays(days: 7 | 30): void {
 onMounted(() => {
   applyRefreshTimer();
   window.addEventListener("keydown", onKeydown);
+  document.addEventListener("visibilitychange", onVisibilityChange);
 });
 onMounted(() => {
-  // 从健康中心 / 其他页面切回来时，共享 store 可能还是旧的：重拉账号与体检结论。
+  // 从健康中心 / 其他页面切回来时，共享 store 可能还是旧的：重拉账号、体检结论与活动余量。
   void refreshPool();
-  void loadPulse();
-  void loadActivityBrief();
   void loadSyncStatus();
   // 回收站只在打开弹层时才需要明细，但按钮上的角标要有数，所以启动时拉一次。
   void loadRecycleBin();
@@ -1349,10 +1388,10 @@ onMounted(() => {
   scrollToFocused();
 });
 onBeforeUnmount(() => {
-  if (refreshTimer !== null) window.clearInterval(refreshTimer);
+  stopRefreshTimer();
   if (highlightTimer !== null) window.clearTimeout(highlightTimer);
-  if (rewardTimer !== null) window.clearTimeout(rewardTimer);
   window.removeEventListener("keydown", onKeydown);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
 });
 
 function isCurrent(account: Account): boolean {
@@ -1360,14 +1399,6 @@ function isCurrent(account: Account): boolean {
   // 各自有独立的 currentAccountId，不能用一个全局 detection 判断。
   const client = clientDetections.value.find((item) => item.platform === account.platform);
   return client?.currentAccountId === account.externalId;
-}
-
-function showToast(message: string): void {
-  toast.value = message;
-  window.clearTimeout((showToast as unknown as { timer?: number }).timer);
-  (showToast as unknown as { timer?: number }).timer = window.setTimeout(() => {
-    toast.value = null;
-  }, 2400);
 }
 
 /**
@@ -1404,13 +1435,13 @@ async function exportSelected(): Promise<void> {
     anchor.download = name;
     anchor.click();
     URL.revokeObjectURL(url);
-    showToast(
+    toastSuccess(
       bundle.skipped
         ? t("accounts.exportPartial", { count: bundle.accounts.length, skipped: bundle.skipped })
         : t("accounts.exportDone", { count: bundle.accounts.length }),
     );
   } catch (error) {
-    showToast((error as Error).message);
+    toastError((error as Error).message);
   } finally {
     exporting.value = false;
   }
@@ -1450,30 +1481,104 @@ const detectedBundle = computed(() => {
   }
 });
 
-/** 卡片「重新扫码登录」：按这个号的平台打开对应二维码弹窗。 */
-function openRelogin(item: Account): void {
-  oauthPlatform.value = item.platform === "trae" ? "trae" : "workbuddy";
+/** 通用「扫码登录」：每次从 WorkBuddy 起手，平台在弹窗里再切；避免继承上一条重登记录的平台。 */
+function openScanDialog(): void {
+  openScanFor("workbuddy");
+}
+
+/** 按指定平台打开扫码弹窗（状态条 / 卡片重登共用）。 */
+function openScanFor(platform: "workbuddy" | "trae"): void {
+  oauthPlatform.value = platform;
   oauthOpen.value = true;
 }
 
-/** 卡片「从客户端导入」：复用统一导入入口（导入当前客户端登录的号）。 */
-function reimportFromClient(): void {
-  void onImport();
+/** 卡片「重新扫码登录」：按这个号的平台打开对应二维码弹窗。 */
+function openRelogin(item: Account): void {
+  openScanFor(item.platform === "trae" ? "trae" : "workbuddy");
 }
 
-async function onImport(): Promise<void> {
+/** 导入后的只读验活：失败时留一条可重试的提示，卡片不会无声停在「未验证」。 */
+const verifyState = reactive({ busy: false, ids: [] as string[], reason: "" });
+
+async function runBackgroundVerify(ids: string[]): Promise<void> {
+  if (!ids.length) return;
+  verifyState.busy = true;
+  try {
+    await api.refreshCredentials("check", ids);
+    verifyState.ids = [];
+    verifyState.reason = "";
+    await refreshPool();
+  } catch (error) {
+    verifyState.ids = ids;
+    verifyState.reason = (error as Error).message;
+  } finally {
+    verifyState.busy = false;
+  }
+}
+
+/** 卡片「从客户端导入」：复用统一导入入口（导入当前客户端登录的号）。 */
+function reimportFromClient(item: Account): void {
+  void onImport(item.scope);
+}
+
+async function onImport(scope?: string): Promise<void> {
   importing.value = true;
   try {
-    // 统一号池：点「导入」就是导入当前登录的号，平台由后端自动探测。
-    const result = await api.importAccount();
-    showToast(result.created ? t("accounts.importedNew") : result.restored ? t("accounts.importedRestored") : t("accounts.importedUpdated"));
-    track("account_imported", { method: "scan" });
+    // 指定平台就只导这个平台（卡片「从客户端导入」）；否则把检测到但不在号池的
+    // 客户端逐个平台导入，避免两个客户端都登录时只导第一个。
+    const scopes = scope
+      ? [scope]
+      : [...new Set(pendingClients.value.map((client) => client.scope))];
+    const settled = await Promise.allSettled(
+      (scopes.length ? scopes : [undefined]).map((key) => api.importAccount(key)),
+    );
+    const results = settled
+      .filter(
+        (item): item is PromiseFulfilledResult<{
+          created: boolean;
+          restored: boolean;
+          account: Account;
+        }> => item.status === "fulfilled",
+      )
+      .map((item) => item.value);
+    const failure = settled.find((item) => item.status === "rejected");
+    if (!results.length) {
+      throw (failure as PromiseRejectedResult).reason;
+    }
+    const created = results.some((item) => item.created);
+    const restored = results.some((item) => item.restored);
+    if (failure) {
+      // 多平台一起入池时，个别平台可能没登录/文件被锁；不能只报成功，把原因带上。
+      const reason = (failure.reason as Error)?.message || String(failure.reason);
+      pushToast(t("accounts.importPartial", { imported: results.length, reason }));
+    } else {
+      toastSuccess(
+        created
+          ? t("accounts.importedNew")
+          : restored
+            ? t("accounts.importedRestored")
+            : t("accounts.importedUpdated"),
+      );
+    }
+    track("account_imported", { method: "client", count: results.length });
     await refreshAll();
+    // 新号如果落在当前筛选里，直接滚到它并高亮，省得用户再找。
+    const newest = results.find((item) => item.created) ?? results[0];
+    if (newest) flashAccount(newest.account.id);
+    // 入池后补一次只读验活，让卡片立刻从「未验证」变成可用 / 需重登，
+    // 不再出现导入了却显示检测不到的空窗期。
+    void runBackgroundVerify(results.map((item) => item.account.id));
   } catch (error) {
-    showToast((error as Error).message);
+    toastError((error as Error).message);
   } finally {
     importing.value = false;
   }
+}
+
+/** 扫码登录成功后：刷新号池并定位到刚导入的账号。 */
+async function onScannedImported(accountId: string): Promise<void> {
+  await refreshAll();
+  if (accountId) flashAccount(accountId);
 }
 
 async function onJsonImport(): Promise<void> {
@@ -1485,25 +1590,27 @@ async function onJsonImport(): Promise<void> {
       // 导出包整包恢复：账号标识相同的会被覆盖凭据，新增的落进号池。
       const result = await api.importAccountBundle(content);
       jsonDialog.open = false;
-      showToast(
-        result.failed
-          ? t("accounts.importBundlePartial", {
-              imported: result.imported,
-              failed: result.failed,
-            })
-          : t("accounts.importBundleDone", { imported: result.imported }),
-      );
+      if (result.failed) {
+        pushToast(
+          t("accounts.importBundlePartial", {
+            imported: result.imported,
+            failed: result.failed,
+          }),
+        );
+      } else {
+        toastSuccess(t("accounts.importBundleDone", { imported: result.imported }));
+      }
       await refreshAll();
       track("account_imported", { method: "bundle" });
       return;
     }
     const result = await api.importJsonAccount(content);
-    showToast(result.created ? t("accounts.importedNew") : result.restored ? t("accounts.importedRestored") : t("accounts.importedUpdated"));
+    toastSuccess(result.created ? t("accounts.importedNew") : result.restored ? t("accounts.importedRestored") : t("accounts.importedUpdated"));
     jsonDialog.open = false;
     track("account_imported", { method: "json" });
     await refreshAll();
   } catch (error) {
-    showToast((error as Error).message);
+    toastError((error as Error).message);
   } finally {
     jsonDialog.busy = false;
   }
@@ -1517,15 +1624,6 @@ function askDelete(account: Account): void {
 
 async function onConfirm(): Promise<void> {
   const account = confirm.account;
-  if (confirm.mode === "activity-notice") {
-    // 首次告知不绑定勾选状态：确认时用当初点下去的那批账号。
-    const ids = activityPendingIds.value ?? [...selectedIds.value];
-    activityPendingIds.value = null;
-    confirm.open = false;
-    acknowledgeGrowthNotice();
-    void runActivityTargets(ids);
-    return;
-  }
   if (confirm.mode === "export") {
     confirm.open = false;
     await exportSelected();
@@ -1537,21 +1635,23 @@ async function onConfirm(): Promise<void> {
     try {
       const result = await api.purgeRecycleBin();
       const failed = result.failed.length;
-      showToast(
-        failed
-          ? t("accounts.recycle.purgePartial", {
-              success: result.purged,
-              failed,
-              reason: result.failed[0]?.reason ?? "",
-            })
-          : t("accounts.recycle.purgedAll", { count: result.purged }),
-      );
+      if (failed) {
+        pushToast(
+          t("accounts.recycle.purgePartial", {
+            success: result.purged,
+            failed,
+            reason: result.failed[0]?.reason ?? "",
+          }),
+        );
+      } else {
+        toastSuccess(t("accounts.recycle.purgedAll", { count: result.purged }));
+      }
       // 关联数据没清干净要留在界面上，不能只靠 3 秒 toast。
       recycle.warnings = result.warnings;
       confirm.open = false;
       await Promise.all([loadRecycleBin(), refreshAll()]);
     } catch (error) {
-      showToast(t("accounts.recycle.purgeFailed", { reason: (error as Error).message }));
+      toastError(t("accounts.recycle.purgeFailed", { reason: (error as Error).message }));
     } finally {
       confirm.busy = false;
     }
@@ -1562,12 +1662,12 @@ async function onConfirm(): Promise<void> {
     confirm.busy = true;
     try {
       const result = await api.purgeAccount(account.id);
-      showToast(t("accounts.recycle.purged", { name: result.displayName }));
+      toastSuccess(t("accounts.recycle.purged", { name: result.displayName }));
       recycle.warnings = result.warnings;
       confirm.open = false;
       await Promise.all([loadRecycleBin(), refreshAll()]);
     } catch (error) {
-      showToast(t("accounts.recycle.purgeFailed", { reason: (error as Error).message }));
+      toastError(t("accounts.recycle.purgeFailed", { reason: (error as Error).message }));
     } finally {
       confirm.busy = false;
     }
@@ -1587,7 +1687,11 @@ async function onConfirm(): Promise<void> {
         }
       }
       clearSelection();
-      showToast(failed ? t("accounts.deletePartial", { success: ids.length - failed, failed }) : t("accounts.deletedCount", { count: ids.length }));
+      if (failed) {
+        pushToast(t("accounts.deletePartial", { success: ids.length - failed, failed }));
+      } else {
+        toastSuccess(t("accounts.deletedCount", { count: ids.length }));
+      }
       await refreshAll();
       // 刚删的号就在回收站里，角标要立刻反映出来，否则「去哪恢复」无从点起。
       void loadRecycleBin();
@@ -1596,12 +1700,12 @@ async function onConfirm(): Promise<void> {
     }
     if (!account) return;
     await api.deleteAccount(account.id);
-    showToast(t("accounts.deleted"));
+    toastSuccess(t("accounts.deleted"));
     await refreshAll();
     void loadRecycleBin();
     confirm.open = false;
   } catch (error) {
-    showToast((error as Error).message);
+    toastError((error as Error).message);
   } finally {
     confirm.busy = false;
   }
@@ -1609,16 +1713,6 @@ async function onConfirm(): Promise<void> {
 
 const confirmText = computed(() => {
   const name = confirm.account?.displayName ?? "";
-  if (confirm.mode === "activity-notice") {
-    const ids = activityPendingIds.value ?? [...selectedIds.value];
-    const items = [...ids].reduce((sum, id) => sum + (activityBriefs.value[id]?.automated ?? 0), 0);
-    return {
-      title: t("accounts.batchRun.noticeTitle"),
-      message: t("accounts.batchRun.noticeBody", { count: ids.length, items }),
-      confirmText: t("accounts.batchRun.noticeConfirm"),
-      tone: "brand" as const,
-    };
-  }
   if (confirm.mode === "purge-all") {
     return {
       title: t("accounts.recycle.purgeAllTitle"),
@@ -1679,7 +1773,7 @@ const confirmText = computed(() => {
         <button
           type="button"
           class="inline-flex items-center gap-1.5 rounded-control bg-brand px-3.5 py-2 text-body-sm font-medium text-white transition-colors hover:bg-brand-dark"
-          @click="oauthOpen = true"
+          @click="openScanDialog"
         >
           <QrCode :size="14" :stroke-width="1.9" />
           {{ t("accounts.scanLogin") }}
@@ -1745,6 +1839,24 @@ const confirmText = computed(() => {
       </button>
     </div>
 
+    <div
+      v-if="verifyState.reason"
+      class="mt-3 flex flex-wrap items-center gap-2 rounded-control border border-warn/30 bg-warn-soft px-3 py-2 text-body-sm text-warn"
+    >
+      <AlertTriangle :size="14" :stroke-width="1.9" class="shrink-0" />
+      <span class="flex-1">
+        {{ t("accounts.verifyFailed", { reason: verifyState.reason }) }}
+      </span>
+      <button
+        type="button"
+        class="shrink-0 font-medium underline decoration-dotted disabled:opacity-60"
+        :disabled="verifyState.busy"
+        @click="runBackgroundVerify(verifyState.ids)"
+      >
+        {{ verifyState.busy ? t("accounts.verifying") : t("accounts.verifyRetry") }}
+      </button>
+    </div>
+
     <!-- 首启清单跟着首页走：工作台下线后，号池是新用户第一屏。 -->
     <OnboardingChecklist class="mt-4" />
 
@@ -1752,21 +1864,70 @@ const confirmText = computed(() => {
       {{ localPortsNote }}
     </p>
 
-    <!-- 客户端扫描入池：已登录的客户端账号不在号池时提示 -->
+    <!-- 客户端状态条：每个平台给出当前状态与下一步动作（下载 / 启动 / 扫码 / 入池） -->
     <div
-      v-if="pendingPool"
-      class="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-card border border-line bg-brand-soft px-4 py-3 text-body-sm text-brand-dark"
+      v-if="clientRows.length"
+      class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-card border border-line bg-surface px-4 py-2.5 text-body-sm"
     >
-      <UserPlus :size="15" :stroke-width="1.9" class="shrink-0" />
-      <span class="flex-1">{{ t("accounts.pendingPoolHint") }}</span>
-      <button
-        type="button"
-        class="inline-flex shrink-0 items-center gap-1.5 rounded-control border border-brand/40 bg-surface px-3 py-1.5 text-body-sm font-medium text-brand-dark transition-colors hover:border-brand"
-        :disabled="importing"
-        @click="onImport"
+      <span class="text-caption text-muted">{{ t("accounts.clients.title") }}</span>
+      <div
+        v-for="row in clientRows"
+        :key="row.scope"
+        class="flex min-w-0 items-center gap-1.5"
       >
-        {{ importing ? t("accounts.importing") : t("accounts.poolIn") }}
-      </button>
+        <span class="font-medium text-ink">{{ row.label }}</span>
+        <span
+          class="truncate"
+          :class="
+            row.tone === 'warn'
+              ? 'text-warn'
+              : row.tone === 'ok'
+                ? 'text-ink-soft'
+                : 'text-muted'
+          "
+        >
+          {{ row.status }}
+        </span>
+        <a
+          v-if="row.action === 'download'"
+          :href="row.href"
+          target="_blank"
+          rel="noreferrer"
+          class="shrink-0 text-brand underline-offset-2 hover:underline"
+        >
+          {{ t("detect.download") }}
+        </a>
+        <button
+          v-else-if="row.action === 'launch'"
+          type="button"
+          class="shrink-0 text-brand underline-offset-2 hover:underline disabled:opacity-60"
+          :disabled="clientBusy === row.scope"
+          @click="launchClient(row.scope)"
+        >
+          {{
+            clientBusy === row.scope
+              ? t("accounts.clients.launching")
+              : t("accounts.clients.launch")
+          }}
+        </button>
+        <button
+          v-else-if="row.action === 'scan'"
+          type="button"
+          class="shrink-0 text-brand underline-offset-2 hover:underline"
+          @click="openScanFor(row.platform === 'trae' ? 'trae' : 'workbuddy')"
+        >
+          {{ t("accounts.scanLogin") }}
+        </button>
+        <button
+          v-else-if="row.action === 'import'"
+          type="button"
+          class="shrink-0 font-medium text-brand underline-offset-2 hover:underline disabled:opacity-60"
+          :disabled="importing"
+          @click="onImport(row.scope)"
+        >
+          {{ importing ? t("accounts.importing") : t("accounts.poolIn") }}
+        </button>
+      </div>
     </div>
 
     <!-- 号池健康度：只留 4 个资产维度；凭据明细与今日活动的处置各去对应页面，
@@ -1776,7 +1937,7 @@ const confirmText = computed(() => {
         <button
           type="button"
           class="inline-flex items-center gap-1.5 rounded-control border border-brand/40 bg-surface px-2.5 py-1.5 text-body-sm font-medium text-brand-dark transition-colors hover:bg-brand-soft disabled:opacity-60"
-          :disabled="checkupBusy || credentialBusy || activityBusy || !accounts.length"
+          :disabled="checkupBusy || credentialBusy || !accounts.length"
           :title="t('accounts.checkup.hint')"
           @click="runPoolCheckup"
         >
@@ -1894,13 +2055,12 @@ const confirmText = computed(() => {
       <button
         type="button"
         class="inline-flex items-center gap-1.5 rounded-control border border-brand/40 bg-surface px-2.5 py-1.5 text-body-sm text-brand-dark transition-colors hover:bg-brand-soft disabled:opacity-60"
-        :disabled="activityBusy || credentialBusy || checkupBusy"
-        :title="t('accounts.batchRun.hint', { count: selectedActivityItems })"
-        @click="runActivitiesFor()"
+        :disabled="credentialBusy || checkupBusy"
+        :title="t('accounts.batchRun.hint')"
+        @click="goActivity([...selectedIds])"
       >
-        <Loader2 v-if="activityBusy" :size="12" :stroke-width="2" class="animate-spin" />
-        <Sparkles v-else :size="12" :stroke-width="2" />
-        {{ activityBusy ? t("accounts.batchRun.running") : t("accounts.batchRun.label") }}
+        <Sparkles :size="12" :stroke-width="2" />
+        {{ t("accounts.batchRun.label") }}
       </button>
       <button
         type="button"
@@ -2064,7 +2224,7 @@ const confirmText = computed(() => {
         class="ml-auto inline-flex items-center gap-1.5 rounded-control px-2.5 py-2 text-body text-muted transition-colors hover:bg-line-soft hover:text-ink disabled:opacity-60"
         :disabled="creditsLoading || loading"
         :title="t('accounts.reloadCredits')"
-        @click="loadCredits(true)"
+        @click="reloadCredits"
       >
         <Coins :size="14" :stroke-width="1.9" :class="creditsLoading ? 'animate-pulse' : ''" />
         {{ t("accounts.credits") }}
@@ -2106,7 +2266,7 @@ const confirmText = computed(() => {
           <button
             type="button"
             class="inline-flex items-center gap-1.5 rounded-control bg-brand px-3 py-1.5 text-body-sm font-medium text-white transition-colors hover:bg-brand-dark"
-            @click="oauthOpen = true"
+            @click="openScanDialog"
           >
             <QrCode :size="13" :stroke-width="1.9" />
             {{ t("accounts.scanLogin") }}
@@ -2153,8 +2313,6 @@ const confirmText = computed(() => {
           :busy="importing"
           :credit="credits[account.id] ?? null"
           :activity="activityBriefs[account.id] ?? null"
-          :activity-running="activityRunningIds.has(account.id)"
-          :activity-reward="activityRewards[account.id] ?? null"
           :selected="selectedIds.has(account.id)"
           :preview="previews[account.id] ?? null"
           :sync="syncRows[account.id] ?? null"
@@ -2169,9 +2327,10 @@ const confirmText = computed(() => {
           @filter="applyRisk"
           @preview="loadPreview"
           @refresh-credential="(item) => runCredentialRenew([item.id])"
+          @resume-credential="resumeCredential"
           @relogin="openRelogin"
           @reimport="reimportFromClient"
-          @run-activity="(item) => runActivitiesFor([item.id])"
+          @open-activity="(item) => goActivity([item.id])"
           @diagnose="openDiagnose"
           @history="openHistory"
           @stability="stabilityOpen = true"
@@ -2221,7 +2380,7 @@ const confirmText = computed(() => {
         v-if="switchBlockedAction === 'redetect'"
         type="button"
         class="inline-flex items-center rounded-control border border-line bg-surface px-2 py-1 text-caption text-ink-soft transition-colors hover:border-line-strong hover:text-ink"
-        @click="loadDetection()"
+        @click="redetectClient"
       >
         {{ t("accounts.hint.redetect") }}
       </button>
@@ -2278,7 +2437,7 @@ const confirmText = computed(() => {
       :open="oauthOpen"
       :platform="oauthPlatform"
       @close="oauthOpen = false"
-      @imported="refreshAll"
+      @imported="onScannedImported"
     />
 
     <!-- JSON 导入：上传/选择文件 或 粘贴登录态 JSON，平台由后端自动识别 -->
@@ -2631,15 +2790,6 @@ const confirmText = computed(() => {
             </li>
           </ul>
         </div>
-      </div>
-    </Teleport>
-
-    <Teleport to="body">
-      <div
-        v-if="toast"
-        class="fixed bottom-8 left-1/2 z-[60] -translate-x-1/2 rounded-control bg-ink px-4 py-2.5 text-body-sm text-white"
-      >
-        {{ toast }}
       </div>
     </Teleport>
   </div>

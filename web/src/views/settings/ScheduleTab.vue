@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, type Component } from "vue";
+import { computed, onActivated, ref, type Component } from "vue";
 import {
   CalendarClock,
   CalendarCheck,
@@ -21,6 +21,12 @@ import SelectMenu from "../../components/SelectMenu.vue";
 import ToggleSwitch from "../../components/ToggleSwitch.vue";
 import AccountScopePicker, { type ScopeAccount } from "./AccountScopePicker.vue";
 import { localeTag, t, type MessageKey } from "../../lib/i18n";
+import {
+  accounts as poolAccounts,
+  activityCatalog as catalog,
+  loadAccounts as loadPoolAccounts,
+  loadActivityCatalog,
+} from "../../stores/app";
 import { runTask } from "../../stores/tasks";
 import { refreshOnboardingSignals } from "../../lib/onboarding";
 import { api, type ActivityCatalogEntry, type RotationPolicy, type RotationState, type ScheduleSpec } from "../../api";
@@ -169,8 +175,8 @@ function ruleLabel(rule: string): string {
 }
 
 const tasks = ref<ScheduleSpec[]>([]);
-const accounts = ref<ScopeAccount[]>([]);
-const catalog = ref<ActivityCatalogEntry[]>([]);
+// 账号范围直接读全局号池，不再单独请求一次 /api/accounts/merged。
+const accounts = computed<ScopeAccount[]>(() => poolAccounts.value);
 const loading = ref(true);
 const error = ref("");
 const busy = ref<string | null>(null);
@@ -366,22 +372,19 @@ function toggleKey(task: ScheduleSpec, key: string): void {
 }
 
 async function loadCatalog(): Promise<void> {
+  // 目录与活动页共用一份；已经加载过就不重复拉。
+  if (catalog.value.length) return;
   try {
-    catalog.value = (await api.activityCatalog()).entries;
+    await loadActivityCatalog();
   } catch {
     // 目录读不到不影响任务读写；活动范围区会隐藏。
-    catalog.value = [];
   }
 }
 
 async function loadAccounts(): Promise<void> {
-  try {
-    const body = await api.mergedAccounts();
-    accounts.value = body.accounts;
-  } catch {
-    // 号池读不到时选择器留空即可，任务本身的读写不受影响。
-    accounts.value = [];
-  }
+  // 号池已由壳层加载过就直接复用；读不到时选择器留空，任务读写不受影响。
+  if (poolAccounts.value.length) return;
+  await loadPoolAccounts();
 }
 
 async function runNow(task: ScheduleSpec): Promise<void> {
@@ -482,7 +485,8 @@ async function evaluateRotation(dryRun: boolean): Promise<void> {
   }
 }
 
-onMounted(() => {
+// KeepAlive 子页：每次切回都刷新任务、账号范围与轮换台账，避免看到旧的下次执行时间。
+onActivated(() => {
   void load();
   void loadAccounts();
   void loadCatalog();

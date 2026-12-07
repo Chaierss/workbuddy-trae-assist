@@ -397,6 +397,32 @@ def test_summarize_separates_actionable_from_manual():
     assert summary["manual"] == 0
 
 
+def test_summarize_briefs_matches_pool_card_counts():
+    """号池卡片的活动余量与汇总口径一致，不再由前端另算一遍。"""
+    from chaierww.domain.activities import AccountActivities, summarize_briefs
+
+    account = AccountActivities(
+        account_id="a1",
+        display_name="甲",
+        platform="workbuddy",
+        scope="workbuddy-cn",
+        detectable=True,
+        items=(
+            parse_wb_checkin(_wb_checkin(done=False)),
+            parse_wb_tasks([_wb_task("x", "claimed", 100, "任务")]),
+            parse_wb_streak(_wb_streak(days=3, cards=1)),
+        ),
+    )
+    briefs = summarize_briefs([account])
+    assert briefs["a1"] == {
+        "total": 3,
+        "done": 1,
+        "automated": 2,
+        "manual": 0,
+        "states": ["auto", "done", "auto"],
+    }
+
+
 # ---------- 服务：检测 ----------
 
 
@@ -1017,3 +1043,46 @@ def test_summary_splits_skip_reasons_and_counts_retryable():
     assert summary["skip.prereq"] == 1
     assert summary["skip.detect"] == 1
     assert summary["skip.other"] == 0
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int, payload: Any = None) -> None:
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self) -> Any:
+        if self._payload is None:
+            raise ValueError("no json")
+        return self._payload
+
+
+class _SequencedClient:
+    def __init__(self, responses: list[_FakeResponse]) -> None:
+        self._responses = list(responses)
+        self.calls = 0
+
+    def request(self, *_args: Any, **_kwargs: Any) -> _FakeResponse:
+        self.calls += 1
+        return self._responses.pop(0)
+
+
+def test_gateway_444_is_retryable_and_explained(monkeypatch):
+    """网关直接断开/限流是瞬时的：原地重试一次，仍失败时给出能看懂的原因。"""
+    monkeypatch.setattr(mod.time, "sleep", lambda _seconds: None)
+
+    assert mod._retryable_status(444) is True
+    assert mod._retryable_status(429) is True
+    assert mod._retryable_status(503) is True
+    assert mod._retryable_status(401) is False
+    assert mod._retryable_status(400) is False
+
+    recovered = _SequencedClient([_FakeResponse(444), _FakeResponse(200, {"ok": 1})])
+    status, payload, error = mod._call(recovered, "GET", "https://example.test/x", {})
+    assert recovered.calls == 2
+    assert (status, payload, error) == (200, {"ok": 1}, "")
+
+    still_blocked = _SequencedClient([_FakeResponse(444), _FakeResponse(444)])
+    status, payload, error = mod._call(still_blocked, "GET", "https://example.test/x", {})
+    assert status == 444
+    assert payload is None
+    assert "HTTP 444" in error and "限流" in error

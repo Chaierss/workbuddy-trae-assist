@@ -28,6 +28,7 @@ BASE = "https://www.codebuddy.cn"
 API_PREFIX = "/v2/plugin"
 PLATFORM = "workbuddy"
 TIMEOUT_SECONDS = 600
+LOGIN_PENDING_CODE = 11217  # 上游「login ing...」：还没扫码/未确认
 
 
 @dataclass
@@ -45,7 +46,9 @@ class WorkBuddyOAuth:
     def __init__(self) -> None:
         self._sessions: dict[str, OAuthSession] = {}
         self._lock = threading.Lock()
-        self._client = httpx.Client(timeout=15.0)
+        # trust_env=False：workbuddy.cn 是国内直连端点，不该被本机失效代理拖死
+        # （环境里的 HTTP(S)_PROXY 指向死端口时，扫码会直接 ConnectError 10061）。
+        self._client = httpx.Client(timeout=15.0, trust_env=False)
 
     def start(self) -> dict[str, Any]:
         """发起登录，返回 loginId / verificationUri / expiresIn。"""
@@ -101,7 +104,16 @@ class WorkBuddyOAuth:
         body = resp.json()
         code = body.get("code", -1)
         if code not in (0, 200):
-            return {"done": False}
+            if code == LOGIN_PENDING_CODE:
+                return {"done": False}
+            # 其它非成功码不能一直接着轮询：把上游原因抛给界面，避免「扫了没反应」。
+            message = str(body.get("msg") or body.get("message") or "未知错误")
+            with self._lock:
+                session = self._sessions.get(login_id)
+                if session is not None:
+                    session.done = True
+                    session.error = message
+            return {"done": True, "error": f"扫码登录失败：{message}"}
         data = body.get("data") or {}
         access_token = str(
             data.get("accessToken") or data.get("access_token") or ""

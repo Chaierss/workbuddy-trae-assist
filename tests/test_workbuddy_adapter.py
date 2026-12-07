@@ -10,10 +10,28 @@ from chaierww.adapters.workbuddy import (
     STATE_FILENAME,
     WorkBuddyAdapter,
     WorkBuddyPaths,
+    _launcher_for,
+    _versioned_apps,
     parse_identity,
 )
 
 UID_A = "c1f0cc8d-3824-42dd-bf6a-3fbcb2dd91a6"
+
+
+def test_versioned_apps_prefer_real_electron_binary(tmp_path):
+    """外层 WorkBuddy.exe 只是启动器；取密钥要优先版本目录里的 WorkBuddy-app.exe。"""
+    launcher = tmp_path / "WorkBuddy.exe"
+    launcher.write_bytes(b"")
+    for version in ("5.12.2", "5.12.3"):
+        folder = tmp_path / "versions" / version
+        folder.mkdir(parents=True)
+        (folder / "WorkBuddy-app.exe").write_bytes(b"")
+    apps = _versioned_apps(launcher)
+    assert [item.parent.name for item in apps] == ["5.12.3", "5.12.2"]
+    assert _versioned_apps(tmp_path / "missing" / "WorkBuddy.exe") == ()
+    # 启动仍走外层启动器，保留单实例 / 更新检查。
+    assert _launcher_for(apps[0]) == launcher
+    assert _launcher_for(launcher) == launcher
 
 
 def payload(uid: str, uin: str = "330128657221") -> bytes:

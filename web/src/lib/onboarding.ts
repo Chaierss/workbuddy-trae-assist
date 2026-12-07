@@ -5,7 +5,13 @@ import {
   type Preferences,
   type ScheduleSpec,
 } from "../api";
-import { accounts, clientDetections } from "../stores/app";
+import {
+  accounts,
+  clientDetections,
+  loadPreferences,
+  preferences as sharedPreferences,
+  savePreferences,
+} from "../stores/app";
 import { t } from "./i18n";
 import { track } from "./metrics";
 
@@ -45,8 +51,11 @@ export interface OnboardingItem {
   locked?: boolean;
 }
 
-/** 当前偏好（只读快照）。组件外的布局与侧栏都可以读它判断是否展示清单。 */
-export const onboardingPrefs = ref<Preferences | null>(null);
+/**
+ * 当前偏好（只读快照）。直接复用全局共享状态：
+ * 设置页改了偏好，首启清单同一帧就能看到，不需要各自再拉一份。
+ */
+export const onboardingPrefs = sharedPreferences;
 const loaded = ref(false);
 const inflight = ref<Promise<void> | null>(null);
 
@@ -161,15 +170,16 @@ export async function ensureOnboarding(): Promise<void> {
   if (pending) return pending;
   const task = (async () => {
     try {
-      const prefs = await api.preferences();
-      onboardingPrefs.value = prefs;
+      await loadPreferences();
+      const prefs = onboardingPrefs.value;
+      if (!prefs) throw new Error("preferences unavailable");
       if (prefs.onboardingVersion < ONBOARDING_VERSION) {
         const oldUser = accounts.value.length > 0;
         const patch: Partial<Preferences> = {
           onboardingVersion: ONBOARDING_VERSION,
           onboardingCompleted: oldUser ? [...ONBOARDING_STEPS] : [],
         };
-        onboardingPrefs.value = await api.savePreferences(patch).catch(() => prefs);
+        onboardingPrefs.value = await savePreferences(patch).catch(() => prefs);
       }
       if (!prefs.onboardingDismissedAt && onboardingVisible.value && completedCount.value === 0) {
         track("onboarding_step", { step: "install", status: "view" });
@@ -240,15 +250,15 @@ export async function dismissOnboarding(): Promise<void> {
   const prefs = onboardingPrefs.value;
   if (!prefs) return;
   track("onboarding_step", { step: "install", status: "skip" });
-  onboardingPrefs.value = await api
-    .savePreferences({ onboardingDismissedAt: new Date().toISOString() })
-    .catch(() => prefs);
+  onboardingPrefs.value = await savePreferences({
+    onboardingDismissedAt: new Date().toISOString(),
+  }).catch(() => prefs);
 }
 
 /** 重新拉一次偏好。切换成功后调用：`firstSwitchAt` 由后端写入，本地快照要同步。 */
 export async function refreshOnboarding(): Promise<void> {
   try {
-    onboardingPrefs.value = await api.preferences();
+    await loadPreferences();
     await ensureOnboardingSignals();
   } catch {
     // 拉不到就维持旧快照；清单最多晚一步更新。
@@ -257,7 +267,7 @@ export async function refreshOnboarding(): Promise<void> {
 
 /** 重新显示引导：清空跳过时间与已完成进度，回到概览即可看到。 */
 export async function restartOnboarding(): Promise<void> {
-  onboardingPrefs.value = await api.savePreferences({ resetOnboarding: true });
+  onboardingPrefs.value = await savePreferences({ resetOnboarding: true });
   signalsLoaded.value = false;
   signalsFailed.value = false;
 }

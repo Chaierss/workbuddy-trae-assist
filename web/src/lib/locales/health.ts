@@ -11,14 +11,21 @@ export const healthZh = {
   "health.subtitle":
     "上游结构、登录态、号池供给、活动与计划任务的异常都在这里收成一条事件流；能处置的直接处置，处理完信号消失会自动归档。",
   "health.refresh": "刷新事件",
-  "health.refreshed": "已刷新：{time}",
   "health.loadError": "事件流读取失败：{error}",
 
   "health.summary.unhandled": "未处理",
   "health.summary.high": "高优先",
   "health.summary.warn": "需关注",
-  "health.summary.snoozed": "稍后提醒",
   "health.summary.resolved": "已解决",
+  "health.summary.auto": "近 24 小时自动处置：成功 {ok} · 失败 {failed}（最近 {time}）",
+  "health.auto.detail": "查看明细",
+  "health.auto.hide": "收起明细",
+  "health.auto.empty": "最近没有自动处置记录。",
+  "health.auto.ok": "成功",
+  "health.auto.failed": "失败",
+  "health.auto.runNow": "立即处置",
+  "health.auto.running": "处置中",
+  "health.auto.runDone": "已执行一轮自动处置",
 
   "health.filter.active": "未解决",
   "health.filter.resolved": "已解决",
@@ -62,14 +69,12 @@ export const healthZh = {
 
   "health.action.ack": "确认",
   "health.action.snooze": "稍后提醒",
-  "health.action.unsnooze": "取消稍后",
   "health.action.detail": "处置记录",
   "health.action.bulkAck": "批量确认",
   "health.action.bulkSnooze": "批量稍后提醒",
   "health.action.selectAll": "全选未解决",
   "health.action.selected": "已选 {count} 条",
   "health.action.clear": "清空选择",
-  "health.action.running": "执行中…",
 
   "health.snooze.1h": "1 小时",
   "health.snooze.24h": "24 小时",
@@ -79,7 +84,6 @@ export const healthZh = {
   "health.bulkDone": "已处理 {done} 条，跳过 {skipped} 条",
   "health.actionError": "处置失败：{error}",
 
-  "health.evidence.title": "判断依据",
   "health.evidence.account": "账号",
   "health.evidence.expiresAt": "到期时间",
   "health.evidence.failures": "连续失败",
@@ -89,9 +93,7 @@ export const healthZh = {
   "health.evidence.activity": "活动",
   "health.evidence.healthy": "健康账号",
   "health.evidence.creditsDays": "库存天数",
-  "health.evidence.none": "暂无更多依据",
 
-  "health.audit.title": "处置记录",
   "health.audit.empty": "还没有处置记录",
   "health.audit.auto": "自动",
 
@@ -101,10 +103,6 @@ export const healthZh = {
   "health.empty.resolved.desc": "信号消失后事件会自动归档，保留最近 30 天。",
 
   "overview.health.title": "健康中心有 {count} 条待处理",
-  "overview.health.desc": "上游结构、登录态、号池供给与活动异常集中在这里，点进去可以逐条处置。",
-  "overview.health.cta": "打开健康中心",
-  "overview.health.auto": "24h 已自动处理：成功 {ok} 项、失败 {failed} 项。",
-  "overview.health.autoNotice": "自动处置默认开启，只续期到期凭据、补跑当天失败活动，不切号、不删资料；可在设置 → 常规里关闭。",
 
   "settings.health.title": "健康中心自动处置",
   "settings.health.desc": "默认开启：只续期到期凭据、补跑当天失败活动，不切号、不删资料；两项都会实际打上游，不想自动执行可以在这里关掉。",
@@ -130,14 +128,21 @@ export const healthEn: Record<keyof typeof healthZh, string> = {
   "health.subtitle":
     "Upstream structure, login state, pool supply, activities and scheduled tasks all feed one event stream. Act on what you can; events archive automatically once the signal clears.",
   "health.refresh": "Refresh",
-  "health.refreshed": "Refreshed at {time}",
   "health.loadError": "Could not load events: {error}",
 
   "health.summary.unhandled": "Unhandled",
   "health.summary.high": "High priority",
   "health.summary.warn": "Needs attention",
-  "health.summary.snoozed": "Snoozed",
   "health.summary.resolved": "Resolved",
+  "health.summary.auto": "Auto-handled in 24h: {ok} ok · {failed} failed (last {time})",
+  "health.auto.detail": "Show details",
+  "health.auto.hide": "Hide details",
+  "health.auto.empty": "No automatic handling recorded recently.",
+  "health.auto.ok": "OK",
+  "health.auto.failed": "Failed",
+  "health.auto.runNow": "Run now",
+  "health.auto.running": "Running",
+  "health.auto.runDone": "Ran one round of automatic handling",
 
   "health.filter.active": "Unresolved",
   "health.filter.resolved": "Resolved",
@@ -181,14 +186,12 @@ export const healthEn: Record<keyof typeof healthZh, string> = {
 
   "health.action.ack": "Acknowledge",
   "health.action.snooze": "Snooze",
-  "health.action.unsnooze": "Unsnooze",
   "health.action.detail": "Action log",
   "health.action.bulkAck": "Acknowledge selected",
   "health.action.bulkSnooze": "Snooze selected",
   "health.action.selectAll": "Select all unresolved",
   "health.action.selected": "{count} selected",
   "health.action.clear": "Clear selection",
-  "health.action.running": "Running…",
 
   "health.snooze.1h": "1 hour",
   "health.snooze.24h": "24 hours",
@@ -198,7 +201,6 @@ export const healthEn: Record<keyof typeof healthZh, string> = {
   "health.bulkDone": "Handled {done}, skipped {skipped}",
   "health.actionError": "Action failed: {error}",
 
-  "health.evidence.title": "Evidence",
   "health.evidence.account": "Account",
   "health.evidence.expiresAt": "Expires at",
   "health.evidence.failures": "Consecutive failures",
@@ -208,9 +210,7 @@ export const healthEn: Record<keyof typeof healthZh, string> = {
   "health.evidence.activity": "Activity",
   "health.evidence.healthy": "Healthy accounts",
   "health.evidence.creditsDays": "Days of stock",
-  "health.evidence.none": "No further evidence",
 
-  "health.audit.title": "Action log",
   "health.audit.empty": "No actions yet",
   "health.audit.auto": "Automatic",
 
@@ -222,13 +222,6 @@ export const healthEn: Record<keyof typeof healthZh, string> = {
     "Events archive automatically once their signal clears; the last 30 days are kept.",
 
   "overview.health.title": "{count} health events need attention",
-  "overview.health.desc":
-    "Upstream structure, login state, pool supply and activity issues are collected here. Open the health center to handle them one by one.",
-  "overview.health.cta": "Open health center",
-  "overview.health.auto": "Automated in the last 24h: {ok} succeeded, {failed} failed.",
-  "overview.health.autoNotice":
-    "Automation is on by default: it only refreshes expiring credentials and retries today's failed activities — it never switches accounts or deletes data. Turn it off under Settings → General.",
-
   "settings.health.title": "Automatic remediation",
   "settings.health.desc":
     "On by default: refreshes expiring credentials and retries today's failed activities only — no account switching, no data deletion. Both hit the upstream; turn them off here if you'd rather act manually.",

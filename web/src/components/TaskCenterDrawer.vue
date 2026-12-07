@@ -2,8 +2,14 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { CheckCircle2, CircleAlert, Loader2, RotateCcw, X } from "lucide-vue-next";
 import { t } from "../lib/i18n";
-import { api, type ActivityRun, type ActivityToday } from "../api";
-import { accounts } from "../stores/app";
+import { api } from "../api";
+import {
+  accounts,
+  activityRuns as runs,
+  activityToday as today,
+  loadActivityRuns,
+  loadActivityToday,
+} from "../stores/app";
 import SegmentedControl from "./SegmentedControl.vue";
 import ActivityRunsPanel from "./activity/ActivityRunsPanel.vue";
 import {
@@ -66,13 +72,22 @@ function onDocumentClick(event: MouseEvent): void {
   taskDrawerOpen.value = false;
 }
 
-onMounted(() => window.addEventListener("click", onDocumentClick, true));
-onBeforeUnmount(() => window.removeEventListener("click", onDocumentClick, true));
+/** Esc 关闭抽屉；已被确认框等子层消费的事件不再重复处理。 */
+function onKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented) return;
+  if (event.key === "Escape" && taskDrawerOpen.value) taskDrawerOpen.value = false;
+}
 
-const runs = ref<ActivityRun[]>([]);
-const today = ref<ActivityToday | null>(null);
+onMounted(() => {
+  window.addEventListener("click", onDocumentClick, true);
+  window.addEventListener("keydown", onKeydown);
+});
+onBeforeUnmount(() => {
+  window.removeEventListener("click", onDocumentClick, true);
+  window.removeEventListener("keydown", onKeydown);
+});
+
 const historyBusy = ref(false);
-const historyLoaded = ref(false);
 const historyError = ref("");
 const rerunBusy = ref(false);
 
@@ -84,17 +99,12 @@ const names = computed<Record<string, string>>(() => {
 });
 
 async function loadHistory(force = false): Promise<void> {
-  if (historyBusy.value || (historyLoaded.value && !force)) return;
+  if (historyBusy.value) return;
   historyBusy.value = true;
   historyError.value = "";
   try {
-    const [data, summary] = await Promise.all([
-      api.activityRuns(7, 200),
-      api.activityToday(),
-    ]);
-    runs.value = data.runs;
-    today.value = summary;
-    historyLoaded.value = true;
+    // 与活动页共用同一份流水 / 今日成效；30 秒内重复打开抽屉不再重复请求。
+    await Promise.all([loadActivityRuns(force), loadActivityToday(force)]);
   } catch (cause) {
     historyError.value = (cause as Error).message;
   } finally {
@@ -133,6 +143,9 @@ watch(taskDrawerTab, (tab) => {
     >
       <aside
         ref="panel"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="t('tasks.title')"
         class="absolute inset-y-0 right-0 flex w-full max-w-[480px] flex-col border-l border-line bg-surface shadow-2xl"
       >
         <header class="flex items-start gap-2 border-b border-line-soft px-4 py-3">
@@ -251,7 +264,7 @@ watch(taskDrawerTab, (tab) => {
             <p v-if="historyError" class="px-2 py-2 text-body-sm text-danger">
               {{ historyError }}
             </p>
-            <div v-if="historyBusy && !historyLoaded" class="space-y-2 px-2 py-3">
+            <div v-if="historyBusy && !runs.length && !today" class="space-y-2 px-2 py-3">
               <div class="h-16 animate-pulse rounded-card bg-line-soft" />
               <div class="h-16 animate-pulse rounded-card bg-line-soft" />
             </div>

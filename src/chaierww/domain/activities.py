@@ -235,6 +235,10 @@ CACHE_TTL_SECONDS = 120.0
 ACCOUNT_GAP_SECONDS = 0.8
 #: 失败重试前的退避（秒）。上游 5xx / 网络抖动往往几秒内就恢复，但立刻重打只会再失败一次。
 RETRY_BACKOFF_SECONDS = 3.0
+#: 上游边缘节点偶发直接断开（444）或限流（429）：不是业务拒绝，值得等一小会儿再试。
+TRANSIENT_HTTP_STATUSES = frozenset({408, 425, 429, 444})
+#: `_call` 内部的单次重试间隔。比批量重试短，专门救「读状态时被网关掐断」这种瞬时错误。
+HTTP_RETRY_DELAY_SECONDS = 1.5
 #: 并发检测的账号数上限。上游对单账号有风控，但对不同账号并发是安全的。
 DETECT_WORKERS = 4
 
@@ -496,6 +500,48 @@ OFFICIAL_DISCLAIMER = (
 
 ACTIVITY_KEYS = frozenset(entry["key"] for entry in ACTIVITY_CATALOG)
 
+#: 执行流水里的子步骤 → (归属活动 key, 显示标题)。
+#:
+#: 「连签里程」一项在执行时会拆成礼包 / 补签 / 兑换 / 抽奖几步，流水按步骤落库；
+#: 它们不是独立卡片，但历史、今日成效与收益榜必须能显示中文名，并且聚合回
+#: 「连签里程」，否则页面会出现一串裸 key，趋势图也会把它算成另一个活动。
+ACTIVITY_RUN_STEPS: dict[str, tuple[str, str]] = {
+    "workbuddy.streak.gift": ("workbuddy.streak", "每日礼包"),
+    "workbuddy.streak.compensation": ("workbuddy.streak", "补偿礼包"),
+    "workbuddy.streak.makeup": ("workbuddy.streak", "昨日补签"),
+    "workbuddy.streak.redeem": ("workbuddy.streak", "连签兑换"),
+    "workbuddy.streak.lottery": ("workbuddy.streak", "连签抽奖"),
+}
+
+_ACTIVITY_TITLES: dict[str, str] = {
+    str(entry["key"]): str(entry["title"]) for entry in ACTIVITY_CATALOG
+}
+
+
+def activity_run_group(key: str) -> str:
+    """流水 key → 归属活动 key（子步骤并回父活动）。"""
+    step = ACTIVITY_RUN_STEPS.get(key)
+    return step[0] if step is not None else key
+
+
+def activity_run_title(key: str) -> str:
+    """流水 key → 可读标题；未知 key 原样返回，绝不显示空白。"""
+    step = ACTIVITY_RUN_STEPS.get(key)
+    if step is not None:
+        return step[1]
+    return _ACTIVITY_TITLES.get(key, key)
+
+
+def activity_run_keys(key: str) -> list[str]:
+    """父活动的流水 key 集合：自身 + 所有归属它的子步骤。
+
+    详情页按父 key 查趋势时必须一并取子步骤，否则「连签里程」会显示 0 次。
+    """
+    return [
+        key,
+        *(sub for sub, (parent, _title) in ACTIVITY_RUN_STEPS.items() if parent == key),
+    ]
+
 
 def _today() -> date:
     """活动日期用**本地日期**判断：活动是按用户时区的自然日发放的。"""
@@ -697,7 +743,7 @@ class RunResult:
     status: str
     message: str
     reward: float | None = None
-    #: 失败是否值得再试一次：网络异常（状态码 0）/ 上游 5xx / Trae 9074 才算；
+    #: 失败是否值得再试一次：网络异常（状态码 0）/ 上游 5xx / 网关 444、429 / Trae 9074 才算；
     #: 401/403/400 与业务拒绝重试也只会再失败一次。
     retryable: bool = False
     #: 这是第几次尝试的结果（1 = 首轮，2 = 失败重试轮）。
@@ -792,11 +838,27 @@ def _unauthorized(status_code: int, message: str) -> bool:
 
 
 def _retryable_status(status_code: int) -> bool:
-    """值得再试一次的错误：网络层失败（0）与上游 5xx。
+    """值得再试一次的错误：网络层失败（0）、上游 5xx，以及网关瞬时的 444/429。
 
-    4xx 是「请求本身不被接受」，业务拒绝是「上游明确说不」，两类重试都只会再失败一次。
+    408/425/429/444 都不是「请求本身不被接受」：上游要么限流、要么直接掐断连接，
+    过一两秒通常就恢复。401/403/400 与业务拒绝不重试，重试只会再失败一次。
     """
-    return status_code == 0 or status_code >= 500
+    return (
+        status_code == 0
+        or status_code >= 500
+        or status_code in TRANSIENT_HTTP_STATUSES
+    )
+
+
+def _http_failure_message(status_code: int) -> str:
+    """把网关层的空响应翻译成用户能看懂、知道下一步做什么的话。"""
+    if status_code == 444:
+        return "上游网关直接断开（HTTP 444，通常为临时限流），稍后重试"
+    if status_code == 429:
+        return "上游限流（HTTP 429），稍后重试"
+    if status_code >= 500:
+        return f"上游服务异常（HTTP {status_code}），稍后重试"
+    return f"响应不是 JSON（HTTP {status_code}）"
 
 
 def _call(
@@ -806,18 +868,28 @@ def _call(
     headers: dict[str, str],
     body: dict[str, Any] | None = None,
 ) -> tuple[int, Any, str]:
-    """发一次请求，返回 ``(状态码, JSON 对象或 None, 错误文案)``。状态码 0 = 网络层失败。"""
-    try:
-        response = client.request(method, url, headers=headers, json=body)
-    except httpx.HTTPError as exc:
-        return 0, None, f"网络请求失败：{exc}"
-    try:
-        parsed = response.json()
-    except ValueError:
-        return response.status_code, None, f"响应不是 JSON（HTTP {response.status_code}）"
-    if response.status_code >= 400 and not isinstance(parsed, dict):
-        return response.status_code, None, f"HTTP {response.status_code}"
-    return response.status_code, parsed, ""
+    """发一次请求，返回 ``(状态码, JSON 对象或 None, 错误文案)``。状态码 0 = 网络层失败。
+
+    网关瞬时的 444/429 与 5xx 会在原地重试一次：这类错误往往只是连接被掐断，
+    立刻重打比把整个账号标成失败更划算（签到这类写动作本身按天幂等）。
+    """
+    for attempt in range(2):
+        try:
+            response = client.request(method, url, headers=headers, json=body)
+        except httpx.HTTPError as exc:
+            return 0, None, f"网络请求失败：{exc}"
+        if attempt == 0 and _retryable_status(response.status_code):
+            time.sleep(HTTP_RETRY_DELAY_SECONDS)
+            continue
+        try:
+            parsed = response.json()
+        except ValueError:
+            return response.status_code, None, _http_failure_message(response.status_code)
+        if response.status_code >= 400 and not isinstance(parsed, dict):
+            return response.status_code, None, f"HTTP {response.status_code}"
+        return response.status_code, parsed, ""
+    # 理论上不可达：循环最后一行一定会 return。
+    return 0, None, "网络请求失败：重试后仍未拿到响应"
 
 
 def _failed_item(
@@ -1473,7 +1545,7 @@ class ActivitiesService:
         传集合时只跑集合内的活动，供「只执行本活动」使用。
 
         ``retry_failed=True`` 时，首轮结束后只把**可重试的失败账号**再跑一遍
-        （网络异常 / 5xx / Trae 9074），401/403/400 与业务拒绝不重试。
+        （网络异常 / 5xx / 网关 444、429 / Trae 9074），401/403/400 与业务拒绝不重试。
         重试轮的结论会顶替首轮同账号同活动的行，`results` 仍是「每个活动一行」。
         """
         if not self._run_lock.acquire(blocking=False):
@@ -2170,6 +2242,40 @@ def _merge_attempt(first: list[RunResult], second: list[RunResult]) -> list[RunR
     merged = [latest.pop((item.account_id, item.key), item) for item in first]
     merged.extend(latest.values())
     return merged
+
+
+def summarize_briefs(accounts: list[AccountActivities]) -> dict[str, dict[str, Any]]:
+    """每个账号的「活动余量」摘要，供号池卡片直接渲染。
+
+    与前端原先自行统计的口径一致：``done`` 已完成、``automated`` 能自动做且未完成、
+    ``manual`` 仍需手动（不含查不到）、``unknown`` 不可查。把这些数放进概览响应后，
+    号池页不必再单独打一次 ``/api/activities``，同一份检测结果只请求一次。
+    """
+    briefs: dict[str, dict[str, Any]] = {}
+    for account in accounts:
+        done = automated = manual = 0
+        states: list[str] = []
+        for item in account.items:
+            if item.state == STATE_DONE:
+                done += 1
+                states.append("done")
+                continue
+            if item.automatable:
+                automated += 1
+                states.append("auto")
+            elif item.state != STATE_UNAVAILABLE:
+                manual += 1
+                states.append("manual")
+            else:
+                states.append("unknown")
+        briefs[account.account_id] = {
+            "total": len(account.items),
+            "done": done,
+            "automated": automated,
+            "manual": manual,
+            "states": states,
+        }
+    return briefs
 
 
 def summarize(accounts: list[AccountActivities]) -> dict[str, int]:

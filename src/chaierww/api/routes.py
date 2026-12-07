@@ -18,18 +18,21 @@ from chaierww.domain.accounts.models import Account, CredentialState
 from chaierww.domain.accounts.repository import AccountNotFound, AccountNotInTrash
 from chaierww.domain.accounts.service import AccountBusyError, AccountInUseError, AccountService
 from chaierww.domain.activities import (
-    ACTIVITY_CATALOG,
     ACTIVITY_KEYS,
     OFFICIAL_CATALOG_UPDATED_AT,
     OFFICIAL_CATALOG_VERSION,
     OFFICIAL_DISCLAIMER,
     SKIP_REASONS,
     ActivityBusyError,
+    activity_run_group,
+    activity_run_keys,
+    activity_run_title,
     available_catalog,
     available_keys,
     classify_skip,
     drop_ended,
     summarize,
+    summarize_briefs,
     summarize_campaigns,
 )
 from chaierww.domain.backup import (
@@ -825,8 +828,10 @@ def health_auto_actions(request: Request, limit: int = 20) -> dict[str, Any]:
     summary="立即执行一轮自动处置（遵循设置开关与安全上限）",
     tags=["基础"],
 )
-def health_auto_dispose(request: Request) -> dict[str, Any]:
-    return request.app.state.health.auto_dispose()
+def health_auto_dispose(request: Request, force: bool = False) -> dict[str, Any]:
+    # force=true 只用于用户显式点「立即处置」：即使自动开关关着也执行这一轮，
+    # 仍只走白名单动作，仍受 3/20 安全上限约束。
+    return request.app.state.health.auto_dispose(force=force)
 
 
 @router.post(
@@ -1697,14 +1702,13 @@ def list_activity_runs(request: Request, days: int = 7, limit: int = 500) -> dic
         rows = repository.activity_runs(since, limit=max(1, min(int(limit), 2000)))
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
-    # 流水里的 key 可能是已下架的活动：目录条目仍然保留，用来显示标题 + 「已结束」标记，
-    # 否则用户看到的就是一串裸 key，或者一个点不进去的空卡片。
-    titles = {entry["key"]: entry["title"] for entry in ACTIVITY_CATALOG}
+    # 流水里的 key 可能比目录更细（连签拆成礼包 / 补签 / 兑换 / 抽奖）或已下架：
+    # 标题统一由 activities 解析；「已结束」按归属活动判断，避免子步骤误标。
     ended = ACTIVITY_KEYS - available_keys()
     for row in rows:
         key = str(row.get("key") or "")
-        row["title"] = titles.get(key, key)
-        row["ended"] = key in ended
+        row["title"] = activity_run_title(key)
+        row["ended"] = activity_run_group(key) in ended
     return {"since": since, "runs": rows}
 
 
@@ -1729,18 +1733,37 @@ def activity_today(request: Request) -> dict[str, Any]:
     names = {
         account.id: account.display_name for account in _activities_accounts(request, None)
     }
-    titles = {str(entry["key"]): str(entry["title"]) for entry in ACTIVITY_CATALOG}
+    # 同一天同一活动会被计划任务跑多轮（签到 / 补跑 / 手动重跑），流水是追加的。
+    # 统计必须以「最终结论」为准：先按 (账号, 活动) 取最新一条；
+    # 只要当天成功过一次，之后的检测失败就不再把这项翻回失败。
+    latest: dict[tuple[str, str], dict[str, Any]] = {}
+    succeeded: set[tuple[str, str]] = set()
+    reward = 0.0
+    reward_by_account: dict[str, float] = {}
+    for row in rows:  # repository 已按 at DESC 返回，先到即最新
+        account_id = str(row.get("accountId") or "")
+        run_key = str(row.get("key") or "")
+        pair = (account_id, run_key)
+        item_reward = max(0.0, float(row.get("reward") or 0))
+        reward += item_reward
+        reward_by_account[account_id] = reward_by_account.get(account_id, 0.0) + item_reward
+        if str(row.get("status") or "") == "ok":
+            succeeded.add(pair)
+        latest.setdefault(pair, row)
+
     reasons = {reason: 0 for reason in SKIP_REASONS}
     by_account: dict[str, dict[str, Any]] = {}
     by_key: dict[str, dict[str, Any]] = {}
     total = {"ok": 0, "skipped": 0, "failed": 0}
-    reward = 0.0
-    for row in rows:
-        status = str(row.get("status") or "")
+    for row in latest.values():
         account_id = str(row.get("accountId") or "")
-        activity_key = str(row.get("key") or "")
-        item_reward = float(row.get("reward") or 0)
-        reward += max(0.0, item_reward)
+        # 子步骤（连签礼包 / 补签 / 兑换 / 抽奖）并回父活动，
+        # 今日成效按活动卡片口径统计，不额外制造五条「伪活动」。
+        activity_key = activity_run_group(str(row.get("key") or ""))
+        status = str(row.get("status") or "")
+        if (account_id, str(row.get("key") or "")) in succeeded:
+            # 当天成功过就以成功为准：后续补跑多半是「今日已签到」或网关抖动。
+            status = "ok"
         if status in total:
             total[status] += 1
         account = by_account.setdefault(
@@ -1759,7 +1782,7 @@ def activity_today(request: Request) -> dict[str, Any]:
             activity_key,
             {
                 "key": activity_key,
-                "title": titles.get(activity_key, activity_key),
+                "title": activity_run_title(activity_key),
                 "ok": 0,
                 "skipped": 0,
                 "failed": 0,
@@ -1769,17 +1792,18 @@ def activity_today(request: Request) -> dict[str, Any]:
         if status in ("ok", "skipped", "failed"):
             account[status] += 1
             keyed[status] += 1
-        account["reward"] += max(0.0, item_reward)
         if status == "skipped":
             reason = classify_skip(str(row.get("message") or ""))
             reasons[reason] += 1
             if reason == "done":
                 account["done"] += 1
                 keyed["done"] += 1
+    for account_id, acc in by_account.items():
+        acc["reward"] = round(reward_by_account.get(account_id, 0.0), 2)
 
     return {
         "day": day,
-        "total": len(rows),
+        "total": len(latest),
         **total,
         "reward": round(reward, 2),
         "reasons": reasons,
@@ -1813,7 +1837,8 @@ def activity_history(
     since = (today - timedelta(days=span - 1)).isoformat()
     repository = request.app.state.repository
     try:
-        rows = repository.activity_history(since, key)
+        # 父活动（如连签）在流水里拆成子步骤：查询时一并带上，详情趋势才不会显示 0。
+        rows = repository.activity_history(since, activity_run_keys(key) if key else None)
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
 
@@ -1822,7 +1847,9 @@ def activity_history(
         item: {} for item in wanted
     }
     for row in rows:
-        activity_key = str(row["key"])
+        # 连签的子步骤（礼包 / 补签 / 兑换 / 抽奖）并回「连签里程」，
+        # 否则详情抽屉的趋势图只统计父 key，看起来像「执行了但图上是 0」。
+        activity_key = activity_run_group(str(row["key"]))
         if activity_key not in buckets:
             buckets[activity_key] = {}
         day = str(row["day"])
@@ -1880,7 +1907,6 @@ def activity_rewards(request: Request, days: int = 7) -> dict[str, Any]:
         raise _handle(exc) from exc
 
     names = {account.id: account.display_name for account in _activities_accounts(request, None)}
-    titles = {str(entry["key"]): str(entry["title"]) for entry in ACTIVITY_CATALOG}
     bucket: dict[str, float] = {}
     by_account: dict[str, float] = {}
     by_key: dict[str, float] = {}
@@ -1891,7 +1917,8 @@ def activity_rewards(request: Request, days: int = 7) -> dict[str, Any]:
             continue
         day = str(row["day"])
         account_id = str(row["accountId"])
-        key = str(row["key"])
+        # 子步骤奖励并回父活动，收益榜与活动卡片保持同一口径。
+        key = activity_run_group(str(row["key"]))
         total += reward
         bucket[day] = bucket.get(day, 0.0) + reward
         by_account[account_id] = by_account.get(account_id, 0.0) + reward
@@ -1920,7 +1947,7 @@ def activity_rewards(request: Request, days: int = 7) -> dict[str, Any]:
             for account_id, reward in top_accounts
         ],
         "byKey": [
-            {"key": key, "title": titles.get(key, key), "reward": round(reward, 2)}
+            {"key": key, "title": activity_run_title(key), "reward": round(reward, 2)}
             for key, reward in top_keys
         ],
     }
@@ -2071,6 +2098,11 @@ def _require_session_platform(account: Account) -> None:
 
 @router.get("/accounts/stats", summary="按凭据状态统计账号数量", tags=["账号"])
 def account_stats(request: Request, scope: str) -> dict[str, Any]:
+    """按凭据状态统计账号。
+
+    保留的公开 HTTP 接口：脚本与外部集成按 scope 取一个数，不必拉整张号池。
+    前端号池页已改用合并列表自带的统计，但这里不随页面下线 —— 删掉会破坏外部调用方。
+    """
     try:
         summary = _service(request).summary(scope)
     except Exception as exc:  # noqa: BLE001
@@ -2237,6 +2269,11 @@ def _resolve_scope(request: Request, body: SwitchRequest) -> str:
 
 @router.post("/switch/dry-run", summary="预演切换：只返回计划，不写入任何文件", tags=["切换"])
 def switch_dry_run(request: Request, body: SwitchRequest) -> dict[str, Any]:
+    """预演一次切换，只返回计划，不写任何文件。
+
+    保留的公开 HTTP 接口：`integrations/dsh` 等外部调用方用它先看计划再决定是否切换。
+    前端切换弹层走 `migrationPreview`，但这里不能删 —— 外部调用方依赖它做干跑。
+    """
     try:
         scope = _resolve_scope(request, body)
         report = _engine(request).dry_run(scope, body.accountId, slot=body.slot)
@@ -2269,13 +2306,47 @@ def switch(request: Request, body: SwitchRequest) -> dict[str, Any]:
     return _report_payload(report)
 
 
-@router.get("/switch/history", summary="切换任务历史", tags=["切换"])
-def switch_history(request: Request, scope: str, limit: int = 20) -> dict[str, Any]:
+def _switch_job_payload(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "scope": row["scope"],
+        "sourceAccountId": row["source_account_id"],
+        "targetAccountId": row["target_account_id"],
+        "snapshotId": row["snapshot_id"],
+        "state": row["state"],
+        "dryRun": bool(row["dry_run"]),
+        "failedStep": row["failed_step"],
+        "error": row["error"],
+        "startedAt": row["started_at"],
+        "finishedAt": row["finished_at"],
+    }
+
+
+@router.get(
+    "/switch/history",
+    summary="切换任务历史（不传 scope = 合并号池口径）",
+    tags=["切换"],
+)
+def switch_history(request: Request, scope: str | None = None, limit: int = 20) -> dict[str, Any]:
+    """切换记录是「上次为什么失败」的唯一落点。
+
+    号池页是合并口径，前端拿不到单一平台，所以 ``scope`` 改为可选：
+    不传就把所有已实现作用域的记录合并后按开始时间倒序返回。
+    """
+    wanted = (
+        [scope]
+        if scope
+        else [item.key for item in all_scopes() if item.implemented]
+    )
+    size = max(1, min(int(limit), 100))
     try:
-        items = _engine(request).history(scope, limit=limit)
+        rows: list[dict[str, Any]] = []
+        for key in wanted:
+            rows.extend(_engine(request).history(key, limit=size))
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
-    return {"jobs": items}
+    rows.sort(key=lambda item: item.get("started_at") or "", reverse=True)
+    return {"jobs": [_switch_job_payload(row) for row in rows[:size]]}
 
 
 @router.get("/migration/preview", summary="切换前预检：只读推演将迁移的数据", tags=["切换"])
@@ -3315,4 +3386,6 @@ def overview_actionables(request: Request) -> dict[str, Any]:
         "pulse": pulse,
         # 概览「官方活动速览」直接用这里的聚合，复用了上面同一次检测，不多打上游。
         "campaigns": summarize_campaigns(detected),
+        # 号池卡片的活动余量也来自同一份检测：前端不必再单独请求 /api/activities。
+        "activityBriefs": summarize_briefs(detected),
     }

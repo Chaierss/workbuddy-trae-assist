@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, type Component } from "vue";
+import { computed, onActivated, ref, type Component } from "vue";
 import {
   Database,
   Download,
@@ -15,7 +15,7 @@ import {
 import SectionCard from "../../components/SectionCard.vue";
 import ConfirmDialog from "../../components/ConfirmDialog.vue";
 import StatusPill from "../../components/StatusPill.vue";
-import { clientDetections, health } from "../../stores/app";
+import { clientDetections, health, savePreferences } from "../../stores/app";
 import { t, type MessageKey } from "../../lib/i18n";
 import { api, type MetricsFunnel, type RestoreResult } from "../../api";
 import { setMetricsEnabled } from "../../lib/metrics";
@@ -168,7 +168,8 @@ async function exportBundle(): Promise<void> {
   }
 }
 
-onMounted(() => {
+// KeepAlive 子页：每次切回都重跑本机诊断与体验数据摘要。
+onActivated(() => {
   void loadDiagnostics();
   void loadMetrics();
 });
@@ -194,7 +195,7 @@ async function toggleMetrics(next: boolean): Promise<void> {
   metricsEnabled.value = next;
   setMetricsEnabled(next);
   try {
-    await api.savePreferences({ localMetricsEnabled: next });
+    await savePreferences({ localMetricsEnabled: next });
     toastSuccess(t(next ? "env.metrics.enabledToast" : "env.metrics.disabledToast"));
   } catch (error) {
     metricsEnabled.value = !next;

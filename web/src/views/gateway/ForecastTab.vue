@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, type Component } from "vue";
+import { computed, onActivated, onDeactivated, ref, watch, type Component } from "vue";
 import {
   Activity,
   KeyRound,
@@ -20,7 +20,7 @@ import {
   type GatewayForecastKey,
 } from "../../api";
 import { t, type MessageKey } from "../../lib/i18n";
-import { compact } from "./useGateway";
+import { compact, useGateway } from "./useGateway";
 
 /**
  * 用量预测：只读日账本与积分快照。
@@ -28,11 +28,13 @@ import { compact } from "./useGateway";
  * 三条口径直接写在页面上：均值只用完整自然日（不含今天）、至少 2 个活跃日才给数字、
  * 积分耗尽日只在真实快照下降时才计算。数据不够就显示「数据不足」，不替用户猜。
  */
+const store = useGateway();
 const forecast = ref<GatewayForecast | null>(null);
 const loading = ref(false);
 const error = ref("");
 
 async function load(): Promise<void> {
+  if (loading.value) return;
   loading.value = true;
   error.value = "";
   try {
@@ -44,7 +46,22 @@ async function load(): Promise<void> {
   }
 }
 
-onMounted(load);
+// KeepAlive 子页：切回时重算预测；容器手动 / 定时刷新时，只有当前可见才重算，
+// 避免已缓存但没显示的页签在后台空跑请求。
+const active = ref(false);
+onActivated(() => {
+  active.value = true;
+  void load();
+});
+onDeactivated(() => {
+  active.value = false;
+});
+watch(
+  () => store.refreshSignal,
+  () => {
+    if (active.value) void load();
+  },
+);
 
 const totals = computed(() => forecast.value?.totals ?? null);
 const series = computed(() => forecast.value?.series ?? []);

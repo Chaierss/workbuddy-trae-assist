@@ -14,6 +14,7 @@ import {
   RefreshCw,
   ShieldCheck,
   X,
+  Zap,
 } from "lucide-vue-next";
 import PageHeader from "../components/PageHeader.vue";
 import Skeleton from "../components/Skeleton.vue";
@@ -25,13 +26,14 @@ import {
   type CompatOverview,
   type HealthAction,
   type HealthActionLog,
+  type HealthAutoAction,
   type HealthEvent,
   type HealthEventState,
   type HealthSeverity,
   type HealthSnapshot,
   type PoolHealth,
 } from "../api";
-import { healthUnhandled } from "../stores/app";
+import { healthAutoStats, healthUnhandled, loadActivityActionable, refreshPool } from "../stores/app";
 import { t, type MessageKey } from "../lib/i18n";
 
 /**
@@ -62,6 +64,42 @@ const flash = ref<{ text: string; tone: "ok" | "bad" } | null>(null);
 const poolHealth = ref<PoolHealth | null>(null);
 const compat = ref<CompatOverview | null>(null);
 const compatBusy = ref(false);
+
+/** 自动处置明细：摘要只给次数，这里回答「具体做了什么、哪条失败」。 */
+const autoActions = ref<HealthAutoAction[]>([]);
+const autoOpen = ref(false);
+const autoBusy = ref(false);
+
+/**
+ * 立即执行一轮自动处置：只走后端白名单（续期 / 补跑），不切号、不删资料。
+ * `force=true` 让用户在自动开关关着时也能手动触发一次，仍受 3/20 安全上限约束。
+ */
+async function runAutoDispose(): Promise<void> {
+  if (autoBusy.value) return;
+  autoBusy.value = true;
+  flash.value = null;
+  try {
+    const result = await api.healthAutoDispose(true);
+    flash.value = {
+      text: result.message || t("health.auto.runDone"),
+      tone: result.enabled && !result.busy ? "ok" : "bad",
+    };
+    await Promise.all([refresh(), refreshPool()]);
+  } catch (exc) {
+    flash.value = { text: t("health.actionError", { error: (exc as Error).message }), tone: "bad" };
+  } finally {
+    autoBusy.value = false;
+  }
+}
+
+async function loadAutoActions(): Promise<void> {
+  try {
+    autoActions.value = (await api.healthAutoActions(8)).items;
+  } catch {
+    // 明细是辅助信息：读不到就只保留摘要，不阻断事件流。
+    autoActions.value = [];
+  }
+}
 
 const COMPAT_LABEL: Record<CompatItem["state"], MessageKey> = {
   compatible: "overview.compat.compatible",
@@ -99,12 +137,23 @@ async function loadBaseline(): Promise<void> {
 }
 
 /**
- * 事件列表和基线必须一起刷新：
+ * 事件列表、基线、活动角标一起刷新：
  * 处置完一个号（续期 / 重新登录）后，上面的「供给」数字要跟着变，
- * 否则刚修好的号在健康中心还是旧的「不健康」，和号池对不上。
+ * 侧栏的活动角标也可能因「重跑失败活动」而变化，不能各刷各的。
  */
 async function refresh(): Promise<void> {
-  await Promise.allSettled([load(), loadBaseline()]);
+  await Promise.allSettled([
+    load(),
+    loadBaseline(),
+    loadActivityActionable(),
+    // 明细只在展开时拉：收起状态下用摘要里的次数就够了，不额外请求。
+    autoOpen.value ? loadAutoActions() : Promise.resolve(),
+  ]);
+}
+
+function toggleAuto(): void {
+  autoOpen.value = !autoOpen.value;
+  if (autoOpen.value) void loadAutoActions();
 }
 
 async function probeUpstream(): Promise<void> {
@@ -288,6 +337,8 @@ async function load(): Promise<void> {
     const data = await api.healthEvents(filter.value);
     snapshot.value = data;
     healthUnhandled.value = data.summary.unhandled;
+    // 同一份响应里的自动处置统计一起回写：健康页直接展示，侧栏与其它页面不用再请求一次。
+    healthAutoStats.value = data.summary.auto ?? null;
     selected.value = new Set();
   } catch (exc) {
     error.value = (exc as Error).message;
@@ -321,7 +372,9 @@ async function runAction(event: HealthEvent, action: HealthAction): Promise<void
   try {
     const result = await api.actHealthEvent(event.id, action.id);
     flash.value = { text: t("health.done", { message: result.message }), tone: "ok" };
-    await refresh();
+    // 处置会改账号凭据 / 活动完成度：号池与侧栏角标一起重拉，
+    // 避免健康中心已修好、切回号池还挂着旧结论。
+    await Promise.all([refresh(), refreshPool()]);
     if (auditOpen.value === event.id) await loadAudit(event.id);
   } catch (exc) {
     flash.value = { text: t("health.actionError", { error: (exc as Error).message }), tone: "bad" };
@@ -491,6 +544,71 @@ onMounted(() => {
           {{ summary.resolved }}
         </div>
       </div>
+    </div>
+
+    <!-- 自动处置：摘要来自事件流同一份响应；明细按需再打一次只读接口。 -->
+    <div v-if="healthAutoStats" class="-mt-2 space-y-1.5">
+      <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <p class="text-caption text-muted">
+          {{
+            t("health.summary.auto", {
+              ok: healthAutoStats.ok24h,
+              failed: healthAutoStats.failed24h,
+              time: healthAutoStats.lastAt ? formatTime(healthAutoStats.lastAt) : "—",
+            })
+          }}
+        </p>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 rounded-badge border border-line px-1.5 py-0.5 text-micro text-ink-soft transition-colors hover:border-line-strong hover:text-ink"
+          @click="toggleAuto"
+        >
+          <ChevronDown
+            :size="11"
+            :stroke-width="2"
+            :class="autoOpen ? 'rotate-180 transition-transform' : 'transition-transform'"
+          />
+          {{ autoOpen ? t("health.auto.hide") : t("health.auto.detail") }}
+        </button>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 rounded-badge border border-line px-1.5 py-0.5 text-micro text-ink-soft transition-colors hover:border-line-strong hover:text-ink disabled:opacity-60"
+          :disabled="autoBusy"
+          @click="runAutoDispose"
+        >
+          <Loader2 v-if="autoBusy" :size="11" :stroke-width="2" class="animate-spin" />
+          <Zap v-else :size="11" :stroke-width="2" />
+          {{ autoBusy ? t("health.auto.running") : t("health.auto.runNow") }}
+        </button>
+      </div>
+
+      <ul
+        v-if="autoOpen"
+        class="divide-y divide-line-soft overflow-hidden rounded-card border border-line bg-surface"
+      >
+        <li
+          v-if="!autoActions.length"
+          class="px-3 py-2 text-caption text-muted"
+        >
+          {{ t("health.auto.empty") }}
+        </li>
+        <li
+          v-for="(item, index) in autoActions"
+          :key="`${item.at}-${index}`"
+          class="flex flex-wrap items-center gap-x-2 gap-y-0.5 px-3 py-1.5 text-caption"
+        >
+          <span class="shrink-0 tabular-nums text-muted">{{ formatTime(item.at) }}</span>
+          <StatusPill :tone="item.ok ? 'brand' : 'danger'">
+            {{ item.ok ? t("health.auto.ok") : t("health.auto.failed") }}
+          </StatusPill>
+          <span class="min-w-0 max-w-[40%] truncate text-ink-soft">
+            {{ item.eventTitle || item.eventKind || item.action }}
+          </span>
+          <span class="min-w-0 flex-1 truncate text-muted" :title="item.message">
+            {{ item.message }}
+          </span>
+        </li>
+      </ul>
     </div>
 
     <!-- 系统基线：号池供给与上游结构各占一半；两块都没数据时整条不渲染 -->

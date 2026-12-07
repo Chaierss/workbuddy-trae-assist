@@ -23,11 +23,12 @@ import {
   loadActivityActionable,
   loadCredentialHealth,
   loadHealthBadge,
+  loadPreferences,
+  preferences,
   resolvedTheme,
   scope,
   scopedPath,
 } from "../stores/app";
-import { api } from "../api";
 import { customTitlebar, desktop } from "../lib/desktop";
 import { setMetricsEnabled, track } from "../lib/metrics";
 import { ensureOnboarding } from "../lib/onboarding";
@@ -499,6 +500,10 @@ onMounted(() => {
   initUpdateStore();
   void initTelemetry();
   subscribeTraySwitch();
+  // 侧栏两个角标是全局信息：直接深链到 /health、/usage 时也要亮，
+  // 不能等「进过一次号池」或桌面端后台轮询才加载。
+  void loadHealthBadge();
+  void loadActivityActionable();
   // 顶栏高度与页面缩放反向挂钩：先取一次初值，再订阅主进程推送（菜单缩放 + Ctrl 滚轮）。
   if (customTitlebar) {
     const chrome = desktop?.chrome;
@@ -555,11 +560,11 @@ const reportedClients = new Set<string>();
 
 async function initTelemetry(): Promise<void> {
   try {
-    const prefs = await api.preferences();
-    setMetricsEnabled(prefs.localMetricsEnabled);
+    await loadPreferences();
   } catch {
     // 读不到偏好就先按默认开启处理；后端仍会按它自己的开关丢弃事件。
   }
+  setMetricsEnabled(preferences.value?.localMetricsEnabled ?? true);
   const first = !localStorage.getItem(OPENED_KEY);
   localStorage.setItem(OPENED_KEY, "1");
   track("app_open", { first });

@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { onMounted, ref, type Component } from "vue";
+import { onActivated, ref, type Component } from "vue";
 import { RefreshCw, ShieldCheck } from "lucide-vue-next";
 import SectionCard from "../../components/SectionCard.vue";
 import ToggleSwitch from "../../components/ToggleSwitch.vue";
 import ScheduleTab from "./ScheduleTab.vue";
-import { api, type Preferences } from "../../api";
+import { loadPreferences, preferences as prefs, savePreferences } from "../../stores/app";
 import { t, type MessageKey } from "../../lib/i18n";
 
 /**
@@ -37,14 +37,14 @@ const healthItems: ToggleItem[] = [
   },
 ];
 
-const prefs = ref<Preferences | null>(null);
 const saving = ref<string | null>(null);
 
-onMounted(async () => {
+// KeepAlive 子页：每次切回都刷新，避免别的分栏改过的开关在这里显示成旧值。
+onActivated(async () => {
   try {
-    prefs.value = await api.preferences();
+    await loadPreferences();
   } catch {
-    prefs.value = null;
+    // 读不到时保持上一次的开关状态，页面仍可操作。
   }
 });
 
@@ -52,7 +52,7 @@ async function toggle(key: PrefKey): Promise<void> {
   if (!prefs.value) return;
   saving.value = key;
   try {
-    prefs.value = await api.savePreferences({ [key]: !prefs.value[key] });
+    await savePreferences({ [key]: !prefs.value[key] });
   } finally {
     saving.value = null;
   }
@@ -74,10 +74,10 @@ async function saveThreshold(
   if (!Number.isFinite(value) || value < 0) return;
   thresholdBusy.value = field;
   try {
-    prefs.value = await api.savePreferences({ [field]: value });
+    await savePreferences({ [field]: value });
   } catch {
     try {
-      prefs.value = await api.preferences();
+      await loadPreferences();
     } catch {
       // 读不到就保持原值：阈值只是告警参数，不值得让页面报错。
     }

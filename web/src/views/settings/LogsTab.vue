@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onActivated, ref, watch } from "vue";
 import { ChevronLeft, ChevronRight, Loader2, RefreshCw } from "lucide-vue-next";
 import { api, formatBytes, type LogEntry, type LogFile, type LogPage } from "../../api";
 import SelectMenu from "../../components/SelectMenu.vue";
@@ -115,7 +115,8 @@ function formatAt(at: string | null): string {
   return at ?? "—";
 }
 
-onMounted(() => {
+// KeepAlive 子页：每次切回都刷新文件列表与当前页，避免日志停在旧快照。
+onActivated(() => {
   void loadFiles();
   void load();
 });

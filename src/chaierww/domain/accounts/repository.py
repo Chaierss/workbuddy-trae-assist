@@ -552,7 +552,7 @@ class AccountRepository:
                    catalog_version
               FROM activity_runs
              WHERE day >= ?
-             ORDER BY at DESC
+             ORDER BY at DESC, rowid DESC
              LIMIT ?
             """,
             (since_day, max(1, int(limit))),
@@ -592,50 +592,80 @@ class AccountRepository:
 
     @_serialized
     def activity_failures(self, day: str) -> list[dict[str, str]]:
-        """某天最近一次执行为 ``failed`` 的 (accountId, key) 组合。
+        """某天最终结论为 ``failed`` 的 (accountId, key) 组合。
 
-        同一组合有多次尝试时只看最新一条：重试后成功的项不该再进重跑列表。
+        同一组合有多次尝试时只看最新一条；当天成功过一次就不再进重跑列表
+        （后续检测被网关掐断，不代表活动没做成）。
         """
         rows = self._conn.execute(
             """
             SELECT account_id, activity_key, status FROM activity_runs
              WHERE day = ?
-             ORDER BY at ASC
+             ORDER BY at ASC, rowid ASC
             """,
             (day,),
         ).fetchall()
         latest: dict[tuple[str, str], str] = {}
+        succeeded: set[tuple[str, str]] = set()
         for row in rows:
-            latest[(str(row["account_id"]), str(row["activity_key"]))] = str(
-                row["status"] or ""
-            )
+            pair = (str(row["account_id"]), str(row["activity_key"]))
+            status = str(row["status"] or "")
+            if status == "ok":
+                succeeded.add(pair)
+            latest[pair] = status
         return [
             {"accountId": account_id, "key": key}
             for (account_id, key), status in latest.items()
-            if status == "failed"
+            if status == "failed" and (account_id, key) not in succeeded
         ]
 
     @_serialized
     def activity_history(
-        self, since_day: str, key: str | None = None
+        self, since_day: str, key: str | list[str] | None = None
     ) -> list[dict[str, object]]:
         """按天聚合活动执行结果（供活动详情里的趋势图）。
 
-        只返回「有执行记录」的 (day, key, status) 组合，缺失的天由前端补零；
-        这样数据量恒定，不会因为天数增加而线性膨胀。
+        同一 (天, 账号, 活动) 会被计划任务跑多轮：这里只取最终结论，
+        当天成功过一次就记 ``ok``（后续检测失败不再翻红），并保留当天已得奖励。
+        这样趋势图与「今日成效」是同一口径，不会把重复执行算成多次成功/失败。
         """
-        sql = """
-            SELECT day, activity_key, status,
-                   COUNT(*) AS count,
-                   COALESCE(SUM(reward), 0) AS reward
-              FROM activity_runs
-             WHERE day >= ?
-        """
+        where = "WHERE day >= ?"
         params: list[object] = [since_day]
         if key:
-            sql += " AND activity_key = ?"
-            params.append(key)
-        sql += " GROUP BY day, activity_key, status ORDER BY day ASC"
+            keys = [key] if isinstance(key, str) else [item for item in key if item]
+            if keys:
+                placeholders = ",".join("?" for _ in keys)
+                where += f" AND activity_key IN ({placeholders})"
+                params.extend(keys)
+        sql = f"""
+            WITH ranked AS (
+                SELECT day, account_id, activity_key, status,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY day, account_id, activity_key
+                           ORDER BY at DESC, rowid DESC
+                       ) AS rn,
+                       MAX(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) OVER (
+                           PARTITION BY day, account_id, activity_key
+                       ) AS any_ok,
+                       SUM(CASE WHEN reward > 0 THEN reward ELSE 0 END) OVER (
+                           PARTITION BY day, account_id, activity_key
+                       ) AS earned
+                  FROM activity_runs
+                  {where}
+            )
+            SELECT day, activity_key, status,
+                   COUNT(*) AS count,
+                   COALESCE(SUM(earned), 0) AS reward
+              FROM (
+                SELECT day, activity_key,
+                       CASE WHEN any_ok = 1 THEN 'ok' ELSE status END AS status,
+                       earned
+                  FROM ranked
+                 WHERE rn = 1
+              )
+             GROUP BY day, activity_key, status
+             ORDER BY day ASC
+        """
         rows = self._conn.execute(sql, params).fetchall()
         return [
             {

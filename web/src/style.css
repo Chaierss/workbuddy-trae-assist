@@ -585,10 +585,7 @@ body {
 }
 
 /* ---------- 号池「今日活动」分段进度 ----------
-   一项活动一段：绿=完成、浅绿=可自动、灰=需手动。执行中的段用实心品牌色，不做呼吸动画。 */
-.activity-seg--running {
-  background-color: color-mix(in srgb, var(--color-brand) 55%, var(--color-brand-soft));
-}
+   一项活动一段：绿=完成、浅绿=可自动、灰=需手动。 */
 
 /* ---------- 活动页卡片内执行进度 ----------
    一键执行是同步整批返回，前端拿不到单账号的百分比，所以用不确定态滑块：
@@ -616,39 +613,9 @@ body {
   }
 }
 
-/* 执行完的积分奖励：轻轻跳一下再淡出 */
-.reward-pop {
-  animation: reward-pop 2.4s ease-out forwards;
-}
-
-@keyframes reward-pop {
-  0% {
-    opacity: 0;
-    transform: translateY(4px) scale(0.9);
-  }
-  14% {
-    opacity: 1;
-    transform: translateY(0) scale(1.06);
-  }
-  26% {
-    transform: scale(1);
-  }
-  78% {
-    opacity: 1;
-  }
-  100% {
-    opacity: 0;
-    transform: translateY(-3px);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .credit-fill {
     transition: none;
-  }
-
-  .reward-pop {
-    animation: none;
   }
 
   .stat-tile,

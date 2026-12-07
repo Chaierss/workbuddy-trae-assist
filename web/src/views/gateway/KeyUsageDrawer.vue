@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, onBeforeUnmount, onMounted } from "vue";
 import { formatTime } from "../../api";
 import { t } from "../../lib/i18n";
 import { compact, useGateway } from "./useGateway";
@@ -38,6 +38,15 @@ const stats = computed(() => {
   ];
 });
 
+/** Esc 关闭抽屉；确认弹窗等子层已处理的事件不重复消费。 */
+function onKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented) return;
+  if (event.key === "Escape" && usage.value) store.closeKeyUsage();
+}
+
+onMounted(() => window.addEventListener("keydown", onKeydown));
+onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
+
 /** 柱高按窗口内峰值归一，至少留 6% 让「有 1 次」也能看见。 */
 function barHeight(requests: number): number {
   const series = usage.value?.series ?? [];
@@ -54,6 +63,9 @@ function barHeight(requests: number): number {
       @click.self="store.closeKeyUsage"
     >
       <aside
+        role="dialog"
+        aria-modal="true"
+        :aria-label="t('gateway.keyUsage.title', { label: usage.key.label })"
         class="relative flex h-full w-full max-w-[620px] flex-col overflow-y-auto border-l border-line bg-surface p-5"
       >
         <div class="flex items-start justify-between gap-3">

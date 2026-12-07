@@ -16,6 +16,7 @@ import {
   QrCode,
   RefreshCw,
   Repeat2,
+  ShieldCheck,
   Sparkles,
   Stethoscope,
   Trash2,
@@ -47,10 +48,6 @@ const props = defineProps<{
   credit?: CreditInfo | null;
   /** 今日活动余量：null 表示还没拿到检测结果，不显示这一块。 */
   activity?: ActivityBrief | null;
-  /** 正在执行这个账号的活动：进度条走流动光。 */
-  activityRunning?: boolean;
-  /** 刚执行完拿到的积分，几秒后自动消失。 */
-  activityReward?: number | null;
   selected?: boolean;
   /** 切换迁移预检结果：null 未拉、loading 拉取中、none 拉取失败。 */
   preview?: MigrationPreview | "loading" | "none" | null;
@@ -73,12 +70,14 @@ const emit = defineEmits<{
   preview: [account: Account];
   /** 手动触发这个号的凭据续期 / 验活。 */
   refreshCredential: [account: Account];
+  /** 连续失败已熔断：清掉计数，恢复自动续期。 */
+  resumeCredential: [account: Account];
   /** 需重新登录时：打开扫码登录。 */
   relogin: [account: Account];
   /** 需重新登录时：从本机客户端重新导入。 */
   reimport: [account: Account];
-  /** 点击「今日活动」行：只跑这个号的还能自动完成的项。 */
-  runActivity: [account: Account];
+  /** 点击「今日活动」行：去活动页查看并执行这个号的可自动项。 */
+  openActivity: [account: Account];
   /** 打开只读诊断：六步指出凭据卡在哪一步。 */
   diagnose: [account: Account];
   /** 打开凭据巡检历史时间线。 */
@@ -136,13 +135,9 @@ const loginMap: Record<
 
 const loginInfo = computed(() => loginMap[props.account.loginState] ?? null);
 
-/** 今日活动行只有「还有可自动项」且没在跑时才可点，避免空点击。 */
-const canRunActivity = computed(
-  () => (props.activity?.automated ?? 0) > 0 && !props.activityRunning,
-);
-
+/** 今日活动行始终可点：点进活动页，由那边统一执行。 */
 const activityHint = computed(() =>
-  props.activity ? t("accounts.activity.runHint", { count: props.activity.automated }) : "",
+  props.activity ? t("accounts.activity.runHint") : "",
 );
 
 /** 积分四态：加载中 / 不可查 / 查询失败 / 正常。 */
@@ -460,10 +455,11 @@ function toggleMenu(): void {
   window.addEventListener("resize", closeMenu);
 }
 
-function pickMenu(action: "diagnose" | "history" | "remove"): void {
+function pickMenu(action: "diagnose" | "history" | "resume" | "remove"): void {
   closeMenu();
   if (action === "diagnose") emit("diagnose", props.account);
   else if (action === "history") emit("history", props.account);
+  else if (action === "resume") emit("resumeCredential", props.account);
   else emit("remove", props.account);
 }
 
@@ -676,27 +672,20 @@ function formatCredits(value: number | null): string {
       </div>
     </div>
 
-    <!-- 今日活动：一行「活动 + 分段条 + 完成数」；可点即执行这个号还能自动做的项 -->
+    <!-- 今日活动：一行「活动 + 分段条 + 完成数」；点进活动页统一执行 -->
     <div v-if="activity" class="mt-1">
       <button
         type="button"
-        class="-mx-1 flex w-[calc(100%+0.5rem)] items-center gap-1.5 rounded-control px-1 py-0.5 text-left text-micro leading-none transition-colors"
-        :class="canRunActivity ? 'cursor-pointer hover:bg-line-soft/70' : 'cursor-default'"
-        :disabled="!canRunActivity"
+        class="-mx-1 flex w-[calc(100%+0.5rem)] items-center gap-1.5 rounded-control px-1 py-0.5 text-left text-micro leading-none transition-colors hover:bg-line-soft/70"
         :title="activityHint"
         :aria-label="activityHint"
-        @click="emit('runActivity', props.account)"
+        @click="emit('openActivity', props.account)"
       >
         <span class="flex shrink-0 items-center gap-1 text-muted">
-          <Sparkles
-            :size="10.5"
-            :stroke-width="2"
-            class="shrink-0"
-            :class="activityRunning ? 'text-brand' : ''"
-          />
+          <Sparkles :size="10.5" :stroke-width="2" class="shrink-0" />
           {{ t("accounts.activity.title") }}
         </span>
-        <!-- 每项活动一个小段：绿=已完成、浅绿=可自动、灰=需手动；执行中待做的段在闪 -->
+        <!-- 每项活动一个小段：绿=已完成、浅绿=可自动、灰=需手动 -->
         <span class="relative flex h-1 flex-1 items-stretch gap-[2px]">
           <span
             v-for="(state, index) in activity.states"
@@ -704,32 +693,21 @@ function formatCredits(value: number | null): string {
             class="min-w-[3px] flex-1 rounded-full transition-colors duration-500"
             :class="[
               state === 'done' ? 'bg-brand' : '',
-              state === 'auto' ? (activityRunning ? 'activity-seg--running' : 'bg-brand/30') : '',
+              state === 'auto' ? 'bg-brand/30' : '',
               state === 'manual' || state === 'unknown' ? 'bg-line-strong' : '',
             ]"
           />
         </span>
-        <span
-          v-if="activityReward"
-          class="reward-pop shrink-0 rounded-full bg-brand-soft px-1.5 py-[1px] text-micro font-medium leading-none text-brand-dark"
-        >
-          +{{ activityReward }}
-        </span>
-        <span
-          class="shrink-0 tabular-nums"
-          :class="activityRunning ? 'text-brand' : 'text-ink-soft'"
-        >
+        <span class="shrink-0 tabular-nums text-ink-soft">
           {{ activity.done }}/{{ activity.total }}
         </span>
-        <Loader2 v-if="activityRunning" :size="10" class="shrink-0 animate-spin text-brand" />
       </button>
       <!-- 未完成 / 有手动项才占第二行：全绿时 1/1 已经说明问题，不再重复「今日已完成」 -->
       <div
-        v-if="activityRunning || activity.automated || activity.manual"
+        v-if="activity.automated || activity.manual"
         class="mt-0.5 flex items-center gap-2 text-micro leading-none text-muted"
       >
-        <span v-if="activityRunning" class="text-brand">{{ t("accounts.activity.running") }}</span>
-        <span v-else-if="activity.automated">
+        <span v-if="activity.automated">
           {{ t("accounts.activity.todo", { count: activity.automated }) }}
         </span>
         <span v-if="activity.manual">{{ t("accounts.activity.manual", { count: activity.manual }) }}</span>
@@ -929,6 +907,16 @@ function formatCredits(value: number | null): string {
         >
           <History :size="12" :stroke-width="1.9" />
           {{ t("accounts.credential.history") }}
+        </button>
+        <button
+          v-if="account.credentialAutoPaused"
+          type="button"
+          class="flex w-full items-center gap-2 rounded-control px-2 py-1.5 text-body-sm text-ink-soft transition-colors hover:bg-line-soft hover:text-ink"
+          role="menuitem"
+          @click="pickMenu('resume')"
+        >
+          <ShieldCheck :size="12" :stroke-width="1.9" />
+          {{ t("accounts.credential.resume") }}
         </button>
         <div class="my-1 h-px bg-line-soft" aria-hidden="true" />
         <button

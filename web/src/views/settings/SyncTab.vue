@@ -1,16 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onActivated, ref } from "vue";
 import { AlertTriangle, Layers, Play, RefreshCw, Upload } from "lucide-vue-next";
 import SectionCard from "../../components/SectionCard.vue";
 import StatusPill from "../../components/StatusPill.vue";
 import ToggleSwitch from "../../components/ToggleSwitch.vue";
 import {
   api,
-  type Preferences,
   type SyncAccountStatus,
   type SyncItem,
   type SyncReport,
 } from "../../api";
+import { loadPreferences, preferences as prefs, savePreferences } from "../../stores/app";
 import { t } from "../../lib/i18n";
 
 /**
@@ -25,7 +25,6 @@ import { t } from "../../lib/i18n";
  */
 const SCOPES = ["workbuddy-cn", "trae-cn"];
 
-const prefs = ref<Preferences | null>(null);
 const statuses = ref<Record<string, SyncAccountStatus>>({});
 const supported = ref<Record<string, { conversations: boolean; webview: boolean }>>({});
 const blobBytes = ref(0);
@@ -71,11 +70,12 @@ async function loadStatus(): Promise<void> {
   }
 }
 
-onMounted(async () => {
+// KeepAlive 子页：首次进入与每次切回都刷新，避免看到别的分栏改过的旧状态。
+onActivated(async () => {
   try {
-    prefs.value = await api.preferences();
+    await loadPreferences();
   } catch {
-    prefs.value = null;
+    // 偏好读不到时开关保持禁用，不影响会话状态展示。
   }
   void loadStatus();
 });
@@ -84,9 +84,7 @@ async function toggleEnabled(): Promise<void> {
   if (!prefs.value) return;
   busy.value = "prefs";
   try {
-    prefs.value = await api.savePreferences({
-      sessionSyncEnabled: !prefs.value.sessionSyncEnabled,
-    });
+    await savePreferences({ sessionSyncEnabled: !prefs.value.sessionSyncEnabled });
   } finally {
     busy.value = "";
   }

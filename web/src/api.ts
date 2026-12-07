@@ -806,6 +806,21 @@ export interface SwitchReport {
   migration: MigrationReport | null;
 }
 
+/** 一条切换任务记录；失败原因只在这里能回看，弹层关掉就没了。 */
+export interface SwitchJob {
+  id: string;
+  scope: string;
+  sourceAccountId: string | null;
+  targetAccountId: string;
+  snapshotId: string | null;
+  state: string;
+  dryRun: boolean;
+  failedStep: string | null;
+  error: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+}
+
 export interface MigrationReport {
   sourceUid: string;
   targetUid: string;
@@ -1194,6 +1209,18 @@ export interface HealthSnapshot {
 }
 
 export interface HealthActionLog {
+  action: string;
+  ok: boolean;
+  message: string;
+  at: string;
+}
+
+/** 一条自动处置记录；用于回答「系统昨晚到底自动做了什么」。 */
+export interface HealthAutoAction {
+  eventId: string;
+  eventTitle: string | null;
+  eventKind: string | null;
+  accountId: string | null;
   action: string;
   ok: boolean;
   message: string;
@@ -1999,7 +2026,7 @@ export const api = {
       body: JSON.stringify({ updates, confirmFingerprint }),
     }),
 
-  /** 用备份点还原客户端设置文件。 */
+  /** 用备份点还原客户端设置文件；后端会先把当前内容再备份一次。 */
   restoreClientSettings: (backupId: string) =>
     request<ClientSettingsSnapshot>("/api/client/settings/restore", {
       method: "POST",
@@ -2008,9 +2035,13 @@ export const api = {
 
   /** 概览「待处理」清单（只读聚合，四类来源合成一张表）+ 官方活动速览。 */
   overviewActionables: () =>
-    request<{ items: ActionableItem[]; pulse: OverviewPulse; campaigns: ActivityCampaign[] }>(
-      "/api/overview/actionables",
-    ),
+    request<{
+      items: ActionableItem[];
+      pulse: OverviewPulse;
+      campaigns: ActivityCampaign[];
+      /** 每个账号的活动余量：与 campaigns 同一次检测，号池直接用，不再单独请求 /api/activities。 */
+      activityBriefs: Record<string, ActivityBrief>;
+    }>("/api/overview/actionables"),
 
   /** 自动轮换策略与台账（`schedules.json` 的 rotation 段）。 */
   rotation: () => request<RotationState>("/api/rotation"),
@@ -2038,9 +2069,6 @@ export const api = {
     request<QuotaEvaluateResult>(`/api/quota/evaluate${dryRun ? "?dryRun=true" : ""}`, {
       method: "POST",
     }),
-
-  accounts: (scope: string) =>
-    request<{ accounts: Account[] }>(`/api/accounts?scope=${encodeURIComponent(scope)}`),
 
   /** 合并号池：所有已实现作用域的账号合成一张表，平台在 account.platform 里。 */
   mergedAccounts: () => request<{ accounts: Account[] }>("/api/accounts/merged"),
@@ -2199,6 +2227,19 @@ export const api = {
       body: JSON.stringify({ fix: false, ...body }),
     }),
 
+  /** 立即执行一轮自动处置；`force=true` 供用户显式点击，仍受白名单与安全上限约束。 */
+  healthAutoDispose: (force = true) =>
+    request<HealthAutoDisposeResult>(
+      `/api/health/auto-dispose${force ? "?force=true" : ""}`,
+      { method: "POST" },
+    ),
+
+  /** 最近的自动处置记录（只读，新的在前）。 */
+  healthAutoActions: (limit = 8) =>
+    request<{ items: HealthAutoAction[]; total: number; checkedAt: string }>(
+      `/api/health/auto-actions?limit=${limit}`,
+    ),
+
   /** 某个事件的处置审计（新的在前）。 */
   healthEventActions: (eventId: string, limit = 20) =>
     request<{ items: HealthActionLog[] }>(
@@ -2276,10 +2317,10 @@ export const api = {
       )}/messages`,
     ),
 
-  importAccount: () =>
+  importAccount: (scope?: string) =>
     request<{ created: boolean; restored: boolean; account: Account }>("/api/accounts/import", {
       method: "POST",
-      body: JSON.stringify({}),
+      body: JSON.stringify(scope ? { scope } : {}),
     }),
 
   /** JSON 粘贴导入：内容自动识别平台，不需要选。 */
@@ -2348,12 +2389,6 @@ export const api = {
   deleteAccount: (accountId: string) =>
     request<{ ok: boolean }>(`/api/accounts/${accountId}`, { method: "DELETE" }),
 
-  dryRun: (accountId: string, scope?: string, slot?: string) =>
-    request<SwitchReport>("/api/switch/dry-run", {
-      method: "POST",
-      body: JSON.stringify({ scope, accountId, slot }),
-    }),
-
   /** `slot` 不传 = 该平台默认位；只读 / 未适配的位会被后端拒绝。 */
   switchAccount: (
     accountId: string,
@@ -2367,6 +2402,13 @@ export const api = {
       body: JSON.stringify({ scope, accountId, relaunch, slot, leaveStopped }),
     }),
 
+  /** 切换任务历史；不传 scope = 合并号池口径（所有已实现作用域）。 */
+  switchHistory: (scope?: string, limit = 20) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (scope) params.set("scope", scope);
+    return request<{ jobs: SwitchJob[] }>(`/api/switch/history?${params.toString()}`);
+  },
+
   /** 切换前迁移预检（只读推演，不写任何文件）。 */
   migrationPreview: (accountId: string, scope: string) => {
     const params = new URLSearchParams();
@@ -2374,9 +2416,6 @@ export const api = {
     params.set("accountId", accountId);
     return request<MigrationPreview>(`/api/migration/preview?${params.toString()}`);
   },
-
-  backups: (scope: string) =>
-    request<{ snapshots: Snapshot[] }>(`/api/backups?scope=${encodeURIComponent(scope)}`),
 
   createBackup: (scope: string, note = "") =>
     request<Snapshot>("/api/backups", {
@@ -2388,13 +2427,6 @@ export const api = {
     request<{ id: string; verified: boolean }>(`/api/backups/${snapshotId}/verify`, {
       method: "POST",
     }),
-
-  /** 用快照覆盖回客户端目录；返回恢复前自动落的那份安全快照 id（目录为空时为 null）。 */
-  restoreBackup: (snapshotId: string) =>
-    request<{ snapshotId: string; safetySnapshotId: string | null }>(
-      `/api/backups/${snapshotId}/restore`,
-      { method: "POST" },
-    ),
 
   /** 全局备份：分区清单（含「是否含凭据」）+ 已有备份点。 */
   globalBackups: (limit = 50) =>

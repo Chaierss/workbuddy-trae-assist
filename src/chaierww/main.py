@@ -346,6 +346,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     continue
                 uid = engine.current_uid(scope_key)
                 account = repository.get_by_external(scope_key, uid) if uid else None
+                if account is not None and account.is_deleted:
+                    # 客户端还登着一个已经进回收站的号：跳过即可，不该让整轮同步报异常。
+                    account = None
                 if account is None:
                     lines.append(f"{scope_key}：当前未登录或未导入，跳过")
                     continue
@@ -374,7 +377,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 {"ok": healthy, "skipped": 0, "failed": len(targets) - healthy},
             )
         if key == "checkin":
-            # 签到是纯读 + 一次幂等写；失败只重试「网络异常 / 5xx / 9074」的号，
+            # 签到是纯读 + 一次幂等写；失败只重试「网络异常 / 5xx / 网关 444、429 / 9074」的号，
             # 401/403 与业务拒绝不会重试。「全部活动」有更多写动作，保持不重试。
             report = activities.run(
                 targets, include_growth=False, retry_failed=True, keys=keys
@@ -437,7 +440,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 continue
             uid = engine.current_uid(scope_key)
             account = repository.get_by_external(scope_key, uid) if uid else None
-            if account is None:
+            # 客户端可能还登着已进回收站的号：与计划任务路径同口径跳过，
+            # 否则每次客户端退出都会打一条「采集会话失败」的假异常。
+            if account is None or account.is_deleted:
                 continue
             try:
                 sync_engine.capture(scope_key, account.id, record_job=False)

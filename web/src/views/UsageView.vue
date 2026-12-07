@@ -432,6 +432,26 @@ function briefFor(accountId: string, requestId: string): UsageTurnBrief | null {
   return turnBriefs.value[briefKey(accountId, requestId)] ?? null;
 }
 
+/** 摘要按账号分组后仍可能有很多请求：限制并发，避免一次把后端打满。 */
+const BRIEF_CONCURRENCY = 4;
+
+async function mapWithLimit<T, R>(
+  items: T[],
+  limit: number,
+  run: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  async function worker(): Promise<void> {
+    while (cursor < items.length) {
+      const index = cursor++;
+      results[index] = await run(items[index]);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()));
+  return results;
+}
+
 async function loadBriefs(rows: FlatRow[]): Promise<void> {
   const groups = new Map<string, string[]>();
   for (const item of rows) {
@@ -444,8 +464,10 @@ async function loadBriefs(rows: FlatRow[]): Promise<void> {
   if (!groups.size) return;
   briefLoading.value = true;
   try {
-    const results = await Promise.all(
-      [...groups].map(([accountId, ids]) => api.usageTurns(accountId, ids)),
+    const results = await mapWithLimit(
+      [...groups],
+      BRIEF_CONCURRENCY,
+      ([accountId, ids]) => api.usageTurns(accountId, ids),
     );
     const merged = { ...turnBriefs.value };
     for (const data of results) {

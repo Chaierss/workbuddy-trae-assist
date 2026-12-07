@@ -282,7 +282,8 @@ class TraeOAuth:
     def __init__(self) -> None:
         self._sessions: dict[str, TraeOAuthSession] = {}
         self._lock = threading.Lock()
-        self._client = httpx.Client(timeout=15.0)
+        # trust_env=False：国内直连端点，不走本机环境代理（与 WorkBuddy 扫码一致）。
+        self._client = httpx.Client(timeout=15.0, trust_env=False)
 
     # ---------- 发起 ----------
 

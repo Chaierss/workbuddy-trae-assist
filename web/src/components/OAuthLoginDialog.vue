@@ -8,7 +8,7 @@ import { t } from "../lib/i18n";
 type Platform = "workbuddy" | "trae";
 
 const props = defineProps<{ open: boolean; platform: Platform }>();
-const emit = defineEmits<{ close: []; imported: [] }>();
+const emit = defineEmits<{ close: []; imported: [accountId: string] }>();
 
 /**
  * 扫码登录：发起 → 打开授权页 → 轮询结果 → 入库。
@@ -22,9 +22,21 @@ const state = reactive({
   error: "",
   done: false,
   accountName: "",
+  accountId: "",
+  /** 距离授权页过期的剩余秒数；0 表示没有进行中的登录。 */
+  remaining: 0,
+  /** 浏览器拦截了新标签页（window.open 返回 null），提示用户手动打开。 */
+  blocked: false,
 });
 
 const platformLabel = computed(() => (active.value === "trae" ? "Trae" : "WorkBuddy"));
+
+const remainingText = computed(() => {
+  const total = Math.max(0, state.remaining);
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+});
 
 /** 平台在对话框内切换：入口只保留一个「扫码登录」，不再放两个几乎一样的按钮。 */
 const active = ref<Platform>(props.platform);
@@ -34,6 +46,7 @@ const platforms: Array<{ id: Platform; label: string }> = [
 ];
 
 let timer: number | null = null;
+let countdown: number | null = null;
 
 function reset(): void {
   state.busy = false;
@@ -42,6 +55,10 @@ function reset(): void {
   state.error = "";
   state.done = false;
   state.accountName = "";
+  state.accountId = "";
+  state.remaining = 0;
+  state.blocked = false;
+  clearCountdown();
 }
 
 function clearTimer(): void {
@@ -49,6 +66,28 @@ function clearTimer(): void {
     window.clearTimeout(timer);
     timer = null;
   }
+}
+
+function clearCountdown(): void {
+  if (countdown !== null) {
+    window.clearInterval(countdown);
+    countdown = null;
+  }
+}
+
+/** 授权页有效期倒计时；到点直接结束本轮，避免干等 600 秒的后端超时。 */
+function startCountdown(seconds: number): void {
+  clearCountdown();
+  state.remaining = Math.max(0, Math.floor(seconds));
+  if (state.remaining <= 0) return;
+  countdown = window.setInterval(() => {
+    state.remaining = Math.max(0, state.remaining - 1);
+    if (state.remaining > 0) return;
+    clearCountdown();
+    clearTimer();
+    closeEmbedded();
+    state.error = t("dialog.oauth.expired");
+  }, 1000);
 }
 
 async function start(): Promise<void> {
@@ -61,6 +100,7 @@ async function start(): Promise<void> {
     state.uri = res.verificationUri;
     // 桌面端把授权页放进自己的窗口；浏览器端才新开标签页。
     await openAuthPage(res.verificationUri);
+    startCountdown(res.expiresIn);
     poll();
   } catch (error) {
     state.error = (error as Error).message;
@@ -71,16 +111,34 @@ async function start(): Promise<void> {
 
 /** WorkBuddy 在桌面端用内嵌窗口，避免用户跳出应用后回不来。 */
 async function openAuthPage(uri: string): Promise<void> {
+  state.blocked = false;
   if (active.value === "workbuddy" && desktop?.webLogin) {
     const res = await desktop.webLogin.open(uri);
     if (res.ok) return;
   }
-  window.open(uri, "_blank", "noopener,noreferrer");
+  // 不用 noopener 才能拿到返回值：null 代表被浏览器拦截，给用户一条手动入口。
+  const win = window.open(uri, "_blank");
+  if (win) {
+    win.opener = null;
+  } else {
+    state.blocked = true;
+  }
 }
 
 async function reopen(): Promise<void> {
   if (!state.uri) return;
   await openAuthPage(state.uri);
+}
+
+/** 内嵌窗口异常时的兜底：同一授权页在系统浏览器里再开一个。 */
+function openExternal(): void {
+  if (!state.uri) return;
+  const win = window.open(state.uri, "_blank");
+  if (win) {
+    win.opener = null;
+  } else {
+    state.blocked = true;
+  }
 }
 
 function closeEmbedded(): void {
@@ -97,9 +155,13 @@ async function poll(): Promise<void> {
         ? await api.traeOauthStatus(state.loginId)
         : await api.oauthStatus(state.loginId);
     if (res.done) {
+      clearCountdown();
+      state.remaining = 0;
       if (res.result) {
         state.done = true;
+        state.error = "";
         state.accountName = res.result.account.displayName;
+        state.accountId = res.result.account.id;
         closeEmbedded();
       } else if (res.error) {
         state.error = res.error;
@@ -108,14 +170,30 @@ async function poll(): Promise<void> {
     }
     timer = window.setTimeout(poll, 1500);
   } catch (error) {
+    clearCountdown();
+    state.remaining = 0;
     state.error = (error as Error).message;
   }
 }
 
+/** 出错后原地重试：清掉上一轮登录态，保留当前平台。 */
+async function retry(): Promise<void> {
+  clearTimer();
+  const loginId = state.loginId;
+  if (active.value === "trae" && loginId) {
+    void api.traeOauthCancel(loginId).catch(() => {});
+  }
+  closeEmbedded();
+  reset();
+  await start();
+}
+
 function close(): void {
   clearTimer();
+  clearCountdown();
   closeEmbedded();
   const imported = state.done;
+  const accountId = state.accountId;
   const loginId = state.loginId;
   // 取消未完成的 Trae 登录，释放 17388 回调端口。
   if (active.value === "trae" && loginId && !imported) {
@@ -123,7 +201,7 @@ function close(): void {
   }
   reset();
   emit("close");
-  if (imported) emit("imported");
+  if (imported) emit("imported", accountId);
 }
 
 watch(
@@ -134,20 +212,29 @@ watch(
       reset();
     } else {
       clearTimer();
+      clearCountdown();
       closeEmbedded();
     }
   },
 );
 
-/** 只在还没发起登录时允许切换平台，避免半个流程切走后端口/轮询状态对不上。 */
+/**
+ * 平台切换：等待扫码期间不允许切（端口/轮询状态会对不上）；
+ * 出错后允许直接换平台，同时取消上一轮未完成的 Trae 登录，释放回调端口。
+ */
 function switchPlatform(next: Platform): void {
-  if (next === active.value || state.loginId || state.done) return;
+  if (next === active.value || state.done) return;
+  if (state.loginId && !state.error) return;
+  if (state.loginId && active.value === "trae") {
+    void api.traeOauthCancel(state.loginId).catch(() => {});
+  }
   active.value = next;
   reset();
 }
 
 onBeforeUnmount(() => {
   clearTimer();
+  clearCountdown();
   closeEmbedded();
 });
 </script>
@@ -170,30 +257,33 @@ onBeforeUnmount(() => {
           {{ t("dialog.oauth.desc", { platform: platformLabel }) }}
         </p>
 
-        <!-- 未发起 -->
-        <div v-if="!state.loginId && !state.done" class="mt-4">
-          <div
-            class="mb-3 inline-flex rounded-control border border-line p-0.5"
-            role="tablist"
-            :aria-label="t('accounts.scanLogin')"
+        <!-- 平台选择：等待期间隐藏；出错后保留，方便直接换平台重试 -->
+        <div
+          v-if="!state.done && (!state.loginId || state.error)"
+          class="mt-4 inline-flex rounded-control border border-line p-0.5"
+          role="tablist"
+          :aria-label="t('accounts.scanLogin')"
+        >
+          <button
+            v-for="p in platforms"
+            :key="p.id"
+            type="button"
+            role="tab"
+            :aria-selected="active === p.id"
+            class="rounded-[calc(var(--radius-control)-2px)] px-3 py-1 text-body-sm transition-colors"
+            :class="
+              active === p.id
+                ? 'bg-line-soft font-medium text-ink'
+                : 'text-muted hover:text-ink'
+            "
+            @click="switchPlatform(p.id)"
           >
-            <button
-              v-for="p in platforms"
-              :key="p.id"
-              type="button"
-              role="tab"
-              :aria-selected="active === p.id"
-              class="rounded-[calc(var(--radius-control)-2px)] px-3 py-1 text-body-sm transition-colors"
-              :class="
-                active === p.id
-                  ? 'bg-line-soft font-medium text-ink'
-                  : 'text-muted hover:text-ink'
-              "
-              @click="switchPlatform(p.id)"
-            >
-              {{ p.label }}
-            </button>
-          </div>
+            {{ p.label }}
+          </button>
+        </div>
+
+        <!-- 未发起 -->
+        <div v-if="!state.loginId && !state.done" class="mt-3">
           <button
             type="button"
             class="flex w-full items-center justify-center gap-2 rounded-control bg-brand px-3.5 py-2.5 text-body font-medium text-white transition-colors hover:bg-brand-dark disabled:opacity-60"
@@ -206,12 +296,18 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- 已发起，等待扫码 -->
-        <div v-else-if="state.loginId && !state.done" class="mt-4 space-y-3">
+        <div v-else-if="state.loginId && !state.done && !state.error" class="mt-4 space-y-3">
           <div class="rounded-control border border-line bg-line-soft/40 p-3">
-            <div class="flex items-center gap-2 text-body-sm text-muted">
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-body-sm text-muted">
               <Loader2 :size="13" class="animate-spin text-brand" />
-              {{ t("dialog.oauth.waiting") }}
+              <span>{{ t("dialog.oauth.waiting") }}</span>
+              <span v-if="state.remaining > 0" class="ml-auto text-caption text-ink-soft">
+                {{ t("dialog.oauth.expiresIn", { time: remainingText }) }}
+              </span>
             </div>
+            <p v-if="state.blocked" class="mt-2 text-body-sm text-warn">
+              {{ t("dialog.oauth.blocked") }}
+            </p>
             <a
               :href="state.uri"
               target="_blank"
@@ -222,6 +318,14 @@ onBeforeUnmount(() => {
               <ExternalLink :size="13" :stroke-width="1.9" />
               {{ t("dialog.oauth.reopen") }}
             </a>
+            <button
+              type="button"
+              class="mt-1 flex items-center gap-1.5 text-body-sm text-brand underline-offset-2 hover:underline"
+              @click="openExternal"
+            >
+              <ExternalLink :size="13" :stroke-width="1.9" />
+              {{ t("dialog.oauth.openExternal") }}
+            </button>
           </div>
         </div>
 
@@ -232,7 +336,16 @@ onBeforeUnmount(() => {
 
         <p v-if="state.error" class="mt-3 text-body-sm text-danger">{{ state.error }}</p>
 
-        <div class="mt-4 flex justify-end">
+        <div class="mt-4 flex justify-end gap-2">
+          <button
+            v-if="state.error && !state.done"
+            type="button"
+            class="rounded-control bg-brand px-3.5 py-2 text-body-sm font-medium text-white transition-colors hover:bg-brand-dark disabled:opacity-60"
+            :disabled="state.busy"
+            @click="retry"
+          >
+            {{ t("common.retry") }}
+          </button>
           <button
             type="button"
             class="rounded-control border border-line px-3.5 py-2 text-body-sm text-ink-soft transition-colors hover:border-line-strong hover:text-ink"

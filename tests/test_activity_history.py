@@ -144,6 +144,69 @@ def test_history_endpoint_aggregates_by_day(client):
     assert series[0]["failed"] == 1
 
 
+def test_history_uses_latest_conclusion_per_account_day(client):
+    """同一账号同一天多次执行只算一条最终结论，且保留已得奖励。
+
+    背景：00:06 签到成功，09:06 再检测时被 444 掐断。旧实现按行聚合，
+    趋势图会把同一天算成「成功 1 + 失败 1」，看起来像活动失败了。
+    """
+    repository = client.app.state.repository
+    first = repository.upsert(
+        scope="workbuddy-cn",
+        external_id="ext-1",
+        display_name="账号甲",
+        credential={"t": 1},
+    ).account.id
+    second = repository.upsert(
+        scope="workbuddy-cn",
+        external_id="ext-2",
+        display_name="账号乙",
+        credential={"t": 2},
+    ).account.id
+    today = datetime.now(UTC).date().isoformat()
+    repository.record_activity_runs(
+        [
+            {
+                "accountId": first,
+                "key": "workbuddy.daily_checkin",
+                "day": today,
+                "status": "ok",
+                "reward": 3,
+            },
+            {
+                "accountId": first,
+                "key": "workbuddy.daily_checkin",
+                "day": today,
+                "status": "failed",
+            },
+            {
+                "accountId": second,
+                "key": "workbuddy.daily_checkin",
+                "day": today,
+                "status": "failed",
+            },
+            {
+                "accountId": second,
+                "key": "workbuddy.daily_checkin",
+                "day": today,
+                "status": "skipped",
+            },
+        ]
+    )
+
+    body = client.get(
+        "/api/activities/history?days=7&key=workbuddy.daily_checkin"
+    ).json()
+    today_row = next(item for item in body["series"][0]["days"] if item["day"] == today)
+    assert today_row == {
+        "day": today,
+        "ok": 1,
+        "skipped": 1,
+        "failed": 0,
+        "reward": 3.0,
+    }
+
+
 def test_history_rejects_unknown_key(client):
     response = client.get("/api/activities/history?key=no.such.activity")
     assert response.status_code == 400

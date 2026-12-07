@@ -170,7 +170,6 @@ export const gatewayZh = {
   "gateway.keyUsage.byHour": "按小时",
   "gateway.keyUsage.recent": "最近请求",
   "gateway.keyUsage.noPrompt": "（未提供内容）",
-  "gateway.keyUsage.empty": "这把 Key 还没有请求记录。",
   "gateway.keyUsage.emptyModel": "日志范围内还没有请求。",
   "gateway.keyUsage.close": "关闭",
   "gateway.keyUsage.colModel": "模型",
@@ -345,7 +344,6 @@ export const gatewayZh = {
   "gateway.forecast.keysTotal": "共 {count} 把",
   "gateway.forecast.topModel": "Top 模型",
   "gateway.forecast.activeDays": "{window} 天里 {days} 天有请求",
-  "gateway.forecast.insufficient": "数据不足",
   "gateway.forecast.insufficientShort": "数据不足",
   "gateway.forecast.insufficientHint":
     "均值只用完整的自然日（不含今天），且至少要有 2 天请求才会给出数字；积分耗尽日需要至少两个不同日期的真实余额快照。数据不足时不做推测。",
@@ -566,7 +564,6 @@ export const gatewayEn = {
   "gateway.keyUsage.byHour": "By hour",
   "gateway.keyUsage.recent": "Recent requests",
   "gateway.keyUsage.noPrompt": "(no content)",
-  "gateway.keyUsage.empty": "This key has no requests yet.",
   "gateway.keyUsage.emptyModel": "No requests within the retained logs.",
   "gateway.keyUsage.close": "Close",
   "gateway.keyUsage.colModel": "Model",
@@ -744,7 +741,6 @@ export const gatewayEn = {
   "gateway.forecast.keysTotal": "{count} total",
   "gateway.forecast.topModel": "Top model",
   "gateway.forecast.activeDays": "{days} of {window} days with requests",
-  "gateway.forecast.insufficient": "Not enough data",
   "gateway.forecast.insufficientShort": "Not enough data",
   "gateway.forecast.insufficientHint":
     "Averages only use complete calendar days (excluding today) and require at least 2 days with requests; the exhaustion date needs real balance snapshots from at least two different dates. When data is insufficient, no estimate is shown.",

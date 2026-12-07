@@ -42,7 +42,8 @@ watch(
 
 /**
  * 自动刷新：网关页内配置，存本地偏好（localStorage）。
- * 刷新内容 = 状态 / Key 列表 / 请求日志 / 账号池（一次 `load()` 全量覆盖）。
+ * 刷新内容 = 状态 / Key 列表 / 请求日志 / 账号池（一次 `load()` 全量覆盖），
+ * 并 +1 `refreshSignal` 让当前子页（预测 / 额度台账）也重载自己的数据。
  * 只重拉数据、不改表单草稿；用户正在改名 / 编辑范围 / 打开用量抽屉时不打断。
  */
 const REFRESH_KEY = "chaierww.gateway-refresh-seconds";
@@ -55,6 +56,12 @@ const refreshOptions = computed(() => [
 const refreshSeconds = ref(Number(localStorage.getItem(REFRESH_KEY) ?? 0));
 let refreshTimer: number | null = null;
 
+/** 容器级刷新：共享数据与当前子页的独立数据一起更新。 */
+async function refreshAll(): Promise<void> {
+  await store.load();
+  store.refreshSignal += 1;
+}
+
 function applyRefreshTimer(): void {
   if (refreshTimer !== null) {
     window.clearInterval(refreshTimer);
@@ -64,7 +71,7 @@ function applyRefreshTimer(): void {
     refreshTimer = window.setInterval(() => {
       // 网关页自动刷新：不打断改名 / 编辑范围 / 用量抽屉这些正在进行的动作。
       if (store.renaming === null && store.editing === null && store.keyUsage === null) {
-        void store.load();
+        void refreshAll();
       }
     }, refreshSeconds.value * 1000);
   }
@@ -113,7 +120,7 @@ onBeforeUnmount(() => {
           type="button"
           class="inline-flex items-center gap-1.5 rounded-control border border-line bg-surface px-3 py-2 text-body-sm text-ink-soft transition-colors hover:border-line-strong hover:text-ink disabled:opacity-60"
           :disabled="store.loading"
-          @click="store.load"
+          @click="refreshAll"
         >
           <RefreshCw :size="14" :stroke-width="1.9" :class="store.loading ? 'animate-spin' : ''" />
           {{ t("common.refresh") }}

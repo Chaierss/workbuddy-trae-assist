@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, type Component } from "vue";
+import { computed, onActivated, ref, type Component } from "vue";
 import {
   Brain,
   Cable,
@@ -10,9 +10,22 @@ import {
   Repeat2,
 } from "lucide-vue-next";
 import SectionCard from "../../components/SectionCard.vue";
+import StatusPill from "../../components/StatusPill.vue";
 import ToggleSwitch from "../../components/ToggleSwitch.vue";
 import SyncTab from "./SyncTab.vue";
-import { api, type LoginStateDiagnostics, type Preferences } from "../../api";
+import {
+  api,
+  formatTime,
+  type LoginStateDiagnostics,
+  type SwitchJob,
+} from "../../api";
+import {
+  accounts,
+  loadAccounts,
+  loadPreferences,
+  preferences as prefs,
+  savePreferences,
+} from "../../stores/app";
 import { t, type MessageKey } from "../../lib/i18n";
 
 /**
@@ -39,23 +52,75 @@ const migrateItems: ToggleItem[] = [
   { key: "migrateWebview", titleKey: "migrate.webview.title", descKey: "migrate.webview.desc", icon: Globe },
 ];
 
-const prefs = ref<Preferences | null>(null);
 const saving = ref<string | null>(null);
 
-onMounted(async () => {
+/* ---------- 最近切换记录（只读，失败原因关掉弹层后只能从这里回看） ---------- */
+
+const history = ref<SwitchJob[]>([]);
+const historyLoading = ref(false);
+const historyError = ref("");
+
+const STATE_LABEL: Record<string, MessageKey> = {
+  running: "switchHistory.state.running",
+  succeeded: "switchHistory.state.succeeded",
+  unsupported: "switchHistory.state.unsupported",
+  failed_backup: "switchHistory.state.failedBackup",
+  rolled_back: "switchHistory.state.rolledBack",
+  rollback_failed: "switchHistory.state.rollbackFailed",
+  rollback_unverified: "switchHistory.state.rollbackUnverified",
+};
+
+const STATE_TONE: Record<string, "brand" | "warn" | "danger" | "neutral"> = {
+  running: "neutral",
+  succeeded: "brand",
+  unsupported: "warn",
+  failed_backup: "danger",
+  rolled_back: "warn",
+  rollback_failed: "danger",
+  rollback_unverified: "warn",
+};
+
+function stateLabel(state: string): string {
+  const key = STATE_LABEL[state];
+  return key ? t(key) : state;
+}
+
+function accountName(accountId: string | null): string {
+  if (!accountId) return t("switchHistory.unknownAccount");
+  return accounts.value.find((item) => item.id === accountId)?.displayName ?? accountId;
+}
+
+async function loadHistory(): Promise<void> {
+  historyLoading.value = true;
+  historyError.value = "";
   try {
-    prefs.value = await api.preferences();
+    // 不传 scope：合并口径，两个平台的记录一次拿全，按开始时间倒序。
+    history.value = (await api.switchHistory(undefined, 10)).jobs;
+  } catch (cause) {
+    historyError.value = (cause as Error).message;
+    history.value = [];
+  } finally {
+    historyLoading.value = false;
+  }
+}
+
+// KeepAlive 子页：每次切回都刷新偏好、诊断与最近切换记录。
+onActivated(async () => {
+  try {
+    await loadPreferences();
   } catch {
-    prefs.value = null;
+    // 偏好读不到时开关不可用，但诊断与历史仍可展示。
   }
   void loadDiagnostics();
+  void loadAccounts().catch(() => undefined);
+  void loadHistory();
 });
 
 async function toggle(key: PrefKey): Promise<void> {
   if (!prefs.value) return;
   saving.value = key;
   try {
-    prefs.value = await api.savePreferences({ [key]: !prefs.value[key] });
+    await savePreferences({ [key]: !prefs.value[key] });
   } finally {
     saving.value = null;
   }
@@ -118,6 +183,42 @@ const webviewMissing = computed(() =>
           @update:model-value="() => toggle('relaunchAfterSwitch')"
         />
       </div>
+    </SectionCard>
+
+    <SectionCard
+      :title="t('switchHistory.title')"
+      :subtitle="t('switchHistory.subtitle')"
+    >
+      <p v-if="historyLoading" class="py-3 text-center text-body-sm text-muted">
+        {{ t("switchHistory.loading") }}
+      </p>
+      <p v-else-if="historyError" class="py-3 text-body-sm text-danger">{{ historyError }}</p>
+      <p v-else-if="!history.length" class="py-3 text-body-sm text-muted">
+        {{ t("switchHistory.empty") }}
+      </p>
+      <ul v-else class="divide-y divide-line-soft">
+        <li
+          v-for="job in history"
+          :key="job.id"
+          class="flex flex-wrap items-center gap-x-3 gap-y-1 py-2.5 text-body-sm"
+        >
+          <span class="shrink-0 tabular-nums text-muted">{{ formatTime(job.startedAt) }}</span>
+          <span class="min-w-0 truncate text-ink">{{ accountName(job.targetAccountId) }}</span>
+          <StatusPill :tone="STATE_TONE[job.state] ?? 'neutral'">
+            {{ stateLabel(job.state) }}
+          </StatusPill>
+          <span v-if="job.failedStep" class="shrink-0 text-caption text-muted">
+            {{ job.failedStep }}
+          </span>
+          <span
+            v-if="job.error"
+            class="min-w-0 flex-1 truncate text-caption text-danger"
+            :title="job.error"
+          >
+            {{ job.error }}
+          </span>
+        </li>
+      </ul>
     </SectionCard>
 
     <SectionCard :title="t('migrate.title')" :subtitle="t('migrate.subtitle')">

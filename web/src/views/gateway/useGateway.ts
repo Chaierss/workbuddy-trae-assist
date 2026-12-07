@@ -106,6 +106,8 @@ export interface GatewayStore {
   /** 单把 Key 的用量抽屉：null = 未打开。 */
   keyUsage: GatewayKeyUsage | null;
   keyUsageBusy: string | null;
+  /** 刷新信号：容器每次刷新 +1，子页据此重载自己的独立数据（预测 / 额度）。 */
+  refreshSignal: number;
 
   activeKeys: GatewayKey[];
   revokedKeys: GatewayKey[];
@@ -182,6 +184,7 @@ export function createGatewayStore(): GatewayStore {
     logSessionFilter: "",
     keyUsage: null as GatewayKeyUsage | null,
     keyUsageBusy: null as string | null,
+    refreshSignal: 0,
   });
 
   /** 日志筛选参数：空串不传，让后端不去做等值过滤。 */
