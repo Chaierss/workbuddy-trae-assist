@@ -980,6 +980,38 @@ class GatewayStore:
                 self._save_pool_locked()
             return changed
 
+    def on_merge(self, survivor_id: str, duplicate_id: str) -> bool:
+        """合并同号条目：把重复条目的排除 / 指定偏好改挂到保留账号。
+
+        排除是「这个号别参与转发」的人工结论，跟着号走：保留账号没被排除、
+        重复条目被排除时，把条目改挂过去（``reason`` / ``until`` 一并保留，
+        永久排除不会因为合并悄悄失效）。两边都被排除时以保留账号自己的条目为准，
+        避免同一个号出现两条互相矛盾的排除。
+        """
+        if not survivor_id or not duplicate_id or survivor_id == duplicate_id:
+            return False
+        with self._lock:
+            excluded = self._pool["excluded"]
+            survivor_entry = next(
+                (entry for entry in excluded if entry["id"] == survivor_id), None
+            )
+            duplicate_entry = next(
+                (entry for entry in excluded if entry["id"] == duplicate_id), None
+            )
+            changed = False
+            if duplicate_entry is not None:
+                if survivor_entry is None:
+                    duplicate_entry["id"] = survivor_id
+                else:
+                    excluded.remove(duplicate_entry)
+                changed = True
+            if self._pool["preferred"] == duplicate_id:
+                self._pool["preferred"] = survivor_id
+                changed = True
+            if changed:
+                self._save_pool_locked()
+            return changed
+
     # ----- 日账本 / 积分快照 -----
 
     def _load_daily(self) -> dict[str, Any]:

@@ -59,6 +59,8 @@ const props = defineProps<{
   stability?: StabilityAccount | null;
   /** 网关隔离台账：active 时在卡片上标出来。 */
   isolation?: IsolationItem | null;
+  /** 号池里同号记录的总条数（含自己）：>1 时显示「同号 ×N」角标。 */
+  duplicateCount?: number;
 }>();
 
 const emit = defineEmits<{
@@ -84,6 +86,8 @@ const emit = defineEmits<{
   history: [account: Account];
   /** 打开稳定度抽屉（成功率 / 登录失效 / 隔离状态）。 */
   stability: [account: Account];
+  /** 点「同号 ×N」角标：把这组同号条目就地合并。 */
+  mergeDuplicates: [account: Account];
 }>();
 
 const PALETTE = [
@@ -552,6 +556,16 @@ function formatCredits(value: number | null): string {
           >
             {{ account.groupName }}
           </span>
+          <!-- 同号角标：平台换 uid 后同一个号会有多条记录，点一下就地合并 -->
+          <button
+            v-if="(duplicateCount ?? 0) > 1"
+            type="button"
+            class="shrink-0 rounded-full bg-warn-soft px-1.5 py-[1px] text-micro font-medium leading-none text-warn transition-colors hover:bg-warn/15"
+            :title="t('accounts.duplicates.hint', { count: duplicateCount ?? 0 })"
+            @click.stop="emit('mergeDuplicates', account)"
+          >
+            {{ t("accounts.duplicates.badge", { count: duplicateCount ?? 0 }) }}
+          </button>
         </div>
       </div>
     </div>

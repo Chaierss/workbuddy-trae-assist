@@ -745,6 +745,51 @@ class HealthCenterService:
                 (STATE_RESOLVED, cutoff),
             )
 
+    def on_merge(self, survivor_id: str, duplicate_id: str) -> int:
+        """合并同号条目：把未解决事件改挂到保留账号，已解决的留作历史。
+
+        事件的 ``dedupe_key`` 里带着账号 id（``login:{id}`` / ``credential:{id}`` /
+        ``activity:{id}:{key}:{day}``），所以不能只改 ``account_id``，还要把 key 里的
+        旧 id 换掉；否则下一轮采集会当成新事件再插一条，同一问题在界面上出现两次。
+        保留账号自己已有同一事件时删掉重复条目那条：保留账号是权威来源。
+        """
+        if not survivor_id or not duplicate_id or survivor_id == duplicate_id:
+            return 0
+        with self._lock, transaction(self._conn):
+            rows = self._conn.execute(
+                "SELECT id, dedupe_key FROM health_events"
+                " WHERE account_id = ? AND state != ?",
+                (duplicate_id, STATE_RESOLVED),
+            ).fetchall()
+            moved = 0
+            for row in rows:
+                new_key = str(row["dedupe_key"]).replace(duplicate_id, survivor_id)
+                taken = self._conn.execute(
+                    "SELECT 1 FROM health_events WHERE dedupe_key = ? AND id != ?",
+                    (new_key, row["id"]),
+                ).fetchone()
+                if taken is not None:
+                    self._conn.execute(
+                        "DELETE FROM health_events WHERE id = ?", (row["id"],)
+                    )
+                    continue
+                self._conn.execute(
+                    "UPDATE health_events SET account_id = ?, dedupe_key = ? WHERE id = ?",
+                    (survivor_id, new_key, row["id"]),
+                )
+                moved += 1
+            return moved
+
+    def forget_account(self, account_id: str) -> int:
+        """永久删除账号后清掉它的事件（含已解决的），别在健康中心留幽灵条目。"""
+        if not account_id:
+            return 0
+        with self._lock, transaction(self._conn):
+            cursor = self._conn.execute(
+                "DELETE FROM health_events WHERE account_id = ?", (account_id,)
+            )
+        return int(cursor.rowcount or 0)
+
     def _snooze_until(self, event_id: str) -> str | None:
         row = self._conn.execute(
             "SELECT snoozed_until FROM health_events WHERE id = ?", (event_id,)

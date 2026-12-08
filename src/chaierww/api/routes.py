@@ -309,8 +309,11 @@ class JsonImportRequest(BaseModel):
 
 
 #: 账号导出包的格式标识与版本。导入时严格比对，避免把别家 JSON 当成本工具导出。
+#: v1：scope / externalId / displayName / note / 凭据。
+#: v2：额外带 group 与 lastUsedAt，换机恢复时分组和「最近使用」不再丢。
 ACCOUNT_BUNDLE_FORMAT = "chaierww.accounts"
-ACCOUNT_BUNDLE_VERSION = 1
+ACCOUNT_BUNDLE_VERSION = 2
+ACCOUNT_BUNDLE_MIN_VERSION = 1
 
 
 class AccountExportRequest(BaseModel):
@@ -323,6 +326,13 @@ class AccountBundleRequest(BaseModel):
     """导入导出包。上限 10 MB：凭据带整份状态文件时单账号就可能几十 KB。"""
 
     content: str = Field(min_length=2, max_length=10_000_000)
+
+
+class AccountMergeRequest(BaseModel):
+    """一键合并同一个号的多个条目：保留一条，其余进回收站。"""
+
+    scope: str
+    accountIds: list[str] = Field(default_factory=list)
 
 
 class SwitchRequest(BaseModel):
@@ -1438,6 +1448,7 @@ def export_accounts(request: Request, body: AccountExportRequest) -> dict[str, A
         raise HTTPException(status_code=400, detail="请先选择要导出的账号")
 
     repository = request.app.state.repository
+    adapters = request.app.state.adapters
     exported: list[dict[str, Any]] = []
     skipped: list[str] = []
     for account_id in account_ids:
@@ -1451,14 +1462,25 @@ def export_accounts(request: Request, body: AccountExportRequest) -> dict[str, A
             # 没有凭据的账号无法导入后直接使用，跳过并如实告知数量。
             skipped.append(account_id)
             continue
+        # 同一个号可能因平台换 uid 在号池里有多个标识：把别名一起写进包，
+        # 换台机器导入时也能认亲并掉旧条目，而不是再长出一条。
+        resolve_aliases = getattr(adapters.get(account.scope), "aliases_from_credential", None)
+        try:
+            aliases = sorted(resolve_aliases(credential)) if resolve_aliases else []
+        except Exception:  # noqa: BLE001 - 别名只是增益，解不开就只导出主标识
+            aliases = []
         exported.append(
             {
                 "scope": account.scope,
                 "externalId": account.external_id,
                 "displayName": account.display_name,
                 "note": account.note,
+                # 分组与最近使用时间属于用户自己整理出来的信息，换机恢复时一并带走。
+                "group": account.group_name,
+                "lastUsedAt": account.last_used_at,
                 "credentialKind": kind,
                 "credential": credential,
+                "aliases": aliases,
                 # 导出包里有凭据 ≠ 导回去能长期用：缺 refresh token 的号照样会被要求重新登录。
                 # 前端据此在确认弹窗里提前说清楚，别让用户导完才发现。
                 "refreshTokenMissing": not _has_refresh_token(credential),
@@ -1495,7 +1517,13 @@ def import_account_bundle(request: Request, body: AccountBundleRequest) -> dict[
         raise HTTPException(status_code=400, detail=f"不是有效的 JSON：{exc.msg}") from exc
     if not isinstance(data, dict) or data.get("format") != ACCOUNT_BUNDLE_FORMAT:
         raise HTTPException(status_code=400, detail="不是本工具导出的账号文件")
-    if data.get("version") != ACCOUNT_BUNDLE_VERSION:
+    version = data.get("version")
+    # 老包照旧能导：v1 没有 group / lastUsedAt，按「本机没有就留空」处理即可。
+    if (
+        not isinstance(version, int)
+        or version < ACCOUNT_BUNDLE_MIN_VERSION
+        or version > ACCOUNT_BUNDLE_VERSION
+    ):
         raise HTTPException(status_code=400, detail="账号文件版本不受支持，请用当前版本重新导出")
     items = data.get("accounts")
     if not isinstance(items, list) or not items:
@@ -1527,11 +1555,26 @@ def import_account_bundle(request: Request, body: AccountBundleRequest) -> dict[
                 source="json_bundle",
             )
             note = str(item.get("note") or "").strip()
-            if note and note != result.account.note:
-                repository.update_note(result.account.id, note)
+            account = result.account
+            if note and note != account.note:
+                account = repository.update_note(account.id, note)
+            # 分组是用户手工归类：本机已有归类时不覆盖，只补空。
+            group = str(item.get("group") or "").strip()
+            if group and not account.group_name:
+                account = repository.update_group(account.id, group)
+            # 最近使用时间只在本地完全没有记录时补：本机有更新的时间就别改旧。
+            last_used = str(item.get("lastUsedAt") or "").strip()
+            if last_used and not account.last_used_at:
+                repository.touch_last_used(account.id, last_used)
             # 导出包里可能是账号融合前的旧 uid，凭据里解得出别名就顺手并掉。
+            # 包内自带的 aliases 是导出端已知的标识，两个来源取并集更不容易漏。
             resolve_aliases = getattr(adapters.get(scope), "aliases_from_credential", None)
-            aliases = resolve_aliases(credential) if resolve_aliases is not None else ()
+            aliases: tuple[str, ...] = ()
+            if resolve_aliases is not None:
+                aliases = tuple(resolve_aliases(credential) or ())
+            packed = item.get("aliases")
+            if isinstance(packed, list):
+                aliases = tuple(dict.fromkeys((*aliases, *(str(a) for a in packed if a))))
             merged += len(
                 service.merge_alias_duplicates(
                     scope, result.account.external_id, aliases
@@ -1553,6 +1596,52 @@ def import_account_bundle(request: Request, body: AccountBundleRequest) -> dict[
         "merged": merged,
         "failed": len(errors),
         "errors": errors,
+    }
+
+
+@router.get(
+    "/accounts/duplicates",
+    summary="号池同号探测（只读，给列表打角标）",
+    tags=["账号"],
+)
+def account_duplicates(request: Request) -> dict[str, Any]:
+    """列出「同一个号在号池里有多条记录」的分组。
+
+    只读，不写任何数据，也不访问上游：解不出别名时不会误报。号池列表用它打
+    「同号 ×N」角标并就地合并；这个接口失败时前端应当静默降级，列表本身
+    不该因为探测失败而不可用。
+    """
+    try:
+        implemented = [scope.key for scope in all_scopes() if scope.implemented]
+        groups = request.app.state.duplicates.groups(
+            _service(request).list_merged(implemented)
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise _handle(exc) from exc
+    return {"groups": groups, "count": len(groups)}
+
+
+@router.post(
+    "/accounts/merge",
+    summary="合并同一个号的多个条目（保留一条，其余进回收站）",
+    tags=["账号"],
+)
+def merge_accounts(request: Request, body: AccountMergeRequest) -> dict[str, Any]:
+    """把体检发现的同号条目合成一条。
+
+    保留哪一条由后端按「最近使用 → 最近更新」统一决定，和体检里显示的一致；
+    其余条目软删除（可找回），其活动流水 / 续期探测 / 会话同步缓存改挂到保留条。
+    """
+    try:
+        keeper, merged = _service(request).merge_accounts(body.scope, body.accountIds)
+    except Exception as exc:  # noqa: BLE001
+        raise _handle(exc) from exc
+    return {
+        "scope": keeper.scope,
+        "keepId": keeper.id,
+        "merged": len(merged),
+        "trashed": [item.id for item in merged],
+        "account": _account_payload(keeper),
     }
 
 

@@ -557,6 +557,23 @@ class AccountRepository:
         return cursor.rowcount
 
     @_serialized
+    def move_probes(self, from_account_id: str, to_account_id: str) -> None:
+        """把续期探测记录改挂到保留账号（保留账号已有记录时不覆盖）。
+
+        探测记录是「这个号连续失败几次、什么时候再试」的运行时状态：
+        保留的那条已有自己的结论就以它为准，不被旧条目的熔断计数盖回去。
+        """
+        with transaction(self._conn):
+            exists = self._conn.execute(
+                "SELECT 1 FROM credential_probes WHERE account_id = ?", (to_account_id,)
+            ).fetchone()
+            if exists is None:
+                self._conn.execute(
+                    "UPDATE credential_probes SET account_id = ? WHERE account_id = ?",
+                    (to_account_id, from_account_id),
+                )
+
+    @_serialized
     def activity_runs(self, since_day: str, limit: int = 500) -> list[dict[str, object]]:
         """按天读取活动执行流水（新的在前），供「最近执行」回看。"""
         rows = self._conn.execute(

@@ -30,6 +30,7 @@ from chaierww.api.routes import router
 from chaierww.api.swagger import mount_swagger
 from chaierww.config import Settings, default_home, load_settings
 from chaierww.domain.account_purge import AccountPurger
+from chaierww.domain.accounts.dedupe import AccountDuplicates
 from chaierww.domain.accounts.models import CredentialState
 from chaierww.domain.accounts.repository import AccountRepository
 from chaierww.domain.accounts.service import AccountService
@@ -117,14 +118,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     box = default_box()
     repository = AccountRepository(conn, box)
-    accounts = AccountService(repository)
+    sync_repository = SyncRepository(conn, repository.lock)
+    # 合并重复条目时同步缓存要跟着走，所以同步仓储必须先于账号服务构造。
+    accounts = AccountService(repository, sync=sync_repository)
     backups = BackupService(conn, resolved.backups_dir, lock=repository.lock)
     adapters = build_adapters()
     # 上游兼容雷达：只读客户端版本与登录态结构指纹，不依赖号池里有没有账号。
     compat = CompatService(conn, adapters, lock=repository.lock)
     # 登录健康：只读探测，和续期分开跑；结果落在 accounts.login_state。
     login_probes = LoginProbeService(repository, adapters)
-    sync_repository = SyncRepository(conn, repository.lock)
     sync_engine = SyncEngine(repository, sync_repository, resolved.home, adapters)
     preferences = PreferencesStore(resolved.home)
     metrics = MetricsStore(resolved.home)
@@ -143,6 +145,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     gateway = GatewayStore(resolved.home)
     # 网关自动隔离：连续 401/403 才触发，只影响网关候选，不影响切号与数据。
     isolation = IsolationService(conn, preferences, lock=repository.lock)
+    # 合并同号条目时，网关的排除 / 指定偏好与隔离台账要跟着号走。
+    # 这两个服务建得比账号服务晚，所以用注册的方式反着接回来。
+    accounts.add_associate(gateway)
+    accounts.add_associate(isolation)
     # 每次查到新余额就记一笔快照：用量预测靠它算「每天掉多少积分」。
     credits = CreditsService(repository, on_snapshot=gateway.record_credit_snapshot)
 
@@ -466,6 +472,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         scopes=tuple(item.key for item in all_scopes() if item.implemented),
         lock=repository.lock,
     )
+    # 号池同号探测：只读，按凭据别名归组，给体检与一键合并共用。
+    duplicates = AccountDuplicates(repository, adapters)
+    # 健康事件按账号 id + dedupe_key 存：合并后要把未解决事件改挂到保留账号。
+    accounts.add_associate(runtime["health"])
     # 号池一键体检：只做一次快照 + 可选安全修复，不产出推荐。
     pool_checkup = PoolCheckupService(
         login_probes=login_probes,
@@ -473,6 +483,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         pool_health=pool_health,
         isolation=isolation,
         health=runtime["health"],
+        dedupe=duplicates,
     )
 
     # 积分到期自动轮换（默认关闭，设置里手动开）：判定走 `domain/rotation.py`，
@@ -607,7 +618,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 回收站「彻底删除」：删账号行之后，顺手清掉散在别处的引用
     # （网页版快照 / 网关账号池 / 轮换台账）。
     purger = AccountPurger(
-        accounts, gateway=gateway, rotation=rotation_store, sync=sync_engine
+        accounts,
+        gateway=gateway,
+        rotation=rotation_store,
+        sync=sync_engine,
+        isolation=isolation,
+        health=runtime["health"],
     )
 
     # 模型目录自动刷新：间隔从配置现读（设置里一改就生效，0 = 不刷）。
@@ -735,6 +751,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.isolation = isolation
     app.state.health = runtime["health"]
     app.state.pool_checkup = pool_checkup
+    app.state.duplicates = duplicates
     app.state.engine = engine
     app.state.gateway = gateway
     app.state.gateway_relay = gateway_relay

@@ -74,11 +74,16 @@ class AccountPurger:
         gateway: GatewayStore,
         rotation: RotationStore,
         sync: Any = None,
+        isolation: Any = None,
+        health: Any = None,
     ) -> None:
         self._service = service
         self._gateway = gateway
         self._rotation = rotation
         self._sync = sync
+        # 可选：不给就跳过（老调用点 / 单测不必为了这两项把整套运行时拉起来）。
+        self._isolation = isolation
+        self._health = health
 
     def purge(self, account_id: str) -> PurgeOutcome:
         """永久删除一个账号。账号不在回收站/正被使用时抛异常（由调用方映射状态码）。"""
@@ -139,5 +144,18 @@ class AccountPurger:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("清理会话镜像失败：%s", exc)
                     warnings.append(f"「{account.display_name}」的会话镜像没清干净：{exc}")
+            if self._isolation is not None:
+                # 隔离台账：账号都没了还留着隔离行，体检的隔离段会显示回收站里的号。
+                try:
+                    self._isolation.forget_account(account.id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("清理隔离台账失败：%s", exc)
+                    warnings.append(f"「{account.display_name}」的隔离记录没清干净：{exc}")
+            if self._health is not None:
+                try:
+                    self._health.forget_account(account.id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("清理健康事件失败：%s", exc)
+                    warnings.append(f"「{account.display_name}」的健康事件没清干净：{exc}")
             done.append(PurgedAccount(account.id, account.display_name, removed))
         return tuple(done), tuple(warnings)

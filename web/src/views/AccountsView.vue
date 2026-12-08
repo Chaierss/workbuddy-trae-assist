@@ -46,6 +46,7 @@ import {
   type Account,
   type CredentialRefreshReport,
   type MigrationPreview,
+  type PoolCheckupDuplicateGroup,
   type PoolCheckupIssue,
   type PoolCheckupReport,
   type PoolHealth,
@@ -423,6 +424,7 @@ const CHECKUP_KIND_LABEL: Record<PoolCheckupIssue["kind"], MessageKey> = {
   credential_failed: "accounts.checkup.kind.credentialFailed",
   isolated: "accounts.checkup.kind.isolated",
   supply_low: "accounts.checkup.kind.supplyLow",
+  duplicate_account: "accounts.checkup.kind.duplicateAccount",
 };
 
 const CHECKUP_ACTION_LABEL: Record<PoolCheckupIssue["next"], MessageKey> = {
@@ -431,7 +433,17 @@ const CHECKUP_ACTION_LABEL: Record<PoolCheckupIssue["next"], MessageKey> = {
   diagnose: "accounts.checkup.diagnose",
   release_isolation: "accounts.checkup.release",
   view_health: "accounts.checkup.viewHealth",
+  merge_duplicates: "accounts.checkup.merge",
 };
+
+/** 同号重复单独成区展示（每组一个「合并」），不再混在逐条问题里重复一遍。 */
+const checkupDuplicates = computed<PoolCheckupDuplicateGroup[]>(
+  () => checkup.value?.duplicates?.groups ?? [],
+);
+
+const checkupIssues = computed<PoolCheckupIssue[]>(
+  () => (checkup.value?.issues ?? []).filter((issue) => issue.kind !== "duplicate_account"),
+);
 
 const checkupCounts = computed(() => {
   const report = checkup.value;
@@ -477,6 +489,80 @@ async function runPoolCheckup(): Promise<void> {
     toastError((error as Error).message);
   } finally {
     checkupBusy.value = false;
+  }
+}
+
+/** 合并请求进行中的分组 keepId：只锁那一组，别的组仍可点。 */
+const mergeBusy = ref<string | null>(null);
+
+/** 一键合并同号条目：保留哪条由后端统一决定，合并后重跑体检刷新结果。 */
+async function mergeDuplicateGroup(group: PoolCheckupDuplicateGroup): Promise<void> {
+  if (mergeBusy.value) return;
+  mergeBusy.value = group.keepId;
+  try {
+    const result = await api.mergeAccounts(
+      group.scope,
+      group.accounts.map((item) => item.accountId),
+    );
+    toastSuccess(
+      t("accounts.checkup.merged", {
+        name: result.account.displayName,
+        count: result.merged,
+      }),
+    );
+    await runPoolCheckup();
+    void loadDuplicates();
+  } catch (error) {
+    toastError((error as Error).message);
+  } finally {
+    mergeBusy.value = null;
+  }
+}
+
+/** 号池同号角标：只读探测，账号 id → 组内记录条数；探测失败就当没有角标。 */
+const duplicateGroups = ref<PoolCheckupDuplicateGroup[]>([]);
+
+const duplicateCountById = computed<Record<string, number>>(() => {
+  const map: Record<string, number> = {};
+  for (const group of duplicateGroups.value) {
+    for (const item of group.accounts) map[item.accountId] = group.accounts.length;
+  }
+  return map;
+});
+
+async function loadDuplicates(): Promise<void> {
+  try {
+    duplicateGroups.value = (await api.accountDuplicates()).groups;
+  } catch {
+    // 角标只是提示：探测失败不该让号池列表不可用，用户还能跑一次完整体检。
+    duplicateGroups.value = [];
+  }
+}
+
+/** 卡片上的「同号 ×N」：就地合并这组记录，不跑完整体检（那会打一遍上游）。 */
+async function mergeFromBadge(account: Account): Promise<void> {
+  const group = duplicateGroups.value.find((item) =>
+    item.accounts.some((row) => row.accountId === account.id),
+  );
+  if (!group || mergeBusy.value) return;
+  mergeBusy.value = group.keepId;
+  try {
+    const result = await api.mergeAccounts(
+      group.scope,
+      group.accounts.map((row) => row.accountId),
+    );
+    toastSuccess(
+      t("accounts.checkup.merged", {
+        name: result.account.displayName,
+        count: result.merged,
+      }),
+    );
+    await refreshPool();
+    void loadDuplicates();
+  } catch (error) {
+    toastError((error as Error).message);
+  } finally {
+    mergeBusy.value = null;
   }
 }
 
@@ -1385,6 +1471,7 @@ onMounted(() => {
   // 回收站只在打开弹层时才需要明细，但按钮上的角标要有数，所以启动时拉一次。
   void loadRecycleBin();
   void loadStability();
+  void loadDuplicates();
   scrollToFocused();
 });
 onBeforeUnmount(() => {
@@ -2335,6 +2422,7 @@ const confirmText = computed(() => {
           :sync="syncRows[account.id] ?? null"
           :stability="stabilityRows[account.id] ?? null"
           :isolation="isolationRows[account.id] ?? null"
+          :duplicate-count="duplicateCountById[account.id] ?? 0"
           :density="density"
           class="h-full"
           @switch="(account) => openSwitch(account, 'manual')"
@@ -2351,6 +2439,7 @@ const confirmText = computed(() => {
           @diagnose="openDiagnose"
           @history="openHistory"
           @stability="stabilityOpen = true"
+          @merge-duplicates="mergeFromBadge"
         />
       </div>
     </div>
@@ -2646,14 +2735,42 @@ const confirmText = computed(() => {
           </p>
 
           <div
-            v-if="!checkup.issues.length"
+            v-if="checkupDuplicates.length"
+            class="mt-4 rounded-control border border-line px-3 py-2"
+          >
+            <div class="text-caption text-muted">
+              {{ t("accounts.checkup.duplicates", { count: checkupDuplicates.length }) }}
+            </div>
+            <ul class="mt-1.5 space-y-1.5">
+              <li
+                v-for="group in checkupDuplicates"
+                :key="group.keepId"
+                class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-control bg-line-soft/40 px-2 py-1.5"
+              >
+                <span class="min-w-0 flex-1 truncate text-body-sm text-ink">
+                  {{ group.accounts.map((item) => item.displayName || item.externalId).join(" / ") }}
+                </span>
+                <button
+                  type="button"
+                  class="shrink-0 rounded-control border border-line px-2 py-1 text-caption text-ink-soft transition-colors hover:border-line-strong hover:text-ink disabled:opacity-50"
+                  :disabled="mergeBusy !== null"
+                  @click="mergeDuplicateGroup(group)"
+                >
+                  {{ mergeBusy === group.keepId ? t("accounts.checkup.merging") : t("accounts.checkup.merge") }}
+                </button>
+              </li>
+            </ul>
+          </div>
+
+          <div
+            v-if="!checkupIssues.length && !checkupDuplicates.length"
             class="mt-4 rounded-control border border-dashed border-line bg-line-soft/40 px-4 py-8 text-center text-body-sm text-muted"
           >
             {{ t("accounts.checkup.noIssues") }}
           </div>
-          <ul v-else class="mt-4 space-y-1.5">
+          <ul v-else-if="checkupIssues.length" class="mt-4 space-y-1.5">
             <li
-              v-for="(issue, index) in checkup.issues"
+              v-for="(issue, index) in checkupIssues"
               :key="`${issue.kind}-${issue.accountId ?? index}`"
               class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-control border border-line px-3 py-2"
             >

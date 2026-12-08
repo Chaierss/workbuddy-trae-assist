@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
+from chaierww.domain.accounts.dedupe import pick_keeper
 from chaierww.domain.accounts.models import Account, CredentialState
 from chaierww.domain.accounts.repository import (
     AccountNotFound,
@@ -10,6 +12,8 @@ from chaierww.domain.accounts.repository import (
     AccountRepository,
 )
 from chaierww.domain.scopes import all_scopes
+
+logger = logging.getLogger("chaierww")
 
 
 class AccountInUseError(RuntimeError):
@@ -52,9 +56,24 @@ class ScopeSummary:
 
 
 class AccountService:
-    def __init__(self, repository: AccountRepository, probe: RuntimeProbe | None = None) -> None:
+    def __init__(
+        self,
+        repository: AccountRepository,
+        probe: RuntimeProbe | None = None,
+        sync: object | None = None,
+    ) -> None:
         self._repo = repository
         self._probe = probe or NullProbe()
+        # 会话同步缓存挂在账号上：合并重复条目时要跟着走，否则新条目会重新拉一遍。
+        self._sync = sync
+        # 合并时要跟着搬的关联数据（网关排除/指定、隔离台账、健康事件）。
+        # 这些服务在 main 里建得比账号服务晚，所以只能先注册进来、用到时再取。
+        self._associates: list[Any] = []
+
+    def add_associate(self, target: Any) -> None:
+        """注册一个会在合并时被通知的关联服务（需提供 ``on_merge``）。"""
+        if getattr(target, "on_merge", None) is not None:
+            self._associates.append(target)
 
     def list_active(self, scope: str, query: str | None = None) -> list[Account]:
         return self._repo.list_accounts(scope, include_deleted=False, query=query)
@@ -103,28 +122,73 @@ class AccountService:
             return []
 
         survivor = self._repo.get_by_external(scope, external_id)
-        latest_used = survivor.last_used_at if survivor is not None else None
+        if survivor is None:
+            for account in duplicates:
+                self._repo.soft_delete(account.id)
+            return duplicates
+        return self._absorb(survivor, duplicates)
+
+    def merge_accounts(
+        self, scope: str, account_ids: list[str] | tuple[str, ...]
+    ) -> tuple[Account, list[Account]]:
+        """手动合并同一个号的多个条目：保留一条，其余进回收站（可找回）。
+
+        与导入时的自动认亲共用同一套搬运规则（``_absorb``），差别只在
+        「保留哪一条」由 ``pick_keeper`` 按使用 / 更新时间决定，且这里会先校验
+        这批条目确实属于同一个作用域、都还在号池里。
+        """
+        wanted = list(dict.fromkeys(account_ids))
+        if len(wanted) < 2:
+            raise ValueError("至少选择两条账号才能合并")
+        rows: list[Account] = []
+        for account_id in wanted:
+            account = self._repo.get(account_id)
+            if account.is_deleted:
+                raise ValueError(f"{account.display_name}（{account_id}）已在回收站")
+            if account.scope != scope:
+                raise ValueError(f"{account.display_name} 不属于 {scope}")
+            rows.append(account)
+        keeper = pick_keeper(rows)
+        duplicates = [row for row in rows if row.id != keeper.id]
+        return keeper, self._absorb(keeper, duplicates)
+
+    def _absorb(self, survivor: Account, duplicates: list[Account]) -> list[Account]:
+        """把重复条目的东西搬给保留账号，然后把它们软删除。
+
+        搬运顺序有讲究：先删（让它退出号池），再搬记录，最后补备注 / 分组，
+        这样中途失败也不会留下两条同时可选的同号。
+        """
+        latest_used = survivor.last_used_at
         for account in duplicates:
             self._repo.soft_delete(account.id)
-            if survivor is not None:
-                # 活动流水跟着号走：否则收益 / 成效历史会留在回收站条目上一起消失。
-                self._repo.move_activity_runs(account.id, survivor.id)
+            # 活动流水跟着号走：否则收益 / 成效历史会留在回收站条目上一起消失。
+            self._repo.move_activity_runs(account.id, survivor.id)
+            # 续期探测 / 会话同步缓存同理：不搬的话新条目会被当成「没失败过」再熔断一次。
+            self._repo.move_probes(account.id, survivor.id)
+            if self._sync is not None:
+                self._sync.move_account(account.id, survivor.id)
+            # 网关排除/指定、隔离台账、健康事件都按账号 id 存，不通知就会留下
+            # 指向回收站条目的悬空记录（排除的号还在排除、事件挂在已归档的号上）。
+            for associate in self._associates:
+                try:
+                    associate.on_merge(survivor.id, account.id)
+                except Exception:  # noqa: BLE001 - 关联数据搬不动不该让合并整体失败
+                    logger.warning(
+                        "合并账号 %s → %s 时搬关联数据失败",
+                        account.id,
+                        survivor.id,
+                        exc_info=True,
+                    )
             if account.last_used_at and (
                 latest_used is None or account.last_used_at > latest_used
             ):
                 latest_used = account.last_used_at
-            if survivor is None:
-                continue
             if not survivor.note and account.note:
                 survivor = self._repo.update_note(survivor.id, account.note)
             if not survivor.group_name and account.group_name:
                 survivor = self._repo.update_group(survivor.id, account.group_name)
         # 同一个号的使用记录也跟着并过来：否则刚用过的号会被轮转当成「没用过」再切一次。
-        if (
-            survivor is not None
-            and latest_used
-            and latest_used != survivor.last_used_at
-        ):
+        if latest_used and latest_used != survivor.last_used_at:
             self._repo.touch_last_used(survivor.id, latest_used)
         return duplicates
 

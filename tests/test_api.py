@@ -1742,7 +1742,8 @@ def test_export_account_bundle_contains_credentials(client):
     assert response.status_code == 200
     bundle = response.json()
     assert bundle["format"] == "chaierww.accounts"
-    assert bundle["version"] == 1
+    # v2 在 v1 的基础上多带 group / lastUsedAt，导入端仍然兼容 v1。
+    assert bundle["version"] == 2
     assert bundle["skipped"] == 0
     entry = bundle["accounts"][0]
     assert entry["externalId"] == "u-1"

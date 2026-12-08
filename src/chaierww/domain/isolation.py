@@ -229,6 +229,30 @@ class IsolationService:
             )
         return result
 
+    def on_merge(self, survivor_id: str, duplicate_id: str) -> bool:
+        """合并同号条目时的隔离处理：清掉旧条目的隔离行，不迁移。
+
+        保留账号该不该隔离，只由它自己最近的成功 / 失败决定；继承一条为旧凭据
+        记下的隔离期，会让一个正在正常工作的号莫名退出候选。
+        """
+        return self.forget_account(duplicate_id)
+
+    def forget_account(self, account_id: str) -> bool:
+        """丢掉某个账号的隔离台账（合并重复条目 / 永久删除时调用）。
+
+        **只删不搬**：隔离结论绑定的是「那套凭据连续 401」，合并后凭据已废弃，
+        把隔离期搬到保留账号上等于把好号也关 24 小时。返回是否真的删过行。
+        """
+        if not account_id:
+            return False
+        self._touched.discard(account_id)
+        self._cache = (0.0, None, set())
+        with self._lock, transaction(self._conn):
+            cursor = self._conn.execute(
+                "DELETE FROM account_isolation WHERE account_id = ?", (account_id,)
+            )
+        return bool(cursor.rowcount and cursor.rowcount > 0)
+
     def detail(self, account_id: str) -> dict[str, Any] | None:
         return next(
             (item for item in self.items() if item["accountId"] == account_id), None

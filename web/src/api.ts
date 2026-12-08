@@ -280,8 +280,14 @@ export interface AccountBundleEntry {
   externalId: string;
   displayName: string;
   note: string;
+  /** 用户手工归的分组；v2 导出包才有，老包读到空串。 */
+  group?: string;
+  /** 最近使用时间；v2 导出包才有，导入时只在本机没有记录时补。 */
+  lastUsedAt?: string | null;
   credentialKind: string;
   credential: Record<string, unknown>;
+  /** 该账号已知的其它标识（账号融合前后的 uid）：导入端优先用它认亲。 */
+  aliases?: string[];
   /** 这份凭据缺 refresh token：导进去照样会在 token 过期后被要求重新登录。 */
   refreshTokenMissing?: boolean;
 }
@@ -1243,14 +1249,37 @@ export type PoolCheckupIssueKind =
   | "relogin_required"
   | "credential_failed"
   | "isolated"
-  | "supply_low";
+  | "supply_low"
+  | "duplicate_account";
 
 export interface PoolCheckupIssue {
   kind: PoolCheckupIssueKind;
   accountId: string | null;
   displayName: string | null;
   detail: string;
-  next: "relogin" | "refresh" | "diagnose" | "release_isolation" | "view_health";
+  next:
+    | "relogin"
+    | "refresh"
+    | "diagnose"
+    | "release_isolation"
+    | "view_health"
+    | "merge_duplicates";
+  /** 同号条目才有：作用域与可合并的全部账号 id。 */
+  scope?: string;
+  accountIds?: string[];
+}
+
+/** 同一账号在号池里的多条记录（平台换 uid 后会出现）。 */
+export interface PoolCheckupDuplicateGroup {
+  scope: string;
+  keepId: string;
+  accounts: Array<{
+    accountId: string;
+    displayName: string;
+    externalId: string;
+    lastUsedAt: string | null;
+    createdAt: string;
+  }>;
 }
 
 export interface PoolCheckupReport {
@@ -1272,9 +1301,18 @@ export interface PoolCheckupReport {
   };
   supply: PoolHealth | Record<string, never>;
   isolation: { active: number; items: Array<Record<string, unknown>> };
+  duplicates: { groups: PoolCheckupDuplicateGroup[]; count: number };
   fix: HealthAutoDisposeResult | null;
   issues: PoolCheckupIssue[];
   errors: Record<string, string>;
+}
+
+export interface MergeAccountsResult {
+  scope: string;
+  keepId: string;
+  merged: number;
+  trashed: string[];
+  account: Account;
 }
 
 /** 活动目录版本对比：changed 只表示「上次执行用的目录与现在不同」。 */
@@ -2350,6 +2388,19 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ content }),
     }),
+
+  /** 合并同一个号的多个条目：后端保留最近使用的一条，其余进回收站（可找回）。 */
+  mergeAccounts: (scope: string, accountIds: string[]) =>
+    request<MergeAccountsResult>("/api/accounts/merge", {
+      method: "POST",
+      body: JSON.stringify({ scope, accountIds }),
+    }),
+
+  /** 号池同号探测（只读）：给列表打「同号 ×N」角标，失败时前端静默降级。 */
+  accountDuplicates: () =>
+    request<{ groups: PoolCheckupDuplicateGroup[]; count: number }>(
+      "/api/accounts/duplicates",
+    ),
 
   oauthStart: () =>
     request<{ loginId: string; verificationUri: string; expiresIn: number }>("/api/oauth/start", {

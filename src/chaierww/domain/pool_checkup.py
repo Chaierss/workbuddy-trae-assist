@@ -35,12 +35,14 @@ class PoolCheckupService:
         pool_health: Any,
         isolation: Any,
         health: Any,
+        dedupe: Any = None,
     ) -> None:
         self._login_probes = login_probes
         self._lifecycle = lifecycle
         self._pool_health = pool_health
         self._isolation = isolation
         self._health = health
+        self._dedupe = dedupe
 
     def run(self, accounts: list[Any], *, fix: bool = False) -> dict[str, Any]:
         started = datetime.now(UTC).replace(microsecond=0)
@@ -51,9 +53,10 @@ class PoolCheckupService:
         credential = self._credential(accounts, errors)
         supply = self._supply(errors)
         isolation = self._isolation_snapshot(errors)
+        duplicates = self._duplicates(accounts, errors)
         fix_result = self._fix(errors) if fix else None
 
-        issues = self._issues(login, credential, isolation, supply)
+        issues = self._issues(login, credential, isolation, supply, duplicates)
         finished = datetime.now(UTC).replace(microsecond=0)
         return {
             "startedAt": started.isoformat(),
@@ -74,6 +77,7 @@ class PoolCheckupService:
             "credential": credential,
             "supply": supply,
             "isolation": isolation,
+            "duplicates": duplicates,
             "fix": fix_result,
             "issues": issues,
             "errors": errors,
@@ -126,6 +130,18 @@ class PoolCheckupService:
             errors["isolation"] = f"{type(exc).__name__}：{exc}"
             return {"active": 0, "items": []}
 
+    def _duplicates(self, accounts: list[Any], errors: dict[str, str]) -> dict[str, Any]:
+        """同号探测：只读分组，不改数据；合并由用户点「一键合并」触发。"""
+        if self._dedupe is None:
+            return {"groups": [], "count": 0}
+        try:
+            groups = self._dedupe.groups(accounts)
+            return {"groups": groups, "count": len(groups)}
+        except Exception as exc:  # noqa: BLE001 - 同号探测失败不阻断其它段
+            logger.exception("号池体检：同号探测失败")
+            errors["duplicates"] = f"{type(exc).__name__}：{exc}"
+            return {"groups": [], "count": 0}
+
     def _fix(self, errors: dict[str, str]) -> dict[str, Any] | None:
         try:
             return self._health.auto_dispose(force=True)
@@ -142,6 +158,7 @@ class PoolCheckupService:
         credential: dict[str, Any],
         isolation: dict[str, Any],
         supply: dict[str, Any],
+        duplicates: dict[str, Any],
     ) -> list[dict[str, Any]]:
         issues: list[dict[str, Any]] = []
 
@@ -210,6 +227,27 @@ class PoolCheckupService:
                     "displayName": None,
                     "detail": alert.get("message") or "号池供给低于阈值",
                     "next": "view_health",
+                }
+            )
+
+        for group in duplicates.get("groups", []):
+            members = group.get("accounts", [])
+            keeper = next(
+                (item for item in members if item.get("accountId") == group.get("keepId")),
+                None,
+            )
+            names = " / ".join(
+                str(item.get("displayName") or item.get("externalId")) for item in members
+            )
+            issues.append(
+                {
+                    "kind": "duplicate_account",
+                    "accountId": group.get("keepId"),
+                    "displayName": (keeper or {}).get("displayName"),
+                    "detail": f"同一个账号有 {len(members)} 条：{names}；合并后其余进回收站",
+                    "next": "merge_duplicates",
+                    "scope": group.get("scope"),
+                    "accountIds": [item.get("accountId") for item in members],
                 }
             )
 

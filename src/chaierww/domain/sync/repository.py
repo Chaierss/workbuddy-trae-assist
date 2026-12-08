@@ -337,6 +337,29 @@ class SyncRepository:
             )
 
     @_serialized
+    def move_account(self, from_account_id: str, to_account_id: str) -> None:
+        """把会话同步缓存改挂到合并后保留的账号。
+
+        保留账号已经有自己的缓存时不动：两套状态混在一起会出现互相覆盖的条目，
+        旧缓存随回收站条目在清理时一并消失。同步任务（``sync_jobs``）不迁移 ——
+        那是当时那一次操作的流水，不属于账号本身。
+        """
+        with transaction(self._conn):
+            exists = self._conn.execute(
+                "SELECT 1 FROM sync_state WHERE account_id = ?", (to_account_id,)
+            ).fetchone()
+            if exists is not None:
+                return
+            self._conn.execute(
+                "UPDATE sync_state SET account_id = ? WHERE account_id = ?",
+                (to_account_id, from_account_id),
+            )
+            self._conn.execute(
+                "UPDATE sync_items SET account_id = ? WHERE account_id = ?",
+                (to_account_id, from_account_id),
+            )
+
+    @_serialized
     def forget_account(self, account_id: str) -> int:
         """永久删除账号后清掉它的同步痕迹。
 
