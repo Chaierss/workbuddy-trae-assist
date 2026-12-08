@@ -52,6 +52,7 @@ macOS 例外：菜单栏图标走模板图，系统按菜单栏明暗自动反�
 
 from __future__ import annotations
 
+import json
 import math
 import struct
 import sys
@@ -220,6 +221,35 @@ INK = (31, 58, 51)  # #1F3A33
 HAIRLINE = (231, 224, 210)  # #E7E0D2
 
 
+def mix(from_color: tuple[int, int, int], to_color: tuple[int, int, int], t: float):
+    """按比例把颜色 from 混向 to（t=0 → from，t=1 → to）。
+
+    安装器里的说明文字不能是纯墨色（会和标题抢视线），也不该是灰色（纸本配色里
+    没有中性灰），所以统一由纸色与墨色按比例调出来。
+    """
+    return tuple(
+        int(round(a + (b - a) * t)) for a, b in zip(from_color, to_color)
+    )
+
+
+#: 说明文字（比正文弱、比纸色重，落在纸本配色的中段）。
+MUTED = mix(INK, PAPER, 0.42)
+
+
+def desktop_version() -> str:
+    """桌面端版本号，供安装器位图与欢迎页文案共用一份事实。
+
+    位图在 CI 里打包前现生成（见 .github/workflows/build-desktop.yml），
+    所以这里读到的版本就是安装包自己的版本，不会出现「侧栏写着旧版本」。
+    """
+    try:
+        data = json.loads((ROOT / "desktop" / "package.json").read_text("utf-8"))
+        version = str(data.get("version") or "").strip()
+    except (OSError, ValueError):
+        version = ""
+    return f"v{version}" if version else ""
+
+
 def rounded_plate(size: int, color: tuple[int, int, int] = PAPER) -> Image.Image:
     """圆角块：应用图标与 favicon 的底，圆角比例固定，各尺寸看起来一致。"""
     big = size * SUPERSAMPLE
@@ -280,47 +310,95 @@ def fit_glyph(glyph: Image.Image, height: int) -> Image.Image:
     return glyph.resize((width, height), Image.LANCZOS)
 
 
-def installer_header_bmp(glyph: Image.Image) -> Image.Image:
-    """安装器内页页眉图（150×57）：纸色底 + 墨色 logo 与字标。
+def installer_badge(glyph: Image.Image, size: int) -> Image.Image:
+    """安装器用的品牌块：墨绿圆角块 + 纸色字标。
 
-    以前这里是整块墨绿品牌块，深色矩形压在白/纸色页眉上，会把安装器切成
-    「色块 + 白页」两截。现在改成与 MUI_BGCOLOR 同色的纸底，只留 logo 和
-    字标，页眉与页面自然连成一张纸。
+    纸色页面上的「纸色块 + 墨色字」没有边界，logo 会散在背景里；反过来用
+    墨色块把字标框住，小到 24px 也是一个完整的图形。这与应用内深色主题的
+    品牌块同款，两处看到的是同一个图标，而不是「安装包一个样、应用里一个样」。
+    """
+    plate = rounded_plate(size, INK)
+    target_h = max(1, int(round(size * 0.40)))
+    mark = tint(fit_glyph(glyph, target_h), PAPER)
+    plate.alpha_composite(
+        mark, ((size - mark.width) // 2, (size - mark.height) // 2)
+    )
+    return plate
+
+
+def installer_header_bmp(glyph: Image.Image) -> Image.Image:
+    """安装器内页页眉图（150×57）：纸色底 + 墨绿品牌块 + 字标。
+
+    页眉位图贴在标题右侧。底色必须与 MUI_BGCOLOR 完全一致，否则会在页眉上
+    留一块看得见的矩形；图形只留在靠左的位置，右边整片留白，和标题文字之间
+    自然分段。
     """
     canvas = Image.new("RGB", (150, 57), PAPER)
-    font = _wordmark_font(13)
 
-    mark = tint(fit_glyph(glyph, 22), INK)
-    left = 14
-    canvas.paste(mark, (left, (57 - mark.height) // 2), mask=mark.getchannel("A"))
-    if font is None:
-        return canvas
-
+    badge = installer_badge(glyph, 28)
+    font = _wordmark_font(14)
     draw = ImageDraw.Draw(canvas)
-    # anchor=lm：以左侧垂直中点对齐，避免不同字体基线差异把字标顶偏。
-    draw.text((left + mark.width + 8, 29), "chaierww", font=font, fill=INK, anchor="lm")
+    text = "chaierww"
+    text_w = int(draw.textlength(text, font=font)) if font is not None else 0
+    # 位图贴在页眉右端，内容也对齐右端：左侧整片留白让给标题文字。
+    left = 150 - 12 - (badge.width + (9 + text_w if font is not None else 0))
+    canvas.paste(badge, (left, (57 - badge.height) // 2), mask=badge.getchannel("A"))
+
+    if font is not None:
+        draw.text(
+            (left + badge.width + 9, 29),
+            text,
+            font=font,
+            fill=INK,
+            anchor="lm",
+        )
     return canvas
 
 
 def installer_sidebar_bmp(glyph: Image.Image) -> Image.Image:
-    """安装器欢迎/完成页侧栏图（164×314）：留白极简。
+    """安装器欢迎/完成页侧栏图（164×314）：品牌块 + 字标 + 一句定位。
 
-    只在左上角放一枚小 logo 与字标，其余全部交给纸色留白；不再画标语、
-    账簿横线或右边界。第一屏的视觉重心交给右侧标题和正文，侧栏只负责
-    「这是谁的安装器」。文字只用英文，避免位图依赖中文字体。
+    以前是一整片留白加一枚糊掉的字标，看起来像没画完。现在三段式：
+    顶部品牌块与字标回答「这是谁的安装器」，中部一条细线加一句英文定位，
+    底部版本号。文字只用英文 —— 位图不依赖任何中文字体，Windows 与 Linux
+    构建机渲染结果一致。
     """
     canvas = Image.new("RGB", (164, 314), PAPER)
-
-    mark = tint(fit_glyph(glyph, 34), INK)
-    left, top = 18, 52
-    canvas.paste(mark, (left, top), mask=mark.getchannel("A"))
-
     draw = ImageDraw.Draw(canvas)
-    wordmark = _wordmark_font(10)
-    if wordmark is not None:
-        draw.text((left, top + mark.height + 12), "chaierww", font=wordmark, fill=INK)
-    return canvas
 
+    left = 18
+    badge = installer_badge(glyph, 46)
+    canvas.paste(badge, (left, 24), mask=badge.getchannel("A"))
+
+    wordmark = _wordmark_font(16)
+    if wordmark is not None:
+        draw.text((left, 84), "chaierww", font=wordmark, fill=INK, anchor="la")
+
+    # 一条细线把「品牌」和「说明」分开，代替大方块或整块色带。
+    draw.line((left, 116, 146, 116), fill=HAIRLINE, width=1)
+
+    caption = _wordmark_font(11)
+    if caption is not None:
+        # 三行短句对应欢迎页列的三件事；比一句空泛的标语更能说明这个安装器在装什么。
+        # 整块压在中部的视觉中心，上下留白对称，比贴着标题更稳。
+        for index, line in enumerate(
+            ("Switch accounts", "Track activities", "Stay on this PC")
+        ):
+            draw.text(
+                (left, 168 + index * 18),
+                line,
+                font=caption,
+                fill=MUTED,
+                anchor="la",
+            )
+
+    version = desktop_version()
+    if version:
+        small = _wordmark_font(10)
+        if small is not None:
+            draw.line((left, 274, 146, 274), fill=HAIRLINE, width=1)
+            draw.text((left, 284), version, font=small, fill=MUTED, anchor="la")
+    return canvas
 
 def write_web_icons() -> None:
     """把同一套应用图标写回 Web 端，favicon / 主屏图标不会与桌面端分叉。"""

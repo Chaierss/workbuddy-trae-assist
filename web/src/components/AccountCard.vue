@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
   BadgeCheck,
   Check,
@@ -111,6 +111,18 @@ const initial = computed(() => {
   const name = props.account.displayName.replace(/\s+/g, "");
   return name.slice(0, 1) || "?";
 });
+
+/**
+ * 平台头像加载失败（图被删 / 断网 / 换号后地址失效）时退回字首。
+ * 地址变化就重置：刷新把头像换了，新地址还有一次机会。
+ */
+const avatarFailed = ref(false);
+watch(
+  () => props.account.avatarUrl,
+  () => {
+    avatarFailed.value = false;
+  },
+);
 
 const stateMap: Record<string, { textKey: MessageKey; tone: "warn" } | null> = {
   usable: null,
@@ -512,10 +524,19 @@ function formatCredits(value: number | null): string {
       </button>
 
       <div
-        class="grid size-6 shrink-0 place-items-center rounded-full text-micro font-semibold text-white"
+        class="relative grid size-6 shrink-0 place-items-center overflow-hidden rounded-full text-micro font-semibold text-white"
         :style="{ backgroundColor: avatarColor }"
       >
-        {{ initial }}
+        <img
+          v-if="account.avatarUrl && !avatarFailed"
+          :src="account.avatarUrl"
+          :alt="account.displayName"
+          class="absolute inset-0 size-full object-cover"
+          referrerpolicy="no-referrer"
+          loading="lazy"
+          @error="avatarFailed = true"
+        />
+        <template v-else>{{ initial }}</template>
       </div>
 
       <div class="min-w-0 flex-1">

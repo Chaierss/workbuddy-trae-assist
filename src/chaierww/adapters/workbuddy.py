@@ -38,6 +38,7 @@ import psutil
 
 from chaierww.adapters.base import (
     AdapterError,
+    ClientProfile,
     Detection,
     ImportedAccount,
     NotInstalled,
@@ -393,6 +394,21 @@ _UNADAPTED_SLOTS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+#: ``account`` 段里可能放头像地址的键。平台字段名没有对外文档，按见过的写法都认一遍；
+#: 一个都没有就返回空串 —— 头像只是展示增益，不为它猜地址。
+_AVATAR_KEYS = ("avatar", "avatarUrl", "avatar_url", "portrait")
+
+
+def _avatar_url(account: dict) -> str:
+    for key in _AVATAR_KEYS:
+        value = account.get(key)
+        if isinstance(value, str) and value.strip().lower().startswith(
+            ("http://", "https://")
+        ):
+            return value.strip()
+    return ""
+
+
 def parse_identity(raw: bytes) -> tuple[str, str, dict[str, str]]:
     """从登录态文件里取出稳定标识与可展示名称。
 
@@ -712,6 +728,46 @@ class WorkBuddyAdapter:
             display_name=display_name,
             payload=raw,
             detail=detail,
+        )
+
+    def profile_current(self) -> ClientProfile | None:
+        """本机登录态里的资料快照：昵称（尽力解密）+ 头像地址。
+
+        导入时显示名只能写成「用户 <uin>」，因为 nickname 是平台信封；这个号如果
+        就是本机当前登录的号，信封能用本机 protector key 解开，昵称就能回到号池。
+        解不开（号是别处导入的）返回空显示名，调用方保留原值，不写「用户 uin」。
+        """
+        state_file = self._paths.state_file
+        if not state_file.is_file():
+            return None
+        try:
+            raw = state_file.read_bytes()
+        except OSError:
+            return None
+        try:
+            external_id, _, _ = parse_identity(raw)
+        except AdapterError:
+            return None
+        try:
+            parsed = json.loads(raw.decode("utf-8", "replace").lstrip("\ufeff"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            parsed = {}
+        account = parsed.get("account") if isinstance(parsed, dict) else None
+        account = account if isinstance(account, dict) else {}
+
+        nickname = ""
+        plain = account.get("nickname")
+        if isinstance(plain, str) and plain.strip() and not plain.strip().startswith("{"):
+            nickname = plain.strip()
+        if not nickname:
+            from chaierww.domain.wb_crypto import decrypt_field_text
+
+            nickname = decrypt_field_text(plain) or ""
+
+        return ClientProfile(
+            external_id=external_id,
+            display_name=nickname,
+            avatar_url=_avatar_url(account),
         )
 
     def import_json(self, raw: bytes) -> ImportedAccount:

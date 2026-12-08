@@ -323,6 +323,28 @@ def decrypt_workbuddy_auth(raw: bytes, app_path: Path | None = None) -> dict[str
     return result
 
 
+def decrypt_field_text(value: Any, app_path: Path | None = None) -> str | None:
+    """尽力解开**单个字段**的信封，返回明文文本。
+
+    ``account`` 段里的 nickname / phoneNumber 与顶层 token 用的是同一套字段信封。
+    解不开（不是信封、key 取不到、号是别处导入的）就返回 None —— 调用方据此
+    保留原有的显示名，而不是把名字写成空。
+    """
+    body = _envelope_body(value)
+    if body is None:
+        return None
+    try:
+        key = get_protector_key(app_path)
+    except Exception:  # noqa: BLE001 - 拿不到本机 key 只是解不开，不该抛给调用方
+        return None
+    for framing in ("field", "file"):
+        try:
+            return _decrypt_envelope(body, key, framing).decode("utf-8", "replace").strip()
+        except Exception:  # noqa: BLE001 - 换一种 framing 继续试
+            continue
+    return None
+
+
 def decrypt_workbuddy_credential(
     credential: dict[str, Any], app_path: Path | None = None
 ) -> dict[str, Any]:

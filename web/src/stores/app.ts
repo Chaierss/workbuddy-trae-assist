@@ -426,6 +426,41 @@ export function refreshPool(): Promise<void> {
   ]);
 }
 
+/**
+ * 号池数据的「新鲜度」：最近一次成功刷新的时刻（毫秒）与是否正在刷新。
+ * 界面用它显示「更新于 HH:MM」，也用它把短时间内重复触发的刷新挡掉。
+ */
+export const poolRefreshedAt = ref(0);
+export const poolRefreshing = ref(false);
+
+/** 自动刷新节流：进页、切回前台、定时轮询三者不要叠成连打上游。 */
+const POOL_REFRESH_MIN_GAP = 30 * 1000;
+
+/**
+ * 真正去上游问一次「现在是什么状态」：余额、登录态、昵称与头像。
+ *
+ * 与 `refreshPool` 的区别：那个只重读本地库（切页回来用它最快，零上游请求）；
+ * 这个会让后端把余额问一遍、把登录态探一遍、按客户端现状对账资料，所以必须节流。
+ */
+export async function refreshPoolLive(force = false): Promise<void> {
+  if (poolRefreshing.value) return;
+  if (!force && Date.now() - poolRefreshedAt.value < POOL_REFRESH_MIN_GAP) return;
+  poolRefreshing.value = true;
+  try {
+    const data = await api.refreshAccounts();
+    accounts.value = data.accounts;
+    poolRefreshedAt.value = Date.now();
+    syncError.value = false;
+    await loadCredits();
+    await settleLoaders([loadCredentialHealth, loadHealthBadge, loadActivityActionable]);
+  } catch {
+    // 失败时保留现有列表与旧时间戳：界面显示「上次更新于 …」，不谎报刚更新过。
+    syncError.value = true;
+  } finally {
+    poolRefreshing.value = false;
+  }
+}
+
 /** 全量刷新。顺序很重要：切换按钮的可用性依赖 detection，必须先拿到。 */
 let refreshDepth = 0;
 

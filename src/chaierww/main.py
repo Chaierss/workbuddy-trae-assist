@@ -54,6 +54,7 @@ from chaierww.domain.metrics import MetricsStore
 from chaierww.domain.oauth import build_oauth
 from chaierww.domain.pool_checkup import PoolCheckupService
 from chaierww.domain.pool_health import PoolHealthService
+from chaierww.domain.pool_refresh import PoolRefreshService
 from chaierww.domain.preferences import PreferencesStore
 from chaierww.domain.quota_guard import (
     DEFAULT_SCOPE,
@@ -737,6 +738,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/api/openapi.json",
     )
     app.state.settings = resolved
+    app.state.home = resolved.home
     app.state.conn = conn
     app.state.started_at = time.monotonic()
     app.state.box = box
@@ -761,6 +763,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.oauth = build_oauth()
     app.state.trae_oauth = build_trae_oauth()
     app.state.credits = credits
+    # 号池一键刷新：余额 + 登录态 + 客户端资料，一处收口（进号池自动刷新用它）。
+    app.state.pool_refresh = PoolRefreshService(
+        repository=repository,
+        service=accounts,
+        credits=credits,
+        login_probes=login_probes,
+        adapters=adapters,
+        home=resolved.home,
+    )
     app.state.activities = activities
     app.state.credential_lifecycle = lifecycle
     app.state.scheduler = scheduler

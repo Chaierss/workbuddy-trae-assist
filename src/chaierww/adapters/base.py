@@ -203,6 +203,23 @@ class ImportedAccount:
 
 
 @dataclass(frozen=True, slots=True)
+class ClientProfile:
+    """本机客户端**此刻**登录着的那个号的资料快照。
+
+    与 :class:`ImportedAccount` 的区别：这里只取「展示用的资料」（昵称、头像地址），
+    不碰凭据，也不写客户端。号池用它把「导入那天记下的名字」换成客户端现在的名字。
+
+    每次刷新只能拿到一个号：客户端本机只保存当前登录态，别的号无从对账。
+    """
+
+    external_id: str
+    display_name: str = ""
+    avatar_url: str = ""
+    #: 平台侧用过的其它标识（账号融合前后的 uid），用于把资料认到正确的号池条目上。
+    aliases: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class PlannedFile:
     path: Path
     action: str

@@ -455,6 +455,17 @@ def demo_fixtures() -> dict[str, dict[str, object]]:
     ]
     return {
         "/api/accounts/merged": {"accounts": accounts},
+        # 号池进页会调一次实时刷新：截图里直接回演示数据，否则请求落空会弹同步失败条。
+        "/api/accounts/refresh": {
+            "report": {
+                "refreshedAt": _iso(0, -1),
+                "accounts": len(accounts),
+                "creditsUpdated": len(accounts),
+                "login": {"valid": len(accounts), "invalid": 0, "blocked": 0, "unknown": 0},
+                "changes": [],
+            },
+            "accounts": accounts,
+        },
         # 演示号池没有同号记录：显式给空结果，免得截图流程里多一次 404。
         "/api/accounts/duplicates": {"groups": [], "count": 0},
         # /api/detect 返回单个客户端，/api/detection 返回 {clients}，两者不能共用同一份结构。
@@ -463,7 +474,7 @@ def demo_fixtures() -> dict[str, dict[str, object]]:
         # 侧栏版本号的唯一来源；演示数据必须跟着当前版本走，否则截图会停在旧版本。
         "/api/health": {
             "status": "ok",
-            "version": "2.9.0",
+            "version": "2.10.0",
             "secrets": "keyring",
             "dataDir": r"C:\Users\demo\AppData\Roaming\chaierww",
         },

@@ -20,6 +20,8 @@ export interface Account {
   /** 自由文本分组标签；空串 = 未分组。 */
   groupName: string;
   avatarPath: string | null;
+  /** 本地缓存头像的地址；平台没给过头像时为 null（卡片显示首字母）。 */
+  avatarUrl?: string | null;
   source: string;
   credentialState: "usable" | "unverified" | "relogin_required" | "unknown";
   /** 凭据到期时间（ISO）。客户端信封凭据拿不到过期时间时为 null。 */
@@ -1531,6 +1533,18 @@ export interface CredentialRefreshReport {
   summary: CredentialRefreshSummary;
 }
 
+/** 号池一键刷新（余额 + 登录态 + 资料）的执行结论。 */
+export interface PoolRefreshReport {
+  /** 这次刷新的发生时刻（ISO）。 */
+  refreshedAt: string;
+  accounts: number;
+  /** 成功拿到余额的账号数（查不了的号不计入，不等于 0 积分）。 */
+  creditsUpdated: number;
+  login: { valid: number; invalid: number; blocked: number; unknown: number };
+  /** 昵称 / 头像发生变化的账号。 */
+  changes: { accountId: string; displayName: string; avatar: boolean }[];
+}
+
 /** 概览「今日速览」：全部取自已缓存的检测结果 + 网关本地计数，不额外打上游。 */
 export interface OverviewPulse {
   accounts: number;
@@ -2111,6 +2125,16 @@ export const api = {
 
   /** 合并号池：所有已实现作用域的账号合成一张表，平台在 account.platform 里。 */
   mergedAccounts: () => request<{ accounts: Account[] }>("/api/accounts/merged"),
+
+  /**
+   * 号池一键刷新：余额问上游、登录态探测一次、昵称头像按客户端现状对账。
+   * 返回刷新后的整份列表，前端直接替换，省掉再拉一次 mergedAccounts。
+   */
+  refreshAccounts: (accountIds: string[] = [], profile = true) =>
+    request<{ report: PoolRefreshReport; accounts: Account[] }>("/api/accounts/refresh", {
+      method: "POST",
+      body: JSON.stringify({ accountIds, profile }),
+    }),
 
   /** 凭据体检：返回全部账号，`gaps` 为空即凭据完整；不含任何凭据内容。 */
   credentialHealth: () =>

@@ -63,6 +63,18 @@
   System::Call 'dwmapi::DwmSetWindowAttribute(p $HWNDPARENT, i 36, *i 0x00333A1F, i 4)'
 !macroend
 
+; —— 自绘页的纸色底 ——
+;
+; 欢迎页 / 完成页的底色由 MUI_BGCOLOR 管，但 nsDialogs 自建的两页（升级页、
+; 卸载页）拿到的是系统默认的冷灰白。同一套向导里一页米白、一页冷灰，翻页时
+; 整窗闪一下，看起来像两个程序的安装器拼起来的。
+;
+; nsDialogs::Create 建出来的就是一个 #32770 子窗口，直接把它的底色刷成纸色；
+; 控件文字保持系统墨色，与纸底对比足够，不需要逐个上色。
+!macro cwPaperPage hdl
+  SetCtlColors ${hdl} "1F3A33" "FAF7F0"
+!macroend
+
 ; 宏体内共享的全局变量（顶层 Var 不依赖模板 define）。
 ;
 ; 变量必须按编译阶段声明：BUILD_UNINSTALLER 那一次只编译卸载器代码，
@@ -90,8 +102,8 @@
 !ifndef ONE_CLICK
   ; 欢迎页：一次说清「装什么 / 装在哪 / 数据在哪 / 要不要管理员」。
   ; 只在首次安装显示；重装走 --updated 升级流程，改由下方的升级信息页接管。
-  !define MUI_WELCOMEPAGE_TITLE "安装 chaierww"
-  !define MUI_WELCOMEPAGE_TEXT "把 WorkBuddy / Trae 的账号收在一处，只在这台电脑上运行。$\r$\n$\r$\n· 一键切号：登录态互相隔离$\r$\n· 签到与活动：进度一眼可见$\r$\n· 体检续期：临期提前提醒$\r$\n· 用量看板：按账号、按模型统计$\r$\n$\r$\n仅当前用户安装，无需管理员权限。"
+  !define MUI_WELCOMEPAGE_TITLE "安装 chaierww ${VERSION}"
+  !define MUI_WELCOMEPAGE_TEXT "把 WorkBuddy / Trae 的账号收在一处，只在这台电脑上运行。$\r$\n$\r$\n· 一键切号：登录态互相隔离$\r$\n· 签到与活动：进度一眼可见$\r$\n· 体检续期：临期提前提醒$\r$\n· 用量看板：按账号、按模型统计$\r$\n$\r$\n仅当前用户安装，无需管理员权限；安装包约 140 MB。"
 
   ; 目录页：用户最容易把「安装目录」当成「数据目录」，这里当场分开讲。
   ; 「默认沿用上次位置」由下方 customInstall / preInit 的 LastInstallDir 保证。
@@ -100,7 +112,7 @@
 
   ; 完成页：默认文本区只有 40u（约 3 行），长文案会被裁掉，所以打开 TEXT_LARGE（60u）。
   !define MUI_FINISHPAGE_TEXT_LARGE
-  !define MUI_FINISHPAGE_TEXT "chaierww 已就绪，常驻系统托盘。$\r$\n程序：$INSTDIR$\r$\n资料：$PROFILE\.chaierww$\r$\n$\r$\n关闭窗口只是收进托盘；退出请用托盘右键 →「退出」。"
+  !define MUI_FINISHPAGE_TEXT "chaierww ${VERSION} 已就绪，常驻系统托盘。$\r$\n程序：$INSTDIR$\r$\n资料：$PROFILE\.chaierww$\r$\n$\r$\n关闭窗口只是收进托盘；退出请用托盘右键 →「退出」。"
   !define MUI_FINISHPAGE_RUN_TEXT "立即运行 chaierww"
   ; 完成页底部的小链接（点击时按运行期展开，所以 $INSTDIR 指向真实安装位置）。
   !define MUI_FINISHPAGE_LINK "打开使用说明（INSTALL.txt）"
@@ -169,12 +181,13 @@
     ${EndIf}
 
     nsDialogs::Create 1018
-    Pop $0
-    ${If} $0 == error
+    Pop $R9
+    ${If} $R9 == error
       Abort
     ${EndIf}
 
     !insertmacro cwThemeCaption
+    !insertmacro cwPaperPage $R9
 
     ; 值用粗体：版本号与路径是这一页最该被一眼看到的信息。
     CreateFont $R5 "$(^Font)" 9 700
@@ -389,15 +402,16 @@
   !insertmacro MUI_UNPAGE_INIT
 
   Function un.cwUnDataPageCreate
-    !insertmacro MUI_HEADER_TEXT "卸载 chaierww" "先选择资料的处理方式，再开始卸载。"
+    !insertmacro MUI_HEADER_TEXT "卸载 chaierww ${VERSION}" "先选择资料的处理方式，再开始卸载。"
 
     nsDialogs::Create 1018
-    Pop $0
-    ${If} $0 == error
+    Pop $R9
+    ${If} $R9 == error
       Abort
     ${EndIf}
 
     !insertmacro cwThemeCaption
+    !insertmacro cwPaperPage $R9
 
     ; 分区标题比正文大半号，代替原生 GroupBox 的框线。
     CreateFont $R4 "$(^Font)" 11 700

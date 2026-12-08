@@ -189,6 +189,40 @@ class AccountRepository:
         return self.get(account_id)
 
     @_serialized
+    def update_profile(
+        self,
+        account_id: str,
+        *,
+        display_name: str | None = None,
+        avatar_path: str | None = None,
+    ) -> Account:
+        """更新平台侧给的展示资料（昵称 / 头像）。
+
+        与 :meth:`upsert` 严格分开：这里不动凭据、不动凭据状态，也不碰备注和分组 ——
+        刷新资料不该把「已验证」的号打回「未验证」，更不该覆盖用户自己整理的信息。
+        """
+        fields: list[str] = []
+        values: list[object] = []
+        if display_name and display_name.strip():
+            fields.append("display_name = ?")
+            values.append(display_name.strip())
+        if avatar_path:
+            fields.append("avatar_path = ?")
+            values.append(avatar_path)
+        if not fields:
+            return self.get(account_id)
+        fields.append("updated_at = ?")
+        values.append(now_iso())
+        values.append(account_id)
+        with transaction(self._conn):
+            cursor = self._conn.execute(
+                f"UPDATE accounts SET {', '.join(fields)} WHERE id = ?", tuple(values)
+            )
+            if cursor.rowcount == 0:
+                raise AccountNotFound(account_id)
+        return self.get(account_id)
+
+    @_serialized
     def replace_credential(
         self,
         account_id: str,

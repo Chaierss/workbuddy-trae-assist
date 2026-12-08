@@ -69,8 +69,11 @@ import {
   loadCredits,
   loadDetection,
   loading,
+  poolRefreshedAt,
+  poolRefreshing,
   refreshAll,
   refreshPool,
+  refreshPoolLive,
   scopedPath,
   switchBlockedAction,
   switchBlockedReason,
@@ -1367,6 +1370,8 @@ function runAutoRefresh(): void {
   void refreshAll();
   // 活动余量随 refreshAll 里的 overview 请求一起刷新，不再单独打一次 /api/activities。
   void loadSyncStatus();
+  // 本地库读完后，再向平台问一次余额与登录态：号池显示的必须是「现在」的状态。
+  void refreshPoolLive();
 }
 
 function applyRefreshTimer(): void {
@@ -1382,6 +1387,8 @@ function onVisibilityChange(): void {
     stopRefreshTimer();
     return;
   }
+  // 回到前台时直接问一次上游：人离开的这段时间里余额、登录态都可能变了。
+  void refreshPoolLive(true);
   if (refreshSeconds.value > 0) {
     runAutoRefresh();
     applyRefreshTimer();
@@ -1444,6 +1451,20 @@ async function loadStability(): Promise<void> {
   }
 }
 
+/**
+ * 号池新鲜度：显式写「更新于几点」，而不是让用户猜列表是不是实时的。
+ * 刷新中给一句进行时的说明 —— 余额与登录态都要等上游，不是瞬间完成。
+ */
+const refreshedLabel = computed(() => {
+  if (poolRefreshing.value) return t("accounts.fresh.refreshing");
+  if (!poolRefreshedAt.value) return "";
+  const time = new Date(poolRefreshedAt.value).toLocaleTimeString(localeTag(), {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  return t("accounts.fresh.updatedAt", { time });
+});
+
 /** 手动重查积分：整次请求失败时给出可重试提示，不再点了没反应。 */
 async function reloadCredits(): Promise<void> {
   if (!(await loadCredits(true))) toastError(t("accounts.creditsReloadFailed"));
@@ -1467,6 +1488,8 @@ onMounted(() => {
 onMounted(() => {
   // 从健康中心 / 其他页面切回来时，共享 store 可能还是旧的：重拉账号、体检结论与活动余量。
   void refreshPool();
+  // 本地库读的是「上次动作的结果」，进号池再向平台确认一次余额 / 登录态 / 资料。
+  void refreshPoolLive(true);
   void loadSyncStatus();
   // 回收站只在打开弹层时才需要明细，但按钮上的角标要有数，所以启动时拉一次。
   void loadRecycleBin();
@@ -1912,16 +1935,19 @@ const confirmText = computed(() => {
             {{ recycle.items.length }}
           </span>
         </button>
-        <!-- 手动同步：启动、进页、后台轮询共用同一份去重后的请求，不会重复打接口 -->
+        <!-- 手动刷新：进页、定时轮询、这里共用同一次去重请求，不会重复打接口 -->
+        <span v-if="refreshedLabel" class="hidden shrink-0 text-caption text-muted sm:inline">
+          {{ refreshedLabel }}
+        </span>
         <button
           type="button"
           class="inline-flex items-center justify-center rounded-control p-2 text-muted transition-colors hover:bg-line-soft hover:text-ink disabled:opacity-60"
-          :disabled="loading"
-          :title="loading ? t('accounts.sync.refreshing') : t('accounts.sync.refreshHint')"
-          :aria-label="loading ? t('accounts.sync.refreshing') : t('accounts.sync.refresh')"
-          @click="refreshAll"
+          :disabled="poolRefreshing"
+          :title="poolRefreshing ? t('accounts.fresh.refreshing') : t('accounts.sync.refreshHint')"
+          :aria-label="poolRefreshing ? t('accounts.fresh.refreshing') : t('accounts.sync.refresh')"
+          @click="refreshPoolLive(true)"
         >
-          <Loader2 v-if="loading" :size="14" :stroke-width="1.9" class="animate-spin" />
+          <Loader2 v-if="poolRefreshing" :size="14" :stroke-width="1.9" class="animate-spin" />
           <RefreshCw v-else :size="14" :stroke-width="1.9" />
         </button>
       </template>
@@ -1936,8 +1962,8 @@ const confirmText = computed(() => {
       <button
         type="button"
         class="shrink-0 font-medium underline decoration-dotted"
-        :disabled="loading"
-        @click="refreshAll"
+        :disabled="poolRefreshing"
+        @click="refreshPoolLive(true)"
       >
         {{ t("accounts.sync.retry") }}
       </button>

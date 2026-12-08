@@ -34,6 +34,7 @@ import psutil
 
 from chaierww.adapters.base import (
     AdapterError,
+    ClientProfile,
     Detection,
     ImportedAccount,
     NotInstalled,
@@ -241,6 +242,24 @@ def _cloudide_username(data: dict) -> str | None:
     name = account.get("username") if isinstance(account, dict) else None
     if isinstance(name, str) and name.strip():
         return name.strip()
+    return None
+
+
+def _cloudide_avatar(data: dict) -> str | None:
+    """cloudide 信封里的 ``account.avatar_url``；只收 http(s) 地址。
+
+    头像只是展示用的增益：字段缺失、格式不对就返回 None，由号池退回首字母头像。
+    """
+    info = _cloudide_payload(data) or {}
+    account = info.get("account")
+    if not isinstance(account, dict):
+        return None
+    for key in ("avatar_url", "avatarUrl", "avatar"):
+        value = account.get(key)
+        if isinstance(value, str) and value.strip().lower().startswith(
+            ("http://", "https://")
+        ):
+            return value.strip()
     return None
 
 
@@ -561,6 +580,36 @@ class TraeAdapter:
             display_name=display_name,
             payload=auth_blob,
             detail=detail,
+            aliases=_storage_aliases(data),
+        )
+
+    def profile_current(self) -> ClientProfile | None:
+        """本机 storage.json 里的资料快照（昵称 / 头像），不碰凭据。
+
+        号池刷新用：客户端里改了昵称或换了头像，这里能跟上，不必重新导入。
+        未登录、文件被占用、信封解不开时一律返回 ``None`` —— 资料对账失败不该
+        影响余额和登录态的刷新，更不该把已经记下的名字清空。
+        """
+        storage = self._paths.storage_file
+        if not storage.is_file():
+            return None
+        try:
+            raw = storage.read_bytes()
+        except OSError:
+            return None
+        try:
+            external_id, _, _ = parse_identity(raw)
+        except AdapterError:
+            return None
+        try:
+            parsed = json.loads(raw.decode("utf-8", "replace").lstrip("\ufeff"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            parsed = {}
+        data = parsed if isinstance(parsed, dict) else {}
+        return ClientProfile(
+            external_id=external_id,
+            display_name=_cloudide_username(data) or "",
+            avatar_url=_cloudide_avatar(data) or "",
             aliases=_storage_aliases(data),
         )
 

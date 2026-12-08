@@ -6,9 +6,11 @@ import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from chaierww import __version__
@@ -142,6 +144,14 @@ def _account_payload(
         "note": account.note,
         "groupName": account.group_name,
         "avatarPath": account.avatar_path,
+        # 前端直接当 <img src> 用：有头像才给地址，没有就退回卡片上的首字母。
+        # 版本号挂 updatedAt：换了头像（资料刷新会写 updated_at）地址随之变化，
+        # 浏览器不会拿着旧图不放。
+        "avatarUrl": (
+            f"/api/accounts/{account.id}/avatar?v={account.updated_at}"
+            if account.avatar_path
+            else None
+        ),
         "source": account.source,
         "credentialState": account.credential_state.value,
         "credentialExpiresAt": credential_expires_at,
@@ -333,6 +343,17 @@ class AccountMergeRequest(BaseModel):
 
     scope: str
     accountIds: list[str] = Field(default_factory=list)
+
+
+class AccountRefreshRequest(BaseModel):
+    """号池一键刷新：余额 + 登录态 + 客户端资料（昵称 / 头像）。
+
+    空 ``accountIds`` = 整个号池。``profile`` 关掉时只刷余额与登录态 —— 客户端资料
+    只有本机当前登录的那个号对得上，批量刷新时它可能是多余的。
+    """
+
+    accountIds: list[str] = Field(default_factory=list)
+    profile: bool = True
 
 
 class SwitchRequest(BaseModel):
@@ -1643,6 +1664,67 @@ def merge_accounts(request: Request, body: AccountMergeRequest) -> dict[str, Any
         "trashed": [item.id for item in merged],
         "account": _account_payload(keeper),
     }
+
+
+@router.post(
+    "/accounts/refresh",
+    summary="一键刷新号池：余额 + 登录态 + 客户端资料（昵称 / 头像）",
+    tags=["账号"],
+)
+def refresh_accounts(request: Request, body: AccountRefreshRequest) -> dict[str, Any]:
+    """把「号池里显示的是不是现在还成立」这件事一次问清楚。
+
+    三个数据源各有各的时效：余额要问上游、登录态要探测、昵称头像只有本机客户端
+    知道。前端进号池时调这个接口，就不必分别打四个接口再自己拼时间戳。
+
+    返回里带 ``accounts``：刷新后的完整列表，前端直接整表替换，省掉一次
+    ``/accounts/merged`` 往返（也避免两次响应交错覆盖出新旧混搭的列表）。
+    """
+    try:
+        report = request.app.state.pool_refresh.refresh(
+            list(dict.fromkeys(body.accountIds)) or None, profile=body.profile
+        )
+        implemented = [scope.key for scope in all_scopes() if scope.implemented]
+        accounts = _service(request).list_merged(implemented)
+    except Exception as exc:  # noqa: BLE001
+        raise _handle(exc) from exc
+    return {"report": report, "accounts": _accounts_payload(request, accounts)}
+
+
+@router.get(
+    "/accounts/{account_id}/avatar",
+    summary="账号头像（本地缓存，平台没给头像时 404）",
+    tags=["账号"],
+)
+def account_avatar(request: Request, account_id: str) -> FileResponse:
+    """从本机头像缓存里读一张图。
+
+    头像由刷新流程从平台拉下来存在 ``$CHAIERWW_HOME/avatars``，这里只做读取：
+    界面用 ``avatarUrl`` 直接当 ``<img src>``，没头像时拿 404 并显示首字母。
+    """
+    repository = request.app.state.repository
+    try:
+        account = repository.get(account_id)
+    except AccountNotFound as exc:
+        raise HTTPException(status_code=404, detail="账号不存在") from exc
+    path = _avatar_file(request, account)
+    if path is None:
+        raise HTTPException(status_code=404, detail="这个账号还没有头像")
+    return FileResponse(
+        path,
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
+
+
+def _avatar_file(request: Request, account: Account) -> Path | None:
+    """把库里记的相对/绝对路径还原成实际文件，并确认文件还在。"""
+    raw = (account.avatar_path or "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        candidate = Path(request.app.state.home) / candidate
+    return candidate if candidate.is_file() else None
 
 
 @router.get("/accounts/credits", summary="查询各账号积分余额与到期时间", tags=["账号"])
