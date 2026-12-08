@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 
 import pytest
@@ -159,6 +160,42 @@ def test_verify_switch_accepts_fused_uid(adapter):
     )
     assert adapter.verify_switch(UID_A) is True
     assert adapter.verify_switch("0000000000000000") is False
+
+
+FUSION_AB = {
+    "businessUid": UID_B,
+    "oldUid": UID_A,
+    "newUid": UID_B,
+    "businessStatus": 0,
+}
+
+
+def test_import_exposes_aliases_for_fused_account(adapter):
+    """导入时把融合前后的新旧 uid 都交给号池，同一个号才不会在号池里变成两条。"""
+    adapter._paths.storage_file.write_bytes(
+        storage(UID_A, cloudide=_cloudide(UID_A, fusion=FUSION_AB))
+    )
+
+    imported = adapter.import_current()
+
+    assert imported.external_id == UID_B
+    assert imported.aliases == (UID_A, UID_B)
+
+
+def test_aliases_from_stored_credential(adapter):
+    """导出包里带的是旧 uid 时，从已落库凭据里也要解得出别名。"""
+    imported = adapter.import_json(
+        storage(UID_A, cloudide=_cloudide(UID_A, fusion=FUSION_AB))
+    )
+    credential = {
+        "format": "raw-file",
+        "encoding": "base64",
+        "data": base64.b64encode(imported.payload).decode("ascii"),
+    }
+
+    assert adapter.aliases_from_credential(credential) == (UID_A, UID_B)
+    # 扫码凭据没有信封，解不出别名就老实返回空。
+    assert adapter.aliases_from_credential({"format": "oauth-token", "uid": UID_A}) == ()
 
 
 def test_parse_identity_prefers_client_username():

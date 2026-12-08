@@ -544,6 +544,19 @@ class AccountRepository:
             )
 
     @_serialized
+    def move_activity_runs(self, from_account_id: str, to_account_id: str) -> int:
+        """把活动流水改挂到另一个账号上（合并重复条目时保住收益 / 成效历史）。
+
+        只改 ``account_id``：流水本身是历史事实，不重算、不去重、不改结论。
+        """
+        with transaction(self._conn):
+            cursor = self._conn.execute(
+                "UPDATE activity_runs SET account_id = ? WHERE account_id = ?",
+                (to_account_id, from_account_id),
+            )
+        return cursor.rowcount
+
+    @_serialized
     def activity_runs(self, since_day: str, limit: int = 500) -> list[dict[str, object]]:
         """按天读取活动执行流水（新的在前），供「最近执行」回看。"""
         rows = self._conn.execute(
@@ -871,6 +884,26 @@ class AccountRepository:
             (scope, external_id),
         ).fetchone()
         return Account.from_row(row) if row else None
+
+    @_serialized
+    def find_by_external_ids(
+        self, scope: str, external_ids: tuple[str, ...] | list[str]
+    ) -> list[Account]:
+        """按一批账号标识找存活的条目（导入时认亲 / 合并重复用）。
+
+        只取 ``deleted_at IS NULL``：回收站里的旧条目已经在「已删除」状态，
+        再合并一次既没必要，也会让调用方误以为刚删掉了一条。
+        """
+        if not external_ids:
+            return []
+        require_implemented(scope)
+        placeholders = ",".join("?" for _ in external_ids)
+        rows = self._conn.execute(
+            f"SELECT * FROM accounts WHERE scope = ? "
+            f"AND external_id IN ({placeholders}) AND deleted_at IS NULL",
+            (scope, *external_ids),
+        ).fetchall()
+        return [Account.from_row(row) for row in rows]
 
     @_serialized
     def list_accounts(

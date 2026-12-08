@@ -300,6 +300,7 @@ export interface AccountBundleImportResult {
   imported: number;
   created: number;
   restored: number;
+  merged: number;
   failed: number;
   errors: string[];
 }
@@ -2318,17 +2319,23 @@ export const api = {
     ),
 
   importAccount: (scope?: string) =>
-    request<{ created: boolean; restored: boolean; account: Account }>("/api/accounts/import", {
-      method: "POST",
-      body: JSON.stringify(scope ? { scope } : {}),
-    }),
+    request<{ created: boolean; restored: boolean; merged: number; account: Account }>(
+      "/api/accounts/import",
+      {
+        method: "POST",
+        body: JSON.stringify(scope ? { scope } : {}),
+      },
+    ),
 
   /** JSON 粘贴导入：内容自动识别平台，不需要选。 */
   importJsonAccount: (content: string) =>
-    request<{ created: boolean; restored: boolean; account: Account }>("/api/accounts/import-json", {
-      method: "POST",
-      body: JSON.stringify({ content }),
-    }),
+    request<{ created: boolean; restored: boolean; merged: number; account: Account }>(
+      "/api/accounts/import-json",
+      {
+        method: "POST",
+        body: JSON.stringify({ content }),
+      },
+    ),
 
   /** 导出选中账号（含登录凭据）。空选择后端会返回 400。 */
   exportAccounts: (accountIds: string[]) =>

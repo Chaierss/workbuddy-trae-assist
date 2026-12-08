@@ -197,6 +197,9 @@ class ImportedAccount:
     display_name: str
     payload: bytes
     detail: dict[str, str] = field(default_factory=dict)
+    #: 同一个账号在平台侧可能用过的其它标识（如 Trae 账号融合前后的新旧 uid）。
+    #: 导入时用它认亲：命中已有账号就合并，不让同一个号在号池里变成两条。
+    aliases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

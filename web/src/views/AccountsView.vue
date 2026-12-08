@@ -1537,6 +1537,7 @@ async function onImport(scope?: string): Promise<void> {
         (item): item is PromiseFulfilledResult<{
           created: boolean;
           restored: boolean;
+          merged: number;
           account: Account;
         }> => item.status === "fulfilled",
       )
@@ -1547,10 +1548,14 @@ async function onImport(scope?: string): Promise<void> {
     }
     const created = results.some((item) => item.created);
     const restored = results.some((item) => item.restored);
+    const merged = results.reduce((sum, item) => sum + (item.merged ?? 0), 0);
     if (failure) {
       // 多平台一起入池时，个别平台可能没登录/文件被锁；不能只报成功，把原因带上。
       const reason = (failure.reason as Error)?.message || String(failure.reason);
       pushToast(t("accounts.importPartial", { imported: results.length, reason }));
+    } else if (merged > 0) {
+      // 平台换了 uid 时同一个号会被当成新号导入，后端按别名把旧条目并进回收站。
+      toastSuccess(t("accounts.importedMerged", { count: merged }));
     } else {
       toastSuccess(
         created
@@ -1600,12 +1605,24 @@ async function onJsonImport(): Promise<void> {
       } else {
         toastSuccess(t("accounts.importBundleDone", { imported: result.imported }));
       }
+      if (result.merged > 0) {
+        // 导出包里带的是融合前的旧 uid 时，后端会把旧条目并进回收站。
+        pushToast(t("accounts.importedMerged", { count: result.merged }));
+      }
       await refreshAll();
       track("account_imported", { method: "bundle" });
       return;
     }
     const result = await api.importJsonAccount(content);
-    toastSuccess(result.created ? t("accounts.importedNew") : result.restored ? t("accounts.importedRestored") : t("accounts.importedUpdated"));
+    toastSuccess(
+      result.merged > 0
+        ? t("accounts.importedMerged", { count: result.merged })
+        : result.created
+          ? t("accounts.importedNew")
+          : result.restored
+            ? t("accounts.importedRestored")
+            : t("accounts.importedUpdated"),
+    );
     jsonDialog.open = false;
     track("account_imported", { method: "json" });
     await refreshAll();

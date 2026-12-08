@@ -105,6 +105,7 @@ export const accountsZh = {
   "accounts.importedNew": "已导入新账号",
   "accounts.importedRestored": "已恢复并更新账号",
   "accounts.importedUpdated": "账号已更新",
+  "accounts.importedMerged": "已导入账号，并合并 {count} 条同号重复条目（可在回收站找回）",
   "accounts.importPartial": "已导入 {imported} 个账号，其余平台失败：{reason}",
   "accounts.delete.title": "删除账号",
   "accounts.delete.message":
@@ -578,6 +579,7 @@ export const accountsEn = {
   "accounts.importedNew": "New account imported",
   "accounts.importedRestored": "Account restored and updated",
   "accounts.importedUpdated": "Account updated",
+  "accounts.importedMerged": "Account imported; merged {count} duplicate entr(ies) of the same account (restorable from the trash)",
   "accounts.importPartial": "Imported {imported} account(s); other platforms failed: {reason}",
   "accounts.delete.title": "Delete account",
   "accounts.delete.message":

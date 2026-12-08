@@ -316,6 +316,15 @@ def _cloudide_user_id(data: dict) -> str | None:
     return _cloudide_business_uid(info)
 
 
+def _storage_aliases(data: dict) -> tuple[str, ...]:
+    """这次导入涉及的全部账号标识（账号融合前后的新旧 uid）。
+
+    交给号池做认亲用：同一个号融合后 ``userId`` 变了，只按一个 ID 去重会多出一条。
+    """
+    info = _cloudide_payload(data)
+    return tuple(sorted(_cloudide_uid_aliases(info))) if info else ()
+
+
 def _device_id_from(data: dict) -> str | None:
     """从 ``iCubeAuthInfo://icube-dc:<deviceId>`` key 名解析设备 ID。"""
     for key in data:
@@ -552,6 +561,7 @@ class TraeAdapter:
             display_name=display_name,
             payload=auth_blob,
             detail=detail,
+            aliases=_storage_aliases(data),
         )
 
     def import_json(self, raw: bytes) -> ImportedAccount:
@@ -583,9 +593,27 @@ class TraeAdapter:
             display_name=display_name,
             payload=auth_blob,
             detail=detail,
+            aliases=_storage_aliases(data),
         )
 
     # ---------- 切号前回写最新凭据 ----------
+
+    def aliases_from_credential(self, credential: dict) -> tuple[str, ...]:
+        """从已落库的凭据里解出这个号可能用过的全部标识（导入导出包时认亲用）。
+
+        凭据是 ``raw-file``（iCubeAuthInfo* 原文的 base64），只有解出 cloudide 信封
+        才能知道账号融合前后的新旧 uid；信封解不开就当作没有别名，不猜。
+        """
+        if credential.get("format") != "raw-file":
+            return ()
+        raw = credential.get("data")
+        if not isinstance(raw, str):
+            return ()
+        try:
+            data = json.loads(base64.b64decode(raw).decode("utf-8", "replace"))
+        except (ValueError, json.JSONDecodeError):
+            return ()
+        return _storage_aliases(data) if isinstance(data, dict) else ()
 
     def sync_oauth_credential(
         self, expected_external_id: str, current: dict

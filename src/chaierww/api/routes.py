@@ -1003,12 +1003,17 @@ def import_account(request: Request, body: ImportRequest) -> dict[str, Any]:
             source="local_import",
             expires_at=_detail_expiry(imported.detail),
         )
+        # 平台换了 uid 时同一个号会被当成新号，这里按别名把旧条目并掉。
+        merged = _service(request).merge_alias_duplicates(
+            scope, result.account.external_id, imported.aliases
+        )
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
 
     return {
         "created": result.created,
         "restored": result.restored,
+        "merged": len(merged),
         "account": _account_payload(result.account),
     }
 
@@ -1063,6 +1068,10 @@ def import_json(request: Request, body: JsonImportRequest) -> dict[str, Any]:
                 source="json_import",
                 expires_at=_detail_expiry(imported.detail),
             )
+            # 平台换了 uid 时同一个号会被当成新号，这里按别名把旧条目并掉。
+            merged = _service(request).merge_alias_duplicates(
+                key, result.account.external_id, imported.aliases
+            )
             break
         else:
             raise ValueError(
@@ -1074,6 +1083,7 @@ def import_json(request: Request, body: JsonImportRequest) -> dict[str, Any]:
     return {
         "created": result.created,
         "restored": result.restored,
+        "merged": len(merged),
         "account": _account_payload(result.account),
     }
 
@@ -1492,7 +1502,9 @@ def import_account_bundle(request: Request, body: AccountBundleRequest) -> dict[
         raise HTTPException(status_code=400, detail="账号文件里没有可导入的账号")
 
     repository = request.app.state.repository
-    imported = created = restored = 0
+    service = _service(request)
+    adapters = request.app.state.adapters
+    imported = created = restored = merged = 0
     errors: list[str] = []
     for index, item in enumerate(items, start=1):
         try:
@@ -1517,6 +1529,14 @@ def import_account_bundle(request: Request, body: AccountBundleRequest) -> dict[
             note = str(item.get("note") or "").strip()
             if note and note != result.account.note:
                 repository.update_note(result.account.id, note)
+            # 导出包里可能是账号融合前的旧 uid，凭据里解得出别名就顺手并掉。
+            resolve_aliases = getattr(adapters.get(scope), "aliases_from_credential", None)
+            aliases = resolve_aliases(credential) if resolve_aliases is not None else ()
+            merged += len(
+                service.merge_alias_duplicates(
+                    scope, result.account.external_id, aliases
+                )
+            )
             imported += 1
             created += int(result.created)
             restored += int(result.restored)
@@ -1530,6 +1550,7 @@ def import_account_bundle(request: Request, body: AccountBundleRequest) -> dict[
         "imported": imported,
         "created": created,
         "restored": restored,
+        "merged": merged,
         "failed": len(errors),
         "errors": errors,
     }
@@ -2187,10 +2208,43 @@ def delete_account(request: Request, account_id: str) -> dict[str, Any]:
 @router.post("/accounts/{account_id}/restore", summary="从回收站恢复账号", tags=["账号"])
 def restore_account(request: Request, account_id: str) -> dict[str, Any]:
     try:
+        trashed = request.app.state.repository.get(account_id)
+        keeper = _merged_into(request, trashed) if trashed.is_deleted else None
+        if keeper is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"这个账号已经合并到「{keeper.display_name}」"
+                    "（同一账号换了标识），直接在号池里切换它即可"
+                ),
+            )
         account = _service(request).restore(account_id)
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
     return _account_payload(account)
+
+
+def _merged_into(request: Request, account: Account) -> Account | None:
+    """回收站里这条是不是已被同一个号的新标识取代。
+
+    账号融合后号池只保留新 uid 的条目，旧条目并进回收站；若从这里单独恢复，
+    同一个号立刻又变回两条。用存活条目凭据里的别名反查，命中就指向保留的那条。
+    """
+    adapter = request.app.state.adapters.get(account.scope)
+    resolve = getattr(adapter, "aliases_from_credential", None)
+    if resolve is None:
+        return None
+    repository = request.app.state.repository
+    for row in repository.list_accounts(account.scope):
+        if row.external_id == account.external_id:
+            continue
+        try:
+            aliases = resolve(repository.current_credential(row.id))
+        except Exception:  # noqa: BLE001 - 单条凭据解不开只跳过它，不阻断恢复
+            continue
+        if account.external_id in aliases:
+            return row
+    return None
 
 
 @router.delete(

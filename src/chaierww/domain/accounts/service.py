@@ -82,6 +82,52 @@ class AccountService:
     def by_id(self, account_id: str) -> Account:
         return self._repo.get(account_id)
 
+    def merge_alias_duplicates(
+        self, scope: str, external_id: str, aliases: tuple[str, ...]
+    ) -> list[Account]:
+        """导入时把同一个号的旧条目收进回收站（自动认亲，可找回）。
+
+        账号融合后平台会换一个 uid（Trae 的 ``uidFusionInfo``），去重键
+        ``(scope, external_id)`` 拦不住，号池里就会多出一条「同一个号、两个名字」。
+        这里用适配器给出的别名集合找出旧条目软删除：显示名与凭据以本次导入为准，
+        旧条目上非空的备注 / 分组让给保留的那条，活动流水也改挂过去，
+        避免合并把用户标注和收益记录一起弄丢。
+        """
+        others = tuple(
+            alias for alias in dict.fromkeys(aliases) if alias and alias != external_id
+        )
+        if not others:
+            return []
+        duplicates = self._repo.find_by_external_ids(scope, others)
+        if not duplicates:
+            return []
+
+        survivor = self._repo.get_by_external(scope, external_id)
+        latest_used = survivor.last_used_at if survivor is not None else None
+        for account in duplicates:
+            self._repo.soft_delete(account.id)
+            if survivor is not None:
+                # 活动流水跟着号走：否则收益 / 成效历史会留在回收站条目上一起消失。
+                self._repo.move_activity_runs(account.id, survivor.id)
+            if account.last_used_at and (
+                latest_used is None or account.last_used_at > latest_used
+            ):
+                latest_used = account.last_used_at
+            if survivor is None:
+                continue
+            if not survivor.note and account.note:
+                survivor = self._repo.update_note(survivor.id, account.note)
+            if not survivor.group_name and account.group_name:
+                survivor = self._repo.update_group(survivor.id, account.group_name)
+        # 同一个号的使用记录也跟着并过来：否则刚用过的号会被轮转当成「没用过」再切一次。
+        if (
+            survivor is not None
+            and latest_used
+            and latest_used != survivor.last_used_at
+        ):
+            self._repo.touch_last_used(survivor.id, latest_used)
+        return duplicates
+
     def summary(self, scope: str) -> ScopeSummary:
         counts = self._repo.count_by_state(scope)
         return ScopeSummary(
