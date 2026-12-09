@@ -3,16 +3,15 @@
  *
  * 职责：
  *  1. 启动/关闭内嵌的 FastAPI 后端（PyInstaller 打包的独立可执行文件）
- *  2. 创建主窗口并加载 http://127.0.0.1:57910（后端托管的 SPA）
- *  3. 单实例锁、托盘、退出时回收后端进程
+ *  2. 用自定义协议 `app://chaierww` 加载打进 asar 的前端，只把 `/api/*` 反代给后端
+ *  3. 单实例锁、退出时回收后端进程；关窗即退出（没有托盘常驻）
  *  4. 通过 electron-updater 检测更新，并把更新状态同步给渲染进程
  *
  * 平台差异集中在这里处理：
  *  - 后端可执行文件名（Windows 带 .exe）
- *  - 托盘图标（Windows 多尺寸 ico / macOS 模板图 / Linux png）
- *  - macOS 关窗不退出、Dock 点击唤起
+ *  - macOS Dock 点击唤起
  */
-const { app, BrowserWindow, Menu, Tray, shell, dialog, ipcMain, globalShortcut, nativeImage, nativeTheme, session, Notification, screen } = require('electron');
+const { app, BrowserWindow, Menu, shell, dialog, globalShortcut, ipcMain, Notification, protocol, screen, session } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const { spawn, spawnSync } = require('child_process');
 const crypto = require('crypto');
@@ -21,9 +20,19 @@ const fs = require('fs');
 const os = require('os');
 const net = require('net');
 
+// 注意：Electron 也导出一个 `net`（走 Chromium 网络栈，反代要用它），
+// 和 Node 的 `net`（探活端口）同名；这里单独起别名，避免用错。
+const electronNet = require('electron').net;
+
 const BACKEND_HOST = '127.0.0.1';
 const BACKEND_PORT = 57910;
-const APP_URL = `http://${BACKEND_HOST}:${BACKEND_PORT}/`;
+//: 桌面界面自己的协议。前端产物打进 app.asar，只有本窗口能渲染它 ——
+//: 安装目录里没有可被浏览器直接打开的 `webui` 目录，后端也不再托管 SPA。
+const APP_SCHEME = 'app';
+const APP_HOST = 'chaierww';
+const APP_URL = `${APP_SCHEME}://${APP_HOST}/index.html`;
+//: 需要转给后端处理的路径前缀；其余一律按静态文件读。
+const API_PREFIX = '/api/';
 //: 桌面端一次性密钥 Header：后端见到同名环境变量后，只放行带这个头的请求。
 const DESKTOP_HEADER = 'X-Chaierww-Desktop';
 /** 帮助 → 关于 里「打开个人主站」的目标；换域名只改这里。 */
@@ -31,6 +40,22 @@ const PERSONAL_SITE = 'https://www.chaierss.fun/';
 
 const IS_WIN = process.platform === 'win32';
 const IS_MAC = process.platform === 'darwin';
+
+// 自定义协议必须在 app ready 之前登记权限。standard + secure 让它拥有正常的
+// origin（相对路径、fetch、ES module、localStorage 才按网页的规则工作）；
+// stream 让大一点的前端 chunk 不被整体读进内存。
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: APP_SCHEME,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+      corsEnabled: true,
+    },
+  },
+]);
 
 // ---------------------------------------------------------------------------
 // 自绘标题栏
@@ -60,7 +85,7 @@ app.commandLine.appendSwitch('no-sandbox');
 app.commandLine.appendSwitch('in-process-gpu');
 app.disableHardwareAcceleration();
 
-// Windows 上不设 AppUserModelID 的话，任务栏会把窗口和托盘图标认成两个不同程序，
+// Windows 上不设 AppUserModelID 的话，任务栏会把窗口认成另一个程序，
 // 通知也挂不到应用上。
 if (IS_WIN) app.setAppUserModelId('com.chaierss.chaierww');
 
@@ -109,7 +134,7 @@ app.on('child-process-gone', (_event, details) => {
 
 // 后端是否由本进程拉起（用于退出时决定要不要一并回收）。
 let backendProcess = null;
-/** 每次启动生成的桌面访问密钥；开发模式默认空，避免挡住 Vite/浏览器调试。 */
+/** 每次启动生成的桌面访问密钥：后端只认带它的请求，浏览器打不开这个界面。 */
 let desktopToken = '';
 /** 自动重启预算：10 分钟内最多 3 次，避免后端持续崩溃时无限拉起。 */
 const RESTART_WINDOW_MS = 10 * 60 * 1000;
@@ -117,16 +142,12 @@ const RESTART_LIMIT = 3;
 let restartAt = [];
 let mainWindow = null;
 let webLoginWindow = null;
-let tray = null;
-/** 托盘「切换账号」子菜单的数据源：只存 id / name / platform / needsAttention。 */
-let trayAccounts = [];
-let trayCurrentId = '';
-/** 需处理凭据的账号数：tooltip 与菜单都要在窗口不可见时也能看到。 */
-let trayAttention = 0;
+/** 全局切号快捷键的账号顺序：最近使用的 8 个号 id，由渲染层同步。 */
+let switchAccounts = [];
 /**
  * 已注册成功的全局快捷键：accountId -> accelerator。
- * 只记录真正注册成功的键位 —— 被系统占用或 Wayland 不允许时，
- * 菜单里不显示提示，避免给出一个按了没反应的键位。
+ * 只记录真正注册成功的键位 —— 被系统占用或 Wayland 不允许时当作没有，
+ * 避免给出一个按了没反应的键位。
  */
 const switchShortcuts = new Map();
 /** 凭据提醒节流：每号每天最多一次系统通知（id -> YYYY-MM-DD）。 */
@@ -165,14 +186,20 @@ function backendExecutable() {
   return null;
 }
 
-function webuiDir() {
+/**
+ * 前端产物目录。
+ *
+ * 打包后是 asar 里的 `webui/`：安装目录里没有独立的前端目录，也没有任何
+ * HTTP 服务把界面交给浏览器 —— 只有本窗口的 `app://` 协议能读到它。
+ * 开发模式指向仓库的 `web/dist`。
+ */
+function frontendDir() {
   if (app.isPackaged) {
-    const packaged = path.join(process.resourcesPath, 'webui');
-    // 从 node_modules 里的 electron 二进制直接跑源码时，isPackaged 也可能为
-    // true；此时 resources/webui 并不存在，回落到仓库产物，避免只起 API。
+    const packaged = path.join(__dirname, 'webui');
+    // 从 node_modules 里的 electron 二进制直接跑源码时 isPackaged 也可能为
+    // true，但那时候 asar 里没有 webui；回落到仓库产物，避免只剩一个空窗口。
     if (fs.existsSync(path.join(packaged, 'index.html'))) return packaged;
   }
-  // 开发模式：指向仓库的 web/dist
   return path.join(__dirname, '..', 'web', 'dist');
 }
 
@@ -222,47 +249,132 @@ function devPython() {
 /**
  * 桌面端独占密钥。
  *
- * 打包后强制开启：后端只接受带 `X-Chaierww-Desktop` 的请求，本机浏览器
- * 直接打开 57910 会 403，不能再顺手套用网页版。开发模式默认关闭，方便
- * `npm run dev` + 浏览器调试；需要验证时用 `CHAIERWW_DESKTOP_ONLY=1`。
+ * 后端只接受带 `X-Chaierww-Desktop` 的请求，本机浏览器直接打开 57910
+ * 一律 403。开发模式同样开启：看网页版请单独 `python -m chaierww.main`
+ * 起一个没有桌面密钥的后端，或用 `npm run dev` 的 Vite（57911）。
  */
 function desktopAccessToken() {
-  if (desktopToken) return desktopToken;
-  const forced = process.env.CHAIERWW_DESKTOP_ONLY === '1';
-  if (!app.isPackaged && !forced) return '';
-  desktopToken = crypto.randomBytes(32).toString('hex');
+  if (!desktopToken) desktopToken = crypto.randomBytes(32).toString('hex');
   return desktopToken;
 }
 
-/** 给所有发往本地后端的请求注入桌面 Header；浏览器无法设置这个头。 */
-function installDesktopRequestHeader() {
-  if (!desktopToken) return;
-  session.defaultSession.webRequest.onBeforeSendHeaders(
-    { urls: [`http://${BACKEND_HOST}:${BACKEND_PORT}/*`] },
-    (details, callback) => {
-      details.requestHeaders[DESKTOP_HEADER] = desktopToken;
-      callback({ requestHeaders: details.requestHeaders });
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.map': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+function readFrontendFile(file) {
+  const body = fs.readFileSync(file);
+  const ext = path.extname(file).toLowerCase();
+  return new Response(body, {
+    headers: {
+      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+      // 前端是随包发的：升级后文件名带内容哈希，入口页不能留着旧缓存。
+      'Cache-Control': 'no-cache',
+    },
+  });
+}
+
+/** `app://chaierww/xxx` → 前端产物；找不到就回落到入口页（交给前端路由）。 */
+function serveFrontend(root, pathname) {
+  let rel = '';
+  try {
+    rel = decodeURIComponent(pathname).replace(/^\/+/, '');
+  } catch {
+    // 非法百分号编码：直接当入口页处理，不把它拼进路径。
+  }
+  if (rel) {
+    const target = path.resolve(root, rel);
+    // 只允许读产物目录内的文件：`..%2F..%2F` 之类的越界一律回落到入口页。
+    if (
+      target.startsWith(root + path.sep) &&
+      fs.existsSync(target) &&
+      fs.statSync(target).isFile()
+    ) {
+      return readFrontendFile(target);
     }
-  );
+  }
+  return readFrontendFile(path.join(root, 'index.html'));
+}
+
+/**
+ * 把 `/api/*` 转给后端。
+ *
+ * 渲染进程既不知道后端地址，也不持有桌面密钥：Header 在这里补上，浏览器
+ * 带来的 Origin 直接丢掉 —— 后端看到的就是一次「本机、已认证」的调用，
+ * 不需要为 `app://` 这个 origin 单独开口子。
+ */
+async function proxyToBackend(request, url) {
+  const target = `http://${BACKEND_HOST}:${BACKEND_PORT}${url.pathname}${url.search}`;
+  const headers = new Headers(request.headers);
+  headers.delete('origin');
+  headers.delete('host');
+  if (desktopToken) headers.set(DESKTOP_HEADER, desktopToken);
+  const init = { method: request.method, headers };
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    init.body = await request.arrayBuffer();
+  }
+  const upstream = await electronNet.fetch(target, init);
+  // 压缩与长度由 Chromium 在本地解开，转发时不能原样带上，否则前端会拿到
+  // 「声明 gzip、内容却是明文」的响应。
+  const outHeaders = new Headers(upstream.headers);
+  outHeaders.delete('content-encoding');
+  outHeaders.delete('content-length');
+  outHeaders.delete('transfer-encoding');
+  // 204 / 304 禁止带 body（Response 构造器会直接抛错），而前端有不少
+  // 「成功即返回 204」的写接口。
+  const status = upstream.status;
+  const emptyBody = status === 204 || status === 205 || status === 304;
+  return new Response(emptyBody ? null : await upstream.arrayBuffer(), {
+    status,
+    statusText: upstream.statusText,
+    headers: outHeaders,
+  });
+}
+
+/**
+ * 接管 `app://chaierww/*`：静态资源读 asar 里的前端产物，`/api/*` 反代给后端。
+ *
+ * 这样界面和接口同源（相对路径 `/api/...` 照旧可用），浏览器却无法通过
+ * 127.0.0.1:57910 拿到同一份界面 —— 那条路上只有 API，且要桌面密钥。
+ */
+function installFrontendProtocol() {
+  const root = path.resolve(frontendDir());
+  protocol.handle(APP_SCHEME, (request) => {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith(API_PREFIX)) return proxyToBackend(request, url);
+    return serveFrontend(root, url.pathname);
+  });
 }
 
 function startBackend() {
-  const webui = webuiDir();
   const env = {
     ...process.env,
-    CHAIERWW_WEBUI: webui,
     // 后端会盯着这个 PID：主进程一旦没了（被安装程序强杀、崩溃），
     // 后端自己退出，否则它会一直占着 57910 和安装目录里的 exe，
     // 导致重装时提示「chaierww 无法关闭」。
     CHAIERWW_PARENT_PID: String(process.pid),
-  };
-
-  const token = desktopAccessToken();
-  if (token) {
-    env.CHAIERWW_DESKTOP_TOKEN = token;
+    // 桌面端不再让后端托管 SPA：界面只经 `app://` 由本进程提供。
+    CHAIERWW_WEBUI: '',
+    CHAIERWW_DESKTOP_TOKEN: desktopAccessToken(),
     // 桌面端的安全边界不跟随外部环境的调试开关。
-    env.CHAIERWW_API_GUARD = '1';
-  }
+    CHAIERWW_API_GUARD: '1',
+  };
 
   const exe = backendExecutable();
   const docs = docsDir();
@@ -283,6 +395,14 @@ function startBackend() {
       detached: !IS_WIN,
     });
   }
+
+  backendProcess.on('exit', (code) => {
+    backendProcess = null;
+    if (quitting || code === 0) return;
+    void handleBackendCrash(code);
+  });
+}
+
 /**
  * 读取后端启动失败时写下的 startup-error.json。
  * 读完即删：它是「这一次启动」的现场，不该在下一次启动时继续误导用户。
@@ -300,13 +420,6 @@ function consumeStartupError() {
     /* 不存在或不可读：保持原来的通用提示 */
   }
   return '';
-}
-
-backendProcess.on('exit', (code) => {
-    backendProcess = null;
-    if (quitting || code === 0) return;
-    void handleBackendCrash(code);
-  });
 }
 
 /**
@@ -561,208 +674,19 @@ function createWindow() {
     return { action: 'deny' };
   });
 
-  mainWindow.on('close', (event) => {
-    if (!quitting) {
-      // 关闭窗口 = 最小化到托盘，而非退出（保持后端常驻）。
-      event.preventDefault();
-      mainWindow.hide();
-    }
+  // 关闭窗口 = 退出应用（连带回收后端）。没有托盘常驻，也就没有「关掉了
+  // 其实还在跑」这种状态：任务栏里看到的窗口就是全部。
+  mainWindow.on('close', () => {
+    quitting = true;
   });
 
-  // 下载完成时窗口可能在托盘里，这时只记了 pendingPrompt（见 notifyDownloaded）。
-  // 用户自己点开窗口也要能立刻看到弹窗，否则「已下载」只能靠 tray tooltip 猜。
+  // 下载完成时窗口可能最小化了，这时只记了 pendingPrompt（见 notifyDownloaded）。
+  // 用户自己还原窗口也要能立刻看到弹窗，否则「已下载」只能靠系统通知猜。
   mainWindow.on('show', flushPendingPrompt);
 
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
-}
-
-// ---------------------------------------------------------------------------
-// 托盘
-// ---------------------------------------------------------------------------
-/**
- * 托盘图标 = logo 本身（跟应用图标、任务栏图标、网页 favicon 同一份源图缩出来的）。
- *
- * 两个平台差异：
- *
- *  - **macOS 用模板图**：`trayTemplate.png` 只有黑字形 + alpha，系统按菜单栏
- *    明暗自动反色，不需要我们挑颜色。
- *  - **Windows / Linux 得自己挑**：logo 是纯黑字形，深色任务栏上就是看不见的
- *    黑影，所以出两套图，按 `nativeTheme.shouldUseDarkColors` 选——浅色任务栏
- *    黑字形（tray-light），深色任务栏白字形（tray-dark）。系统主题变了要换图，
- *    见 createTray 里的 nativeTheme 监听。
- *
- * 文件都在 `assets/` 而不是 `build/`：`build/` 是 electron-builder 的
- * buildResources 目录，会被排除在 app.asar 之外——放那里会出现
- * 「开发时看得见、装完就没了」。缺文件一律回退到下一候选，绝不因为图标缺失崩掉。
- */
-function trayIcon() {
-  let candidates;
-  if (IS_MAC) {
-    candidates = ['trayTemplate.png', 'tray-light.png'];
-  } else if (nativeTheme.shouldUseDarkColors) {
-    candidates = ['tray-dark.ico', 'tray-dark.png', 'tray-light.ico', 'tray-light.png'];
-  } else {
-    candidates = ['tray-light.ico', 'tray-light.png', 'tray-dark.ico', 'tray-dark.png'];
-  }
-
-  for (const name of candidates) {
-    const file = path.join(__dirname, 'assets', name);
-    if (!fs.existsSync(file)) continue;
-    const image = nativeImage.createFromPath(file);
-    if (image.isEmpty()) continue;
-    if (IS_MAC && name.startsWith('trayTemplate')) image.setTemplateImage(true);
-    return image;
-  }
-  return nativeImage.createEmpty();
-}
-
-function createTray() {
-  tray = new Tray(trayIcon());
-  refreshTrayStatus();
-  // Windows / Linux：左键切换窗口显示；macOS 左键弹出菜单是系统习惯，交给 setContextMenu。
-  if (!IS_MAC) {
-    tray.on('click', () => {
-      if (!mainWindow) return;
-      // 有待处理更新且窗口藏着时，左键的意图基本就是「看看怎么了」。
-      if (hasPendingUpdate() && !mainWindow.isVisible()) {
-        showWindow();
-        // 「下载完成」的提示由窗口 show 事件里的 flushPendingPrompt 补发，别重复发。
-        if (!pendingPrompt) sendPrompt(updateState.status);
-        return;
-      }
-      if (mainWindow.isVisible()) mainWindow.hide();
-      else mainWindow.show();
-    });
-  }
-  // 系统切深浅色时换图，否则切到深色主题后托盘会变成一块看不见的黑影。
-  nativeTheme.on('updated', () => {
-    if (tray && !tray.isDestroyed()) tray.setImage(trayIcon());
-  });
-}
-
-/**
- * 账号快捷键提示：Windows / Linux 用 Ctrl+Alt+N，macOS 用 ⌘⌥N。
- * 只在注册成功后显示（见 switchShortcuts）。
- */
-function shortcutHint(index) {
-  return IS_MAC ? `⌘⌥${index + 1}` : `Ctrl+Alt+${index + 1}`;
-}
-
-/**
- * 注册 / 刷新 Ctrl+Alt+1..8 全局快捷键。
- *
- * 和托盘菜单共用同一份 `trayAccounts` 与同一条 `tray:switch-account` 通道：
- * 快捷键只是「窗口藏着时也能点到托盘菜单」，不另开一条切换路径。
- * 注册失败（系统占用、Wayland 限制）就跳过，不影响其他号。
- */
-function refreshSwitchShortcuts() {
-  for (const accelerator of switchShortcuts.values()) {
-    globalShortcut.unregister(accelerator);
-  }
-  switchShortcuts.clear();
-  if (!app.isReady()) return;
-  trayAccounts.forEach((account, index) => {
-    const accelerator = `CommandOrControl+Alt+${index + 1}`;
-    try {
-      const registered = globalShortcut.register(accelerator, () => {
-        showWindow();
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('tray:switch-account', account.id);
-        }
-      });
-      if (registered) switchShortcuts.set(account.id, accelerator);
-    } catch {
-      // Wayland 等环境可能直接抛错：当作没有这个快捷键。
-    }
-  });
-}
-
-/**
- * 托盘右键菜单。
- *
- * 平时只有「打开」「切换账号」和「退出」—— 更新是一年点不了几次的事，不该常驻占一格。
- * 只有真的有待处理更新（有新版本 / 已下载待重启）时才临时插一行，
- * 点它就唤回窗口并弹更新弹窗。
- */
-function refreshTrayMenu() {
-  if (!tray) return;
-  const items = [{ label: '打开 chaierww', click: () => showWindow() }];
-  if (trayAttention > 0) {
-    items.push({
-      label: `处理凭据问题（${trayAttention}）`,
-      click: () => {
-        showWindow();
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('tray:focus-credential-health');
-        }
-      },
-    });
-  }
-  // 有号才渲染子菜单：没有账号时不给一个点开全是空的入口。
-  if (trayAccounts.length) {
-    items.push({
-      label: '切换账号',
-      submenu: [
-        ...trayAccounts.map((account, index) => {
-          const hint = switchShortcuts.has(account.id) ? `（${shortcutHint(index)}）` : '';
-          return {
-            label: `${account.needsAttention ? `${account.name}（需处理）` : account.name}${hint}`,
-            type: 'radio',
-            checked: account.id === trayCurrentId,
-            click: () => {
-              showWindow();
-              if (mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('tray:switch-account', account.id);
-              }
-            },
-          };
-        }),
-        { type: 'separator' },
-        { label: '打开号池', click: () => showWindow() },
-      ],
-    });
-  }
-  if (hasPendingUpdate()) {
-    const label =
-      updateState.status === 'downloaded'
-        ? `重启以安装 ${updateState.version}`
-        : `查看更新 ${updateState.version}`;
-    items.push({
-      label,
-      click: () => {
-        showWindow();
-        // 同上：下载完成的提示走 flushPendingPrompt，避免弹两次。
-        if (!pendingPrompt) sendPrompt(updateState.status);
-      },
-    });
-  }
-  items.push({ type: 'separator' });
-  items.push({ label: '退出', click: () => { quitting = true; app.quit(); } });
-  tray.setContextMenu(Menu.buildFromTemplate(items));
-}
-
-/**
- * 托盘提示：平时就是应用名，有更新时带上状态。
- *
- * 这是窗口躲在托盘里时**唯一**能让用户察觉「有新版本 / 正在下载」的通道 ——
- * 窗口不可见时任务栏 overlay 图标和 flashFrame 都不存在，系统通知又会被
- * 专注助手吞掉，所以不指望那些。
- */
-function refreshTrayStatus() {
-  if (!tray || tray.isDestroyed()) return;
-  let text = 'chaierww';
-  if (updateState.status === 'available' && !isSkipped(updateState.version)) {
-    text = `chaierww · 新版 ${updateState.version} 可下载`;
-  } else if (updateState.status === 'downloading') {
-    text = `chaierww · 正在下载 ${updateState.percent}%`;
-  } else if (updateState.status === 'downloaded') {
-    text = `chaierww · ${updateState.version} 已下载，重启生效`;
-  }
-  if (trayAttention > 0) text += ` · ${trayAttention} 个号需处理`;
-  tray.setToolTip(text);
-  refreshTrayMenu();
 }
 
 function showWindow() {
@@ -776,6 +700,38 @@ function showWindow() {
 }
 
 // ---------------------------------------------------------------------------
+// 全局切号快捷键
+// ---------------------------------------------------------------------------
+/**
+ * 注册 / 刷新 Ctrl+Alt+1..8（macOS 为 ⌘⌥1..8）。
+ *
+ * 窗口最小化时也能直接切号：按下后唤回窗口，把号 id 交给渲染层，由它走
+ * 和页面完全相同的预检流程 —— 快捷键不是另一条切换路径。
+ * 注册失败（被其他程序占用、Wayland 不允许）就跳过这个键位，不影响其他号。
+ */
+function refreshSwitchShortcuts() {
+  for (const accelerator of switchShortcuts.values()) {
+    globalShortcut.unregister(accelerator);
+  }
+  switchShortcuts.clear();
+  if (!app.isReady()) return;
+  switchAccounts.forEach((accountId, index) => {
+    const accelerator = `CommandOrControl+Alt+${index + 1}`;
+    try {
+      const registered = globalShortcut.register(accelerator, () => {
+        showWindow();
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('accounts:switch', accountId);
+        }
+      });
+      if (registered) switchShortcuts.set(accountId, accelerator);
+    } catch {
+      // Wayland 等环境可能直接抛错：当作没有这个快捷键。
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
 // 升级后清一次 HTTP 缓存
 // ---------------------------------------------------------------------------
 /**
@@ -783,8 +739,8 @@ function showWindow() {
  * `assets/index-*.js` 一起留在磁盘缓存里：装完新版，左上角版本号变了，
  * 界面却还是上一版（真踩过，0.4.2 的客户端画的是 0.4.0 的号池页）。
  *
- * 后端已经给入口页加了 `no-store`，这里再兜一层：版本号变化时清掉整份 HTTP
- * 缓存，让**已经存在**的旧缓存也一起失效。只清缓存，不动 localStorage、
+ * `app://` 协议已经给入口页带了 `no-cache`，这里再兜一层：版本号变化时清掉
+ * 整份 HTTP 缓存，让**已经存在**的旧缓存也一起失效。只清缓存，不动 localStorage、
  * 登录态与账号数据。
  */
 async function clearCacheOnUpgrade() {
@@ -952,7 +908,6 @@ function setUpdateState(patch) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('update:state', updateState);
   }
-  refreshTrayStatus();
 }
 
 /**
@@ -1004,7 +959,7 @@ function releaseNotesText(info) {
 /**
  * 有没有「等着用户处理」的更新。
  *
- * 被跳过的版本不算：用户已经明确表示不想看到它，托盘不该继续亮着。
+ * 被跳过的版本不算：用户已经明确表示不想看到它，提示不该再冒出来。
  */
 function hasPendingUpdate() {
   if (updateState.status === 'downloaded') return true;
@@ -1021,8 +976,8 @@ function sendPrompt(kind) {
 /**
  * 「有新版本了」要不要打扰用户。
  *
- * 规则：窗口在屏幕上（且没最小化）才发弹窗事件；在托盘里就只更新 tooltip 和菜单，
- * 等用户自己点开。自动检查可能撞上开会、演示、全屏视频，任何时候抢焦点都是负收益。
+ * 规则：窗口在屏幕上（且没最小化）才发弹窗事件；最小化了就等用户自己还原。
+ * 自动检查可能撞上开会、演示、全屏视频，任何时候抢焦点都是负收益。
  *
  * 注意：**下载完成**不走这里，见 notifyDownloaded —— 那是必须提示的时刻。
  */
@@ -1048,10 +1003,10 @@ function flushPendingPrompt() {
  *
  * 所以这里不沿用 maybeNotify 的「不可见就沉默」：
  *  - 窗口可见：直接推弹窗（重启并安装 / 稍后）；
- *  - 最小化 / 在托盘：记 pendingPrompt，并发一条系统通知；点通知唤回窗口，
+ *  - 最小化：记 pendingPrompt，并发一条系统通知；点通知唤回窗口，
  *    窗口 show 事件会把 pendingPrompt 补发出去（通知被系统吞掉时也有兜底）。
  * 系统通知不可用（专注助手、Linux 没装通知守护）时 try/catch 静默失败，
- * 状态仍在侧栏圆点和托盘 tooltip 上，不会丢。
+ * 状态仍在侧栏圆点上，不会丢。
  */
 function notifyDownloaded() {
   if (!mainWindow || mainWindow.isDestroyed()) {
@@ -1079,11 +1034,11 @@ function notifyDownloaded() {
     });
     notification.show();
   } catch {
-    /* 通知被系统拦掉：靠托盘 tooltip / 侧栏圆点兜底，不因为一条通知失败就报错 */
+    /* 通知被系统拦掉：靠侧栏圆点兜底，不因为一条通知失败就报错 */
   }
 }
 
-/** 开始下载。托盘菜单、设置页、自动检查三个入口共用，靠 downloadInFlight 防重入。 */
+/** 开始下载。设置页与自动检查两个入口共用，靠 downloadInFlight 防重入。 */
 function startDownload() {
   if (downloadInFlight) return updateState;
   if (updateState.status !== 'available') return updateState;
@@ -1257,7 +1212,7 @@ function setupAutoUpdater() {
       errorKind: '',
       message: '',
     });
-    // 下载完成必须提示：窗口可见就弹窗，在托盘 / 最小化就发系统通知。
+    // 下载完成必须提示：窗口可见就弹窗，最小化了就发系统通知。
     notifyDownloaded();
   });
 
@@ -1281,33 +1236,20 @@ function setupAutoUpdater() {
 // 渲染进程 IPC
 // ---------------------------------------------------------------------------
 /**
- * 托盘账号摘要同步：只认主窗口发来的消息，字段走白名单，最多 8 条。
- * 渲染进程给的 name 可能是任意长度，截断后进菜单，避免托盘菜单被撑爆。
+ * 全局快捷键要切的账号顺序：只认主窗口发来的消息，最多 8 条，且只有 id。
  */
-ipcMain.on('tray:sync-accounts', (event, payload) => {
+ipcMain.on('accounts:sync', (event, payload) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) return;
-  const rawItems = Array.isArray(payload?.items) ? payload.items : [];
-  trayAccounts = rawItems
-    .filter((item) => item && typeof item.id === 'string' && typeof item.name === 'string')
-    .slice(0, 8)
-    .map((item) => ({
-      id: item.id,
-      name: item.name.slice(0, 60),
-      platform: typeof item.platform === 'string' ? item.platform : '',
-      needsAttention: item.needsAttention === true,
-    }));
-  trayCurrentId = typeof payload?.currentId === 'string' ? payload.currentId : '';
-  trayAttention = trayAccounts.filter((item) => item.needsAttention).length;
-  // 账号顺序变了，键位跟着重排：先注销旧键位再按新顺序注册。
+  const ids = Array.isArray(payload?.ids) ? payload.ids : [];
+  switchAccounts = ids.filter((id) => typeof id === 'string' && id).slice(0, 8);
   refreshSwitchShortcuts();
-  refreshTrayStatus();
 });
 /**
  * 凭据问题系统通知：每号每天最多一次。
  *
  * 渲染进程会在「号进入需处理状态」时推送，页面刷新也会重发，所以节流放在
- * 主进程：同一个号当天已提醒过就直接丢掉，避免反复弹窗。点击通知等同点
- * 托盘里的「处理凭据问题」。
+ * 主进程：同一个号当天已提醒过就直接丢掉，避免反复弹窗。点通知把窗口拉到
+ * 前台，并让渲染层跳到号池页。
  */
 ipcMain.on('health:notify', (event, payload) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) return;
@@ -1334,7 +1276,7 @@ ipcMain.on('health:notify', (event, payload) => {
   healthNotification.on('click', () => {
     showWindow();
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('tray:focus-credential-health');
+      mainWindow.webContents.send('health:focus');
     }
   });
   healthNotification.show();
@@ -1471,8 +1413,6 @@ ipcMain.handle('update:set-prefs', (_event, patch) => {
       clearDownloadRetry();
     }
   }
-  // 开关状态变了，托盘里那行「查看更新」要跟着消失或出现。
-  refreshTrayStatus();
   return next;
 });
 /**
@@ -1483,14 +1423,10 @@ ipcMain.handle('update:set-prefs', (_event, patch) => {
  * 容易传成 undefined 而静默失败。
  */
 ipcMain.handle('update:skip', (_event, version) => {
-  const next = saveUpdatePrefs({ skippedVersion: typeof version === 'string' ? version : null });
-  refreshTrayStatus();
-  return next;
+  return saveUpdatePrefs({ skippedVersion: typeof version === 'string' ? version : null });
 });
 ipcMain.handle('update:unskip', () => {
-  const next = saveUpdatePrefs({ skippedVersion: null });
-  refreshTrayStatus();
-  return next;
+  return saveUpdatePrefs({ skippedVersion: null });
 });
 
 // ---------------------------------------------------------------------------
@@ -1645,9 +1581,8 @@ app.whenReady().then(async () => {
   // 与旧 assets，界面会和安装包里的产物对不上。
   await clearCacheOnUpgrade();
 
-  installDesktopRequestHeader();
+  installFrontendProtocol();
   createWindow();
-  createTray();
   loadUpdatePrefs(); // 必须在 setupAutoUpdater 之前：那里要读 autoCheck 决定是否定时检查
   setupAutoUpdater();
   app.on('activate', () => {
@@ -1658,13 +1593,14 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   quitting = true;
-  // 隐藏到托盘后再退出时 close 不一定触发，这里补存一次窗口状态。
+  // 关窗即退出，close 与 before-quit 都会走到；这里补存一次，
+  // 让「关窗口」和「菜单退出」两种退出都把窗口状态落盘。
   saveWindowState();
   closeWebLoginWindow();
 });
 
 app.on('will-quit', () => {
-  // 全局快捷键必须在退出时显式注销，否则热重载/重启后可能残留。
+  // 全局快捷键必须在退出时显式注销，否则换一个安装位置重开时可能残留。
   globalShortcut.unregisterAll();
   // 定时器不清掉的话，退出前那段延迟里计时还在跑，可能在拆后端的同时去查更新。
   if (autoCheckTimer) {
@@ -1675,8 +1611,9 @@ app.on('will-quit', () => {
   stopBackend();
 });
 
-// 关窗只是隐藏到托盘，真正退出靠托盘「退出」。所以这里什么都不做，
-// 让进程活着（后端也要跟着常驻）。
+// 关掉最后一个窗口就是退出（连带回收后端）：没有托盘常驻，也就不存在
+// 「窗口关了进程还在」这种状态。
 app.on('window-all-closed', () => {
-  /* 故意留空 */
+  quitting = true;
+  app.quit();
 });

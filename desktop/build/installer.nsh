@@ -10,7 +10,8 @@
 ;   3. 卸载页由用户决定要不要删除我的资料（customUnWelcomePage 的单选：
 ;      「保留我的资料」/「删除程序，同时删除我的资料」），
 ;      customUnInstall 按选择删 $PROFILE\.chaierww 与 $APPDATA\chaierww；静默卸载永不删
-;   4. 定各个向导页的文案与纸本配色（欢迎页 / 目录页 / 完成页），并把欢迎页补回来
+;   4. 定各个向导页的文案与白纸外观（许可页 / 目录页 / 安装中 / 完成页），
+;      首屏直接是许可协议，没有欢迎页
 ;   5. 跳过「为所有用户 / 仅为我安装」那一页（customInstallMode）
 ;   6. 记住上次安装位置，卸载后重装仍默认落在原目录，但仍走完整向导、可以改路径
 ;      （customInstall / preInit）
@@ -36,43 +37,30 @@
 
 !include nsDialogs.nsh
 
-; —— 纸本账簿主题 ——
+; —— 白纸外观 ——
+;
+; 参照 WorkBuddy 桌面客户端的安装器（Inno Setup 原生外观）：纯白页面、近黑文字、
+; 每页右上角一枚应用图标、完成页左侧一枚大图标。没有色带、没有侧栏插画、
+; 不改系统标题栏 —— 视觉重量全交给图标与排版，向导控件本身保持系统原样。
 ;
 ; 这些是 MUI2 的「默认值」：必须在 !include MUI2.nsh 之前定义。本文件被
 ; electron-builder 前插在模板之前，所以放在顶层正好生效。
-;
-; 侧栏图改成留白极简：只在左上角放一枚小 logo 与字标，不画标语、横线或边界；
-; 页眉位图用同色纸底，页眉与页面自然连成一张纸。
-!define MUI_BGCOLOR "FAF7F0"
-!define MUI_TEXTCOLOR "1F3A33"
-; 「正在安装」是 NSIS 自带的 InstFiles 页，MUI_BGCOLOR 只作用于页眉、欢迎页和完成页，
-; 管不到它；这里先给详情区/状态文字指定墨色与纸色，灰底再由 cwThemeInstFiles 刷掉。
-!define MUI_INSTFILESPAGE_COLORS "1F3A33 FAF7F0"
-; 进度条颜色不靠这个开关：Win11 上连 colored 也还是系统绿，实际着色在
-; cwThemeInstFiles 里做（关掉控件视觉样式 + PBM 上色）。
-!define MUI_INSTFILESPAGE_PROGRESSBAR colored
+!define MUI_BGCOLOR "FFFFFF"
+!define MUI_TEXTCOLOR "202124"
+; 「正在安装」是 NSIS 自带的 InstFiles 页，MUI_BGCOLOR 管不到它；这里只把详情区
+; 与状态文字指定为白底黑字，页面底色和进度条保持系统原生。
+!define MUI_INSTFILESPAGE_COLORS "202124 FFFFFF"
 
-; —— 标题栏着色 ——
+; —— 自绘页的文字配色 ——
 ;
-; Windows 11 允许给系统标题栏指定底色与文字色。这里取纸色底 + 墨色字，
-; 与页眉位图、页面底色一致，避免默认白条或深色条把窗口视觉切成两截。
-; 旧系统不支持这几个属性，调用失败会静默忽略。
-!macro cwThemeCaption
-  System::Call 'dwmapi::DwmSetWindowAttribute(p $HWNDPARENT, i 20, *i 0, i 4)'
-  System::Call 'dwmapi::DwmSetWindowAttribute(p $HWNDPARENT, i 35, *i 0x00F0F7FA, i 4)'
-  System::Call 'dwmapi::DwmSetWindowAttribute(p $HWNDPARENT, i 36, *i 0x00333A1F, i 4)'
-!macroend
-
-; —— 自绘页的纸色底 ——
-;
-; 欢迎页 / 完成页的底色由 MUI_BGCOLOR 管，但 nsDialogs 自建的两页（升级页、
-; 卸载页）拿到的是系统默认的冷灰白。同一套向导里一页米白、一页冷灰，翻页时
-; 整窗闪一下，看起来像两个程序的安装器拼起来的。
-;
-; nsDialogs::Create 建出来的就是一个 #32770 子窗口，直接把它的底色刷成纸色；
-; 控件文字保持系统墨色，与纸底对比足够，不需要逐个上色。
-!macro cwPaperPage hdl
-  SetCtlColors ${hdl} "1F3A33" "FAF7F0"
+; nsDialogs 自建的两页（升级页、卸载页）是系统 #32770 对话框：底色由对话框自己按系统
+; 灰绘制，SetCtlColors 改不动页面本身，只会把子控件刷成白底 —— 于是页面上白一块灰一块。
+; 这里反过来做：页面就保持系统灰（MUI 自带的许可页 / 目录页也是这个底，翻页不闪），
+; 文字控件一律「深色字 + 透明底」，见下面的 cwLabel。
+!macro cwLabel x y width height text
+  ${NSD_CreateLabel} ${x} ${y} ${width} ${height} "${text}"
+  Pop $0
+  SetCtlColors $0 "202124" "transparent"
 !macroend
 
 ; 宏体内共享的全局变量（顶层 Var 不依赖模板 define）。
@@ -90,30 +78,45 @@
   Var /GLOBAL cwDeleteRadio     ; 卸载页「删除程序并删除资料」单选句柄
 !endif
 
+; 去掉向导底部那行「产品名 + 版本号」。
+;
+; electron-builder 在 common.nsh 里写死了 BrandingText "${PRODUCT_NAME} ${VERSION}"，
+; 我们的文件排在它前面，够不着；installer.nsi 有 customHeader 钩子（在 include 之后、
+; 页面插入之前展开），借它清空。WorkBuddy 的安装器底部只有按钮条，没有这行字。
+; 注意空字符串等于「恢复默认」，会显示 Nullsoft Install System vX.XX，所以填一个空格。
+!macro customHeader
+  BrandingText " "
+!macroend
+
 ; ——— 向导各页文案 ———
 ;
 ; 这些不是 MUI 的宏而是「默认值」：MUI2 内部是
-; `!insertmacro MUI_DEFAULT MUI_WELCOMEPAGE_TEXT "$(MUI_TEXT_WELCOME_INFO_TEXT)"`，
+; `!insertmacro MUI_DEFAULT MUI_FINISHPAGE_TITLE "$(MUI_TEXT_FINISH_INFO_TITLE)"`，
 ; 只要在 include MUI2 之前先 !define，MUI_DEFAULT 就不会覆盖。所以既不用自己写
 ; customFinishPage 宏（那会整段替换模板、连带丢掉 StartApp，
 ; 升级 electron-builder 就炸），也不用担心被模板改回去。
 ;
 ; 语言（简体中文）在 package.json 的 build.nsis.language 里定，这里只管正文。
 !ifndef ONE_CLICK
-  ; 欢迎页：一次说清「装什么 / 装在哪 / 数据在哪 / 要不要管理员」。
-  ; 只在首次安装显示；重装走 --updated 升级流程，改由下方的升级信息页接管。
-  !define MUI_WELCOMEPAGE_TITLE "安装 chaierww ${VERSION}"
-  !define MUI_WELCOMEPAGE_TEXT "把 WorkBuddy / Trae 的账号收在一处，只在这台电脑上运行。$\r$\n$\r$\n· 一键切号：登录态互相隔离$\r$\n· 签到与活动：进度一眼可见$\r$\n· 体检续期：临期提前提醒$\r$\n· 用量看板：按账号、按模型统计$\r$\n$\r$\n仅当前用户安装，无需管理员权限；安装包约 140 MB。"
+  ; 许可页是首屏（与 WorkBuddy 一致，没有欢迎页）：框内是协议正文，下面两个
+  ; 单选项显式表态，点「我不同意」就退出安装。页眉标题沿用 MUI 中文默认的
+  ; 「许可协议」，这里只补一句说明与两个选项的文字。
+  !define MUI_LICENSEPAGE_RADIOBUTTONS
+  !define MUI_LICENSEPAGE_TEXT_TOP "本软件个人与非商业使用免费，商业使用需另行授权。"
+  !define MUI_LICENSEPAGE_RADIOBUTTONS_TEXT_ACCEPT "我同意此协议"
+  !define MUI_LICENSEPAGE_RADIOBUTTONS_TEXT_DECLINE "我不同意此协议"
 
   ; 目录页：用户最容易把「安装目录」当成「数据目录」，这里当场分开讲。
   ; 「默认沿用上次位置」由下方 customInstall / preInit 的 LastInstallDir 保证。
   !define MUI_DIRECTORYPAGE_TEXT_TOP "程序文件装到这里（约 130 MB）。默认沿用上次安装位置，要换可以直接改。$\r$\n账号数据不在这里，在 $PROFILE\.chaierww；换安装位置不影响已有账号。"
   !define MUI_DIRECTORYPAGE_TEXT_DESTINATION "安装到："
 
-  ; 完成页：默认文本区只有 40u（约 3 行），长文案会被裁掉，所以打开 TEXT_LARGE（60u）。
+  ; 完成页：左边一枚大图标（installerSidebar.bmp），右边大标题 + 正文 + 运行勾选。
+  ; 默认文本区只有 40u（约 3 行），长文案会被裁掉，所以打开 TEXT_LARGE（60u）。
+  !define MUI_FINISHPAGE_TITLE "chaierww 安装完成"
   !define MUI_FINISHPAGE_TEXT_LARGE
-  !define MUI_FINISHPAGE_TEXT "chaierww ${VERSION} 已就绪，常驻系统托盘。$\r$\n程序：$INSTDIR$\r$\n资料：$PROFILE\.chaierww$\r$\n$\r$\n关闭窗口只是收进托盘；退出请用托盘右键 →「退出」。"
-  !define MUI_FINISHPAGE_RUN_TEXT "立即运行 chaierww"
+  !define MUI_FINISHPAGE_TEXT "chaierww ${VERSION} 已就绪。$\r$\n程序：$INSTDIR$\r$\n资料：$PROFILE\.chaierww$\r$\n$\r$\n关掉窗口就是退出程序，后台不留驻进程。"
+  !define MUI_FINISHPAGE_RUN_TEXT "运行 chaierww"
   ; 完成页底部的小链接（点击时按运行期展开，所以 $INSTDIR 指向真实安装位置）。
   !define MUI_FINISHPAGE_LINK "打开使用说明（INSTALL.txt）"
   !define MUI_FINISHPAGE_LINK_LOCATION "$INSTDIR\INSTALL.txt"
@@ -123,7 +126,7 @@
 
   ; —— 卸载向导 ——
   ; 欢迎页已被 customUnWelcomePage 的自绘页替换（含「保留资料 / 彻底删除」单选），
-  ; 所以不再需要 MUI_UNWELCOMEPAGE_* 文案。
+  ; 所以不再需要 MUI_UNWELCOMEPAGE_* 文案；完成页仍是 MUI 标准页面。
   !define MUI_UNABORTWARNING
   !define MUI_UNFINISHPAGE_TEXT "chaierww 已卸载。$\r$\n$\r$\n程序文件与快捷方式已删除；资料按上一步的选择处理。$\r$\n选择「保留我的资料」时，账号与备份仍在 $PROFILE\.chaierww，重装后会自动回来。"
 !endif
@@ -139,36 +142,18 @@
   StrCpy $isForceCurrentInstall "1"
 !macroend
 
-; 让欢迎页真的出现，并在重装时换成「升级/修复」信息页。
+; 重装 / 自动更新时的「升级」信息页。
 ;
-; electron-builder 的 assisted installer 默认**不插** MUI_PAGE_WELCOME（模板里只有
-; 许可 / 安装范围 / 目录 / 安装中 / 完成五页），所以 MUI_WELCOMEPAGE_* 这组 define
-; 在没插页之前是不生效的死配置 —— 用户打开安装包第一屏直接是一大段许可条款。
-; 这里通过官方的 customWelcomePage 钩子把**标准**欢迎页补回去：只是多插一页，
-; 不接管向导流程，因此不会像自定义页面那样一升级 electron-builder 就炸。
+; 首次安装的页序与 WorkBuddy 一致：许可协议 → 安装位置 → 安装中 → 完成。
+; electron-builder 的 assisted installer 本来就不插 MUI_PAGE_WELCOME，
+; 所以第一屏直接是许可页 —— 这里不再像以前那样把欢迎页补回来。
 ;
-; 两页的分工：
-;   - 标准欢迎页：首次安装显示；带 --updated（重装 / 自动更新）时由 PRE 回调 Abort 跳过。
-;   - 升级信息页：只在 --updated 时显示；首次安装时 create 里 Abort 跳过。
+; 只有带 --updated 的重装（手动双击已安装的版本时 preInit 会自己重启成这个模式）
+; 才多插一页升级说明：覆盖安装不动任何资料；首次安装时在 create 里 Abort 跳过。
 ;
 ; 函数必须定义在宏体内：宏在 assistedInstaller.nsh 里展开，此时 MUI2 / LogicLib 已就位，
 ; 顶层直接写 Function 会在编译期找不到 MUI_HEADER_TEXT、${If} 等宏。
 !macro customWelcomePage
-  !define MUI_PAGE_CUSTOMFUNCTION_PRE cwSkipWelcomeWhenUpdated
-  !define MUI_PAGE_CUSTOMFUNCTION_SHOW cwThemeWelcome
-
-  Function cwThemeWelcome
-    !insertmacro cwThemeCaption
-  FunctionEnd
-
-  Function cwSkipWelcomeWhenUpdated
-    ${If} ${isUpdated}
-      Abort
-    ${EndIf}
-  FunctionEnd
-
-  !insertmacro MUI_PAGE_WELCOME
-
   Function cwUpgradePageCreate
     ${IfNot} ${isUpdated}
       Abort
@@ -186,45 +171,34 @@
       Abort
     ${EndIf}
 
-    !insertmacro cwThemeCaption
-    !insertmacro cwPaperPage $R9
-
     ; 值用粗体：版本号与路径是这一页最该被一眼看到的信息。
     CreateFont $R5 "$(^Font)" 9 700
     ; 分区标题比正文大半号，代替 Windows 原生 GroupBox 的框线。
     CreateFont $R4 "$(^Font)" 11 700
 
     ; 第一区：版本与位置（标题 + 细线）。
-    ${NSD_CreateLabel} 0 0 100% 12u "版本"
-    Pop $0
+    !insertmacro cwLabel 0 0 100% 12u "版本"
     SendMessage $0 ${WM_SETFONT} $R4 1
     ${NSD_CreateHLine} 0 14u 100% 1u ""
     Pop $0
 
-    ${NSD_CreateLabel} 10u 21u 48u 11u "已安装"
-    Pop $0
-    ${NSD_CreateLabel} 62u 21u -72u 11u "$cwOldVersion  →  ${VERSION}"
-    Pop $1
-    SendMessage $1 ${WM_SETFONT} $R5 1
+    !insertmacro cwLabel 10u 21u 48u 11u "已安装"
+    !insertmacro cwLabel 62u 21u -72u 11u "$cwOldVersion  →  ${VERSION}"
+    SendMessage $0 ${WM_SETFONT} $R5 1
 
-    ${NSD_CreateLabel} 10u 37u 48u 20u "安装位置"
-    Pop $0
-    ${NSD_CreateLabel} 62u 37u -72u 20u "$cwOldInstallDir"
-    Pop $0
+    !insertmacro cwLabel 10u 37u 48u 20u "安装位置"
+    !insertmacro cwLabel 62u 37u -72u 20u "$cwOldInstallDir"
 
     ; 第二区：资料安全。把「不删你的账号」放在视线正中，而不是一行小字。
-    ${NSD_CreateLabel} 0 62u 100% 12u "资料安全"
-    Pop $0
+    !insertmacro cwLabel 0 62u 100% 12u "资料安全"
     SendMessage $0 ${WM_SETFONT} $R4 1
     ${NSD_CreateHLine} 0 76u 100% 1u ""
     Pop $0
-    ${NSD_CreateLabel} 10u 82u -20u 26u "账号、凭据、备份与日志都保存在 $PROFILE\.chaierww。$\r$\n覆盖安装只替换程序文件，不会改动或删除这些资料。"
-    Pop $0
+    !insertmacro cwLabel 10u 82u -20u 26u "账号、凭据、备份与日志都保存在 $PROFILE\.chaierww。$\r$\n覆盖安装只替换程序文件，不会改动或删除这些资料。"
 
     ${NSD_CreateHLine} 0 114u 100% 1u ""
     Pop $0
-    ${NSD_CreateLabel} 0 119u 100% 11u "确认后点「开始升级」；升级期间请保持网络畅通。"
-    Pop $0
+    !insertmacro cwLabel 0 119u 100% 11u "确认后点「开始升级」；升级期间请保持网络畅通。"
 
     ; 升级流程前面没有可见页可回：禁用「上一步」，把「下一步」改成「开始升级」。
     GetDlgItem $0 $HWNDPARENT 3
@@ -241,31 +215,8 @@
   Page custom cwUpgradePageCreate cwUpgradePageLeave
 !macroend
 
-; 「正在安装」是 NSIS 自带的 InstFiles 页：标题栏不会走欢迎页的回调，灰底也不吃
-; MUI_BGCOLOR。customPageAfterChangeDir 正好展开在 MUI_PAGE_INSTFILES 之前，
-; 借它挂一个 SHOW，把标题栏、页面底色和进度条一起刷成纸本配色。
-!macro customPageAfterChangeDir
-  !define MUI_PAGE_CUSTOMFUNCTION_SHOW cwThemeInstFiles
-
-  Function cwThemeInstFiles
-    !insertmacro cwThemeCaption
-
-    ; 内层对话框（#32770）铺满整页，刷它才是换掉那块系统灰底；
-    ; 1006 是上方那行状态文字（「输出目录：…」），底色由 InstallColors 管。
-    FindWindow $0 "#32770" "" $HWNDPARENT
-    SetCtlColors $0 "1F3A33" "FAF7F0"
-    GetDlgItem $1 $0 1006
-    SetCtlColors $1 "1F3A33" "FAF7F0"
-
-    ; 进度条：Win11 的主题进度条恒为系统绿，MUI 的 colored 盖不住，只能先关掉
-    ; 这个控件的视觉样式，再直接给进度条上色。颜色字面量是 COLORREF（0x00BBGGRR）。
-    ; 0x0409 = PBM_SETBARCOLOR（墨绿），0x2001 = PBM_SETBKCOLOR（槽：发丝灰）。
-    GetDlgItem $2 $0 1004
-    System::Call 'uxtheme::SetWindowTheme(p $2, w "", w "")'
-    SendMessage $2 0x0409 0 0x00333A1F
-    SendMessage $2 0x2001 0 0x00D2E0E7
-  FunctionEnd
-!macroend
+; 「正在安装」是 NSIS 自带的 InstFiles 页，保持系统原样：灰底页面 + 白色详情列表，
+; 与许可页 / 目录页 / 完成页同一种底色，进度条和字体都跟系统走，不另加主题。
 
 ; 记住这次装到哪。
 ;
@@ -283,7 +234,7 @@
   ; 只看卸载注册表的 DisplayVersion：它由安装成功后的卸载器登记，
   ; 卸载时随卸载键一起删除。InstallLocation 不能用来判断 —— 下面会把它用
   ; 「上次安装位置」回填，卸载后依然非空；拿它判断会把「卸载 → 重装」
-  ; 误当成升级，跳过欢迎页与安装目录页，用户就再也改不了安装路径。
+  ; 误当成升级，跳过许可页与安装目录页，用户就再也改不了安装路径。
   !ifndef BUILD_UNINSTALLER
     ReadRegStr $R1 HKCU "${UNINSTALL_REGISTRY_KEY}" DisplayVersion
     StrCpy $cwOldVersion $R1
@@ -410,19 +361,13 @@
       Abort
     ${EndIf}
 
-    !insertmacro cwThemeCaption
-    !insertmacro cwPaperPage $R9
-
     ; 分区标题比正文大半号，代替原生 GroupBox 的框线。
     CreateFont $R4 "$(^Font)" 11 700
 
-    ${NSD_CreateLabel} 0 0 100% 11u "将删除程序文件、桌面快捷方式和开始菜单项。"
-    Pop $0
-    ${NSD_CreateLabel} 0 16u 100% 22u "账号、凭据、备份、日志与网页版登录态保存在 $PROFILE\.chaierww。请选择处理方式："
-    Pop $0
+    !insertmacro cwLabel 0 0 100% 11u "将删除程序文件、桌面快捷方式和开始菜单项。"
+    !insertmacro cwLabel 0 16u 100% 22u "账号、凭据、备份、日志与网页版登录态保存在 $PROFILE\.chaierww。请选择处理方式："
 
-    ${NSD_CreateLabel} 0 42u 100% 12u "资料处理方式"
-    Pop $0
+    !insertmacro cwLabel 0 42u 100% 12u "资料处理方式"
     SendMessage $0 ${WM_SETFONT} $R4 1
     ${NSD_CreateHLine} 0 56u 100% 1u ""
     Pop $0
@@ -431,13 +376,11 @@
     ${NSD_CreateRadioButton} 10u 62u -20u 12u "保留我的资料（推荐）"
     Pop $cwKeepRadio
     ${NSD_AddStyle} $cwKeepRadio ${WS_GROUP}
-    ${NSD_CreateLabel} 20u 76u -30u 14u "账号、凭据、备份与网页版登录态原样保留；重装后自动回来。"
-    Pop $0
+    !insertmacro cwLabel 20u 76u -30u 14u "账号、凭据、备份与网页版登录态原样保留；重装后自动回来。"
 
     ${NSD_CreateRadioButton} 10u 94u -20u 12u "删除程序，同时删除我的资料"
     Pop $cwDeleteRadio
-    ${NSD_CreateLabel} 20u 108u -30u 18u "含账号、凭据、备份与 $APPDATA\chaierww 的更新偏好；删除后不可恢复。"
-    Pop $0
+    !insertmacro cwLabel 20u 108u -30u 18u "含账号、凭据、备份与 $APPDATA\chaierww 的更新偏好；删除后不可恢复。"
 
     ; 按 $cwDeleteUserData 恢复选择（默认 "0" = 保留）。静默卸载不会进这一页。
     ${If} $cwDeleteUserData == "1"

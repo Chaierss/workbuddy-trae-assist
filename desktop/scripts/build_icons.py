@@ -16,50 +16,22 @@
 | `build/icon.icns` | macOS 应用图标 |
 | `build/icon.png` | 1024×1024，Linux 与兜底 |
 | `build/icons/*.png` | Linux 桌面图标集（16–512） |
-| `assets/tray-light.ico` / `tray-dark.ico` | Windows 托盘（16/20/24/32/48，浅/深任务栏各一套） |
-| `assets/tray-light.png` / `tray-dark.png` | Linux 托盘（32） |
-| `assets/trayTemplate.png` / `@2x` | macOS 菜单栏模板图（自动适配深浅色） |
 
-**为什么托盘图在 `assets/` 而不是 `build/`**：`build/` 是 electron-builder 的
-buildResources 目录，**打包时会被排除在 app.asar 之外**。托盘图是运行时读的，
-放进去就会「开发时看得见、装完就没了」（踩过这个坑：装完的版本托盘是一块空白）。
-应用图标只在打包时被工具读取，所以留在 `build/` 里没问题。
-
-托盘图的两个决定：
-
-1. **就是字标本身，不另画简化标记**。托盘图直接由同一份 c/w 字形缩放而来，
-   跟应用图标、任务栏图标、网页 favicon 是同一个图形。小尺寸下它必然糊，
-   但「糊掉的 logo」和「另一个形状」是两回事——用户认的是形状要一致。
-2. **按系统深浅色出两套**。字标本身是纯色 + 透明底：浅色任务栏用黑字形，
-   深色任务栏必须用白字形，否则就是一块看不见的黑影。Windows / Linux 没有
-   「模板图自动反色」这回事，只能由主进程按 `nativeTheme.shouldUseDarkColors`
-   挑一个，并在系统主题变化时换图（见 main.js 的 trayIcon）。
-
-   | 文件 | 用在 |
-   | --- | --- |
-   | `assets/tray-light.ico` | 浅色任务栏（黑字形） |
-   | `assets/tray-dark.ico` | 深色任务栏（白字形） |
-   | `assets/tray-light.png` / `tray-dark.png` | Linux 托盘（32px） |
-   | `assets/trayTemplate.png` / `@2x` | macOS 菜单栏（黑字形 + alpha，系统自动反色） |
-
-macOS 例外：菜单栏图标走模板图，系统按菜单栏明暗自动反色，不需要两套。
-
-应用图标采用「纸色圆角块 + 墨绿字标」：任务栏、深色桌面与浅色桌面上都能看清；
-托盘与应用内小图标仍用纯字形，跟随主题染色。
+应用图标采用「纸色圆角块 + 墨绿字标」：任务栏、深色桌面与浅色桌面上都能看清。
+桌面端没有系统托盘，所以这里不再产出托盘图。
 
 用法：`python desktop/scripts/build_icons.py`
 """
 
 from __future__ import annotations
 
-import json
 import math
 import struct
 import sys
 from io import BytesIO
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 
 def _use_utf8_console() -> None:
@@ -85,18 +57,15 @@ _use_utf8_console()
 ROOT = Path(__file__).resolve().parents[2]
 WEB = ROOT / "web" / "public"
 OUT = ROOT / "desktop" / "build"
-# 托盘图必须放在 buildResources 之外，否则会被排除在 app.asar 外（详见文件头说明）。
-TRAY_OUT = ROOT / "desktop" / "assets"
 
 # 字标画布与超采样倍数：先用 4 倍尺寸画，再缩到目标尺寸，边缘才干净。
 MARK_CANVAS = 1024
 SUPERSAMPLE = 4
 
-# 裁掉留白后的源字形，main() 里赋值；托盘渲染靠它按各尺寸缩放。
+# 裁掉留白后的源字形，main() 里赋值。
 _GLYPH: Image.Image | None = None
 
 WIN_ICO_SIZES = [16, 24, 32, 48, 64, 128, 256]
-WIN_TRAY_SIZES = [16, 20, 24, 32, 40, 48]
 LINUX_SIZES = [16, 24, 32, 48, 64, 128, 256, 512]
 MAC_ICNS_SIZES = [16, 32, 64, 128, 256, 512, 1024]
 
@@ -180,74 +149,20 @@ def load_glyph() -> Image.Image:
     return img
 
 
-def tray_glyph(size: int) -> Image.Image:
-    """把字标等比缩进目标尺寸，留着透明底（颜色由调用方染色）。
-
-    字标是横宽形（约 1.85:1），不能按正方形拉伸，否则 c 会被压扁；
-    这里按宽度铺满、垂直居中，小尺寸下至少保住横向的字母轮廓。
-
-    小尺寸不做「加粗/腐蚀」之类的加工——试过：MaxFilter 加粗之后 16px 反而
-    从「糊掉的 logo」变成「一坨实心块」，形状信息全丢，不如老老实实高质量缩放。
-    """
-    if _GLYPH is None:  # 只在 main() 之前被调用才会发生
-        raise SystemExit("源字形尚未载入")
-    inner_w = max(1, int(round(size * 0.92)))
-    inner_h = max(1, int(round(_GLYPH.height * inner_w / _GLYPH.width)))
-    mark = _GLYPH.resize((inner_w, inner_h), Image.LANCZOS)
-    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    canvas.alpha_composite(mark, ((size - inner_w) // 2, (size - inner_h) // 2))
-    return canvas
-
-
 def tint(img: Image.Image, color: tuple[int, int, int]) -> Image.Image:
-    """保留 alpha 形状，把颜色换成指定色（黑/白两套托盘图靠它）。"""
+    """保留 alpha 形状，把颜色换成指定色（深色主题图标靠它反白）。"""
     out = Image.new("RGBA", img.size, (*color, 0))
     out.putalpha(img.getchannel("A"))
     return out
 
 
-def compose_tray(size: int, color: tuple[int, int, int]) -> Image.Image:
-    """托盘图：logo 字形 + 指定颜色，透明底。"""
-    return tint(tray_glyph(size), color)
-
-
-BLACK = (0, 0, 0)
-WHITE = (255, 255, 255)
-
-# 安装器「纸本账簿」配色：与应用内米白纸面 + 墨绿字标一致。
-# MUI_BGCOLOR 同时作用于页眉条、欢迎页与完成页，页眉 / 侧栏位图必须用同一个纸色。
+# 应用图标配色：纸色圆角块 + 墨绿字标。
 PAPER = (250, 247, 240)  # #FAF7F0
 INK = (31, 58, 51)  # #1F3A33
-HAIRLINE = (231, 224, 210)  # #E7E0D2
 
-
-def mix(from_color: tuple[int, int, int], to_color: tuple[int, int, int], t: float):
-    """按比例把颜色 from 混向 to（t=0 → from，t=1 → to）。
-
-    安装器里的说明文字不能是纯墨色（会和标题抢视线），也不该是灰色（纸本配色里
-    没有中性灰），所以统一由纸色与墨色按比例调出来。
-    """
-    return tuple(
-        int(round(a + (b - a) * t)) for a, b in zip(from_color, to_color)
-    )
-
-
-#: 说明文字（比正文弱、比纸色重，落在纸本配色的中段）。
-MUTED = mix(INK, PAPER, 0.42)
-
-
-def desktop_version() -> str:
-    """桌面端版本号，供安装器位图与欢迎页文案共用一份事实。
-
-    位图在 CI 里打包前现生成（见 .github/workflows/build-desktop.yml），
-    所以这里读到的版本就是安装包自己的版本，不会出现「侧栏写着旧版本」。
-    """
-    try:
-        data = json.loads((ROOT / "desktop" / "package.json").read_text("utf-8"))
-        version = str(data.get("version") or "").strip()
-    except (OSError, ValueError):
-        version = ""
-    return f"v{version}" if version else ""
+# 安装器页面是纯白（与 installer.nsh 的 MUI_BGCOLOR "FFFFFF" 同一份事实），
+# 位图铺白底贴上去才不露矩形边界。
+INSTALLER_BG = (255, 255, 255)  # #FFFFFF
 
 
 def rounded_plate(size: int, color: tuple[int, int, int] = PAPER) -> Image.Image:
@@ -278,32 +193,6 @@ def compose_app(size: int, dark: bool = False) -> Image.Image:
     return plate
 
 
-def flatten_bmp(img: Image.Image, background: tuple[int, int, int]) -> Image.Image:
-    """RGBA → RGB：把透明底换成纯色，供 NSIS 的 BMP（24-bit、无 alpha）用。"""
-    canvas = Image.new("RGB", img.size, background)
-    canvas.paste(img, mask=img.getchannel("A"))
-    return canvas
-
-
-def _wordmark_font(size: int) -> ImageFont.FreeTypeFont | None:
-    """找一个可用的半粗西文字体画字标；找不到就退回纯 logo，不硬塞默认点阵字。"""
-    candidates = (
-        Path(r"C:\Windows\Fonts\seguisb.ttf"),
-        Path(r"C:\Windows\Fonts\segoeuib.ttf"),
-        Path(r"C:\Windows\Fonts\segoeui.ttf"),
-        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
-        Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
-    )
-    for path in candidates:
-        if not path.is_file():
-            continue
-        try:
-            return ImageFont.truetype(str(path), size)
-        except OSError:
-            continue
-    return None
-
-
 def fit_glyph(glyph: Image.Image, height: int) -> Image.Image:
     """按高度等比缩放字标，宽度跟着长宽比走（字标是横宽的，不能塞进正方形）。"""
     width = max(1, int(round(glyph.width * height / glyph.height)))
@@ -311,9 +200,9 @@ def fit_glyph(glyph: Image.Image, height: int) -> Image.Image:
 
 
 def installer_badge(glyph: Image.Image, size: int) -> Image.Image:
-    """安装器用的品牌块：墨绿圆角块 + 纸色字标。
+    """安装器用的图标：墨绿圆角块 + 纸色字标。
 
-    纸色页面上的「纸色块 + 墨色字」没有边界，logo 会散在背景里；反过来用
+    白纸页面上的「纸色块 + 墨色字」没有边界，logo 会散在背景里；反过来用
     墨色块把字标框住，小到 24px 也是一个完整的图形。这与应用内深色主题的
     品牌块同款，两处看到的是同一个图标，而不是「安装包一个样、应用里一个样」。
     """
@@ -327,77 +216,37 @@ def installer_badge(glyph: Image.Image, size: int) -> Image.Image:
 
 
 def installer_header_bmp(glyph: Image.Image) -> Image.Image:
-    """安装器内页页眉图（150×57）：纸色底 + 墨绿品牌块 + 字标。
+    """安装器页眉图（150×57）：纯白底 + 右上角一枚 40px 应用图标。
 
-    页眉位图贴在标题右侧。底色必须与 MUI_BGCOLOR 完全一致，否则会在页眉上
-    留一块看得见的矩形；图形只留在靠左的位置，右边整片留白，和标题文字之间
-    自然分段。
+    对应 WorkBuddy 安装器：每页标题在左、图标在右，除此之外页眉是空的。
+    位图用 MUI_HEADERIMAGE_RIGHT 贴在页眉右端，底色必须与 MUI_BGCOLOR
+    完全一致，否则会留下看得见的矩形；图标自己留 12px 右边距，
+    不贴死窗口边缘。
     """
-    canvas = Image.new("RGB", (150, 57), PAPER)
-
-    badge = installer_badge(glyph, 28)
-    font = _wordmark_font(14)
-    draw = ImageDraw.Draw(canvas)
-    text = "chaierww"
-    text_w = int(draw.textlength(text, font=font)) if font is not None else 0
-    # 位图贴在页眉右端，内容也对齐右端：左侧整片留白让给标题文字。
-    left = 150 - 12 - (badge.width + (9 + text_w if font is not None else 0))
-    canvas.paste(badge, (left, (57 - badge.height) // 2), mask=badge.getchannel("A"))
-
-    if font is not None:
-        draw.text(
-            (left + badge.width + 9, 29),
-            text,
-            font=font,
-            fill=INK,
-            anchor="lm",
-        )
+    canvas = Image.new("RGB", (150, 57), INSTALLER_BG)
+    badge = installer_badge(glyph, 40)
+    canvas.paste(
+        badge,
+        (150 - 12 - badge.width, (57 - badge.height) // 2),
+        mask=badge.getchannel("A"),
+    )
     return canvas
 
 
 def installer_sidebar_bmp(glyph: Image.Image) -> Image.Image:
-    """安装器欢迎/完成页侧栏图（164×314）：品牌块 + 字标 + 一句定位。
+    """完成页左侧图（164×314）：纯白底 + 居中的大应用图标（128px）。
 
-    以前是一整片留白加一枚糊掉的字标，看起来像没画完。现在三段式：
-    顶部品牌块与字标回答「这是谁的安装器」，中部一条细线加一句英文定位，
-    底部版本号。文字只用英文 —— 位图不依赖任何中文字体，Windows 与 Linux
-    构建机渲染结果一致。
+    对应 WorkBuddy 安装器的完成页 —— 左边一枚大图标，右边是「安装完成」
+    标题与正文。位图里不叠字标、标语或版本号：这一屏的视觉重量只给图标，
+    字都由 NSIS 在右侧排。
     """
-    canvas = Image.new("RGB", (164, 314), PAPER)
-    draw = ImageDraw.Draw(canvas)
-
-    left = 18
-    badge = installer_badge(glyph, 46)
-    canvas.paste(badge, (left, 24), mask=badge.getchannel("A"))
-
-    wordmark = _wordmark_font(16)
-    if wordmark is not None:
-        draw.text((left, 84), "chaierww", font=wordmark, fill=INK, anchor="la")
-
-    # 一条细线把「品牌」和「说明」分开，代替大方块或整块色带。
-    draw.line((left, 116, 146, 116), fill=HAIRLINE, width=1)
-
-    caption = _wordmark_font(11)
-    if caption is not None:
-        # 三行短句对应欢迎页列的三件事；比一句空泛的标语更能说明这个安装器在装什么。
-        # 整块压在中部的视觉中心，上下留白对称，比贴着标题更稳。
-        for index, line in enumerate(
-            ("Switch accounts", "Track activities", "Stay on this PC")
-        ):
-            draw.text(
-                (left, 168 + index * 18),
-                line,
-                font=caption,
-                fill=MUTED,
-                anchor="la",
-            )
-
-    version = desktop_version()
-    if version:
-        small = _wordmark_font(10)
-        if small is not None:
-            draw.line((left, 274, 146, 274), fill=HAIRLINE, width=1)
-            draw.text((left, 284), version, font=small, fill=MUTED, anchor="la")
+    canvas = Image.new("RGB", (164, 314), INSTALLER_BG)
+    badge = installer_badge(glyph, 128)
+    canvas.paste(
+        badge,
+        ((164 - badge.width) // 2, (314 - badge.height) // 2),
+        mask=badge.getchannel("A"),
+    )
     return canvas
 
 def write_web_icons() -> None:
@@ -447,29 +296,6 @@ def main() -> None:
     for size in LINUX_SIZES:
         compose_app(size).save(linux_dir / f"{size}x{size}.png", "PNG")
     print(f"✅ icons/（{', '.join(f'{s}x{s}' for s in LINUX_SIZES)}）")
-
-    # ---- 托盘：Windows（浅色任务栏黑字形 / 深色任务栏白字形）----
-    TRAY_OUT.mkdir(parents=True, exist_ok=True)
-    write_ico(
-        TRAY_OUT / "tray-light.ico",
-        [compose_tray(s, BLACK) for s in WIN_TRAY_SIZES],
-    )
-    write_ico(
-        TRAY_OUT / "tray-dark.ico",
-        [compose_tray(s, WHITE) for s in WIN_TRAY_SIZES],
-    )
-    print(f"✅ assets/tray-light.ico / tray-dark.ico（{', '.join(map(str, WIN_TRAY_SIZES))}）")
-
-    # ---- 托盘：Linux ----
-    compose_tray(32, BLACK).save(TRAY_OUT / "tray-light.png", "PNG")
-    compose_tray(32, WHITE).save(TRAY_OUT / "tray-dark.png", "PNG")
-    print("✅ assets/tray-light.png / tray-dark.png（32×32，Linux 托盘）")
-
-    # ---- 托盘：macOS 模板图 ----
-    # 模板图只需要黑色 + alpha，系统按菜单栏明暗自动反色。
-    for suffix, size in (("", 16), ("@2x", 32)):
-        tray_glyph(size).save(TRAY_OUT / f"trayTemplate{suffix}.png", "PNG")
-    print("✅ assets/trayTemplate.png / @2x（macOS 菜单栏模板图）")
 
     # ---- NSIS 安装器位图（150×57 页眉 / 164×314 侧栏，24-bit 无 alpha）----
     installer_header_bmp(glyph).save(OUT / "installerHeader.bmp", "BMP")

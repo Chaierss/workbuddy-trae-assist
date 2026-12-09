@@ -810,14 +810,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     return app
 
 
+def webui_disabled() -> bool:
+    """`CHAIERWW_WEBUI` 显式设成空串 = 不托管网页。
+
+    桌面端的界面走 Electron 的 `app://` 协议（产物打进 asar），后端只提供 API：
+    安装目录里没有可被浏览器打开的 `webui` 目录，127.0.0.1 上也只剩接口。
+    """
+    return "CHAIERWW_WEBUI" in os.environ and not os.environ["CHAIERWW_WEBUI"].strip()
+
+
 def resolve_webui() -> Path | None:
     """定位前端构建产物。
 
     优先用环境变量覆盖（打包/桌面端会用到），否则按仓库布局找 web/dist。
-    找不到就只提供 API —— 这是开发早期和后端独立运行时的正常状态。
+    显式设成空串表示「不托管网页」，见 :func:`webui_disabled`。
+    找不到就只提供 API —— 这是桌面端与后端独立运行时的正常状态。
     """
     override = os.environ.get("CHAIERWW_WEBUI")
-    if override:
+    if override is not None:
+        if not override.strip():
+            return None
         candidate = Path(override).expanduser()
         return candidate if (candidate / "index.html").is_file() else None
 
@@ -828,9 +840,10 @@ def resolve_webui() -> Path | None:
 def _mount_webui(app: FastAPI) -> None:
     webui = resolve_webui()
     if webui is None:
-        logging.getLogger("chaierww").warning(
-            "未找到前端产物（web/dist），当前只提供 API。请先执行 npm run build。"
-        )
+        if not webui_disabled():
+            logging.getLogger("chaierww").warning(
+                "未找到前端产物（web/dist），当前只提供 API。请先执行 npm run build。"
+            )
         return
 
     assets = webui / "assets"

@@ -18,12 +18,19 @@ import StatusPill from "../../components/StatusPill.vue";
 import { clientDetections, health, savePreferences } from "../../stores/app";
 import { t, type MessageKey } from "../../lib/i18n";
 import { api, type MetricsFunnel, type RestoreResult } from "../../api";
+import { isDesktop } from "../../lib/desktop";
 import { setMetricsEnabled } from "../../lib/metrics";
 import { toastError, toastSuccess } from "../../lib/toast";
 
+/**
+ * 桌面端的界面来自 `app://chaierww`，那不是服务地址；用户要看的是后端监听在
+ * 哪 —— 桌面壳固定把后端拉在 127.0.0.1:57910（见 desktop/main.js）。
+ */
+const serverUrl = isDesktop ? "http://127.0.0.1:57910" : window.location.origin;
+
 const rows = computed(() => [
   { label: t("env.dataDir"), value: health.value?.dataDir ?? t("common.unknown"), icon: Database },
-  { label: t("env.serverUrl"), value: window.location.origin, icon: ShieldCheck },
+  { label: t("env.serverUrl"), value: serverUrl, icon: ShieldCheck },
 ]);
 
 interface BoundaryItem {

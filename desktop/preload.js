@@ -86,26 +86,29 @@ contextBridge.exposeInMainWorld('chaierwwDesktop', {
   },
 
   /**
-   * 托盘换号：把号池摘要同步给主进程，并接收托盘发起的切换请求。
-   * 只传 id / name / platform / needsAttention，凭据与路径一律不出渲染进程。
+   * 全局切号快捷键：同步最近使用的 8 个号 id，并接收 Ctrl+Alt+1..8 的切换请求。
+   * 只有 id 出去，凭据与路径一律不出渲染进程。
    */
-  tray: {
-    syncAccounts: (payload) => ipcRenderer.send('tray:sync-accounts', payload),
-    onSwitchAccount: (handler) => {
+  accounts: {
+    sync: (ids) => ipcRenderer.send('accounts:sync', { ids }),
+    onSwitch: (handler) => {
       const listener = (_event, id) => handler(id);
-      ipcRenderer.on('tray:switch-account', listener);
-      return () => ipcRenderer.removeListener('tray:switch-account', listener);
-    },
-    onFocusCredentialHealth: (handler) => {
-      const listener = () => handler();
-      ipcRenderer.on('tray:focus-credential-health', listener);
-      return () => ipcRenderer.removeListener('tray:focus-credential-health', listener);
+      ipcRenderer.on('accounts:switch', listener);
+      return () => ipcRenderer.removeListener('accounts:switch', listener);
     },
   },
 
-  /** 凭据问题提醒：主进程按「每号每天最多一次」节流后弹系统通知。 */
+  /**
+   * 凭据问题提醒：主进程按「每号每天最多一次」节流后弹系统通知。
+   * onFocus 是「用户点了那条通知」，用来把页面带到号池。
+   */
   health: {
     notify: (payload) => ipcRenderer.send('health:notify', payload),
+    onFocus: (handler) => {
+      const listener = () => handler();
+      ipcRenderer.on('health:focus', listener);
+      return () => ipcRenderer.removeListener('health:focus', listener);
+    },
   },
 
   /**

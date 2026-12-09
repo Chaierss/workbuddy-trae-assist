@@ -8,8 +8,11 @@
 - **不**拦截同一用户下的本机进程 —— 能读 `~/.chaierww/api-token` 的进程
   本来就能读整个数据目录，鉴权在这里只负责把「不需要授权的网页」挡在外面。
 
-桌面端内部通过同源 Cookie 自动放行，用户不需要登录；外部脚本用
-`~/.chaierww/api-token` 的 Bearer 令牌调用（桌面端运行时仍可用）。
+桌面端不托管网页：界面由 Electron 以 `app://chaierww` 提供，`/api/*` 由主进程
+反代并注入桌面密钥 Header。所以那个 Header 本身就是桌面端的会话凭证，不再
+额外要求 Cookie。独立用 `python -m chaierww.main` 启动时没有桌面密钥，网页版
+照常可用（同源 Cookie 由 `/api/auth/session` 领取）。外部脚本用
+`~/.chaierww/api-token` 的 Bearer 令牌调用（桌面端运行时同样可用）。
 """
 
 from __future__ import annotations
@@ -130,22 +133,26 @@ def install_api_guard(app: FastAPI, settings: Settings) -> str | None:
             sha256(bearer.encode("utf-8")).digest(), token_digest
         )
 
-        # 桌面端独占：Electron 每次启动都会生成一个一次性密钥，并给所有
-        # 127.0.0.1:57910 请求注入专用 Header。没有这个 Header 的本机浏览器
-        # 连首页和静态资源都拿不到，避免桌面壳开着时网页版被顺手打开。
-        # 显式 Bearer 的本机脚本仍放行 —— 它本来就能读 api-token 和数据目录。
-        if settings.desktop_token:
-            presented = request.headers.get(DESKTOP_HEADER, "")
-            desktop_ok = bool(presented) and compare_digest(
-                presented, settings.desktop_token
-            )
-            if not desktop_ok and not (path.startswith("/api/") and bearer_ok):
-                return _deny(403, "仅允许桌面端访问")
+        # 桌面端独占：Electron 每次启动都会生成一个一次性密钥，只在自己的
+        # 请求里注入这个 Header（界面走 `app://`，`/api/*` 由主进程反代）。
+        # 没有这个 Header 的本机浏览器连首页和静态资源都拿不到，避免桌面壳
+        # 开着时网页版被顺手打开。显式 Bearer 的本机脚本仍放行 —— 它本来就
+        # 能读 api-token 和数据目录。
+        presented = request.headers.get(DESKTOP_HEADER, "")
+        desktop_ok = bool(settings.desktop_token) and bool(presented) and compare_digest(
+            presented, settings.desktop_token
+        )
+        if (
+            settings.desktop_token
+            and not desktop_ok
+            and not (path.startswith("/api/") and bearer_ok)
+        ):
+            return _deny(403, "仅允许桌面端访问")
 
         if (
             path.startswith("/api/")
             and path not in EXEMPT_PATHS
-            and not (cookie_ok or bearer_ok)
+            and not (cookie_ok or bearer_ok or desktop_ok)
         ):
             return _deny(401, "需要本机访问令牌")
 

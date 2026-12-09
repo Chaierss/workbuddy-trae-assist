@@ -19,10 +19,10 @@ import { track } from "./metrics";
 /**
  * 换号流程的唯一状态机。
  *
- * 号池卡片、命令面板、桌面托盘三个入口都调 `openSwitch()`，确认后统一走
+ * 号池卡片、命令面板、桌面端全局快捷键三个入口都调 `openSwitch()`，确认后统一走
  * `confirmSwitch()`。弹层挂在 AppShell 上，所以切换过程中离开当前页也不会丢。
  */
-export type SwitchMethod = "manual" | "command" | "tray";
+export type SwitchMethod = "manual" | "command" | "shortcut";
 
 export const switchFlow = reactive({
   open: false,
@@ -47,7 +47,6 @@ export const switchFlow = reactive({
 
 /**
  * 当前登录的账号：检测结果给的是 externalId，这里翻译成号池里的账号对象。
- * 与 AppShell 里同步托盘选中态的口径一致。
  */
 function currentAccount(): Account | null {
   const externalIds = new Set(

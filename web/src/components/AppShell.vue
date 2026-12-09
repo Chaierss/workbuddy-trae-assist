@@ -228,6 +228,10 @@ const TITLEBAR_BASE_HEIGHT = 32;
 /** 页面缩放倍数（1 = 100%）。浏览器形态没有主进程，恒为 1。 */
 const uiZoom = ref(1);
 let unsubscribeZoom: (() => void) | null = null;
+/** 「凭据提醒」系统通知的点击订阅；浏览器形态下一直是 null。 */
+let unsubscribeHealthFocus: (() => void) | null = null;
+/** 桌面端 Ctrl+Alt+1..8 的切换请求订阅；浏览器形态下一直是 null。 */
+let unsubscribeSwitch: (() => void) | null = null;
 
 /** 收展动画的唯一正确写法：改这一个变量，侧栏宽度与内容偏移同时消费它。 */
 const navRailVars = computed(() => ({
@@ -392,32 +396,16 @@ function onShortcut(event: KeyboardEvent): void {
   goTo(target.path);
 }
 
-// ---------- 桌面托盘：账号摘要与换号 ----------
-
-let unsubscribeTray: (() => void) | null = null;
-let unsubscribeTrayFocus: (() => void) | null = null;
+// ---------- 桌面端系统通知：凭据异常提醒 ----------
 
 /**
- * 后台凭据巡检间隔。托盘常驻时页面可能停在别的模块，没人轮询账号列表，
+ * 后台凭据巡检间隔。窗口最小化时页面可能停在别的模块，没人轮询账号列表，
  * 「凭据异常 → 系统通知」就会等到用户打开账号页才触发。5 分钟拉一次本地接口。
  */
 const BACKGROUND_REFRESH_MS = 5 * 60 * 1000;
 let backgroundRefresh: number | null = null;
 
-/** 托盘选中态要的是账号 id；检测结果给的是 externalId，这里翻译一次。 */
-const currentAccountId = computed(() => {
-  const externalIds = clientDetections.value
-    .map((client) => client.currentAccountId)
-    .filter((id): id is string => Boolean(id));
-  if (!externalIds.length) return "";
-  return accounts.value.find((item) => externalIds.includes(item.externalId))?.id ?? "";
-});
-
-/**
- * 同步给托盘：最近使用的 8 个号，顺序与号池列表一致。
- * 只传 id / name / platform / needsAttention —— 凭据与路径一律不出渲染进程；
- * 浏览器形态没有托盘，整块跳过。
- */
+/** 凭据出问题的号：交给主进程弹系统通知（每号每天最多一次）。 */
 const attentionAccounts = computed(() =>
   accounts.value.filter(
     (account) =>
@@ -427,29 +415,20 @@ const attentionAccounts = computed(() =>
   ),
 );
 
+/** 最近使用的 8 个号：桌面端据此注册 Ctrl+Alt+1..8，只传 id。 */
 watch(
-  [accounts, currentAccountId],
-  () => {
-    desktop?.tray?.syncAccounts({
-      items: [...accounts.value]
+  accounts,
+  (items) => {
+    desktop?.accounts?.sync(
+      [...items]
         .sort((a, b) => (b.lastUsedAt ?? "").localeCompare(a.lastUsedAt ?? ""))
         .slice(0, 8)
-        .map((account) => ({
-          id: account.id,
-          name: account.displayName,
-          platform: account.platform,
-          needsAttention:
-            account.credentialState === "relogin_required" ||
-            account.credentialAutoPaused ||
-            Boolean(account.credentialErrorCode),
-        })),
-      currentId: currentAccountId.value,
-    });
+        .map((account) => account.id),
+    );
   },
   { immediate: true },
 );
 
-/** 凭据出问题的号：交给主进程弹系统通知（每号每天最多一次）。 */
 watch(
   attentionAccounts,
   (items) => {
@@ -464,18 +443,26 @@ watch(
   { immediate: true },
 );
 
-/** 托盘里点了某个号：走和页面完全相同的预检流程，不另开一条快捷路径。 */
-function subscribeTraySwitch(): void {
-  unsubscribeTray =
-    desktop?.tray?.onSwitchAccount((id) => {
-      const account = accounts.value.find((item) => item.id === id);
-      // 清单可能已过期（号刚被删）：静默忽略，不弹一个点不动的错误。
-      if (account) openSwitch(account, "tray");
-    }) ?? null;
-  unsubscribeTrayFocus =
-    desktop?.tray?.onFocusCredentialHealth(() => {
-      void router.push(scopedPath("/accounts"));
-    }) ?? null;
+/**
+ * 桌面端按了 Ctrl+Alt+1..8：走和页面完全相同的预检流程，不另开一条快捷路径。
+ * 返回取消订阅函数，组件卸载时注销。
+ */
+function subscribeSwitchAccount(): (() => void) | null {
+  return desktop?.accounts?.onSwitch((id) => {
+    const account = accounts.value.find((item) => item.id === id);
+    // 清单可能已过期（号刚被删）：静默忽略，不弹一个点不动的错误。
+    if (account) openSwitch(account, "shortcut");
+  }) ?? null;
+}
+
+/**
+ * 点了「凭据需要处理」的系统通知：把页面带到号池，用户不用自己找。
+ * 返回取消订阅函数，组件卸载时注销。
+ */
+function subscribeHealthFocus(): (() => void) | null {
+  return desktop?.health?.onFocus?.(() => {
+    void router.push(scopedPath("/accounts"));
+  }) ?? null;
 }
 
 /**
@@ -499,7 +486,8 @@ onMounted(() => {
   // 否则启动后那次静默检查推来的「新版本 / 已下载」会没人接。
   initUpdateStore();
   void initTelemetry();
-  subscribeTraySwitch();
+  unsubscribeHealthFocus = subscribeHealthFocus();
+  unsubscribeSwitch = subscribeSwitchAccount();
   // 侧栏两个角标是全局信息：直接深链到 /health、/usage 时也要亮，
   // 不能等「进过一次号池」或桌面端后台轮询才加载。
   void loadHealthBadge();
@@ -540,10 +528,10 @@ onBeforeUnmount(() => {
   closeMenu();
   themeObserver?.disconnect();
   themeObserver = null;
-  unsubscribeTray?.();
-  unsubscribeTray = null;
-  unsubscribeTrayFocus?.();
-  unsubscribeTrayFocus = null;
+  unsubscribeHealthFocus?.();
+  unsubscribeHealthFocus = null;
+  unsubscribeSwitch?.();
+  unsubscribeSwitch = null;
   unsubscribeZoom?.();
   unsubscribeZoom = null;
   if (backgroundRefresh !== null) {
@@ -713,7 +701,7 @@ watch(
     <CommandPalette v-if="paletteOpen" @close="paletteOpen = false" />
     <!-- 任务中心：复检 / 续期 / 备份 / 跑活动的结果都留在这里，刷新后仍可回看 -->
     <TaskCenterDrawer v-if="taskDrawerOpen" />
-    <!-- 换号弹层挂在壳层：命令面板 / 托盘发起时，切到任何页面都不会丢流程 -->
+    <!-- 换号弹层挂在壳层：命令面板 / 号池卡片发起时，切到任何页面都不会丢流程 -->
     <SwitchDialog
       :open="switchFlow.open"
       :report="switchFlow.report"

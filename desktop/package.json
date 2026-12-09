@@ -21,6 +21,7 @@
   "//build-hint": "先 set ELECTRON_BUILDER_BINARIES_MIRROR=https://cdn.npmmirror.com/binaries/electron-builder-binaries/ 再 npm run dist",
   "//platform-hint": "PyInstaller 不能交叉编译：打哪个平台的包就要在哪个平台上跑（CI 用 .github/workflows/build-desktop.yml 的矩阵）。",
   "//nsis-hint": "向导语言由 build.nsis 的 language=2052 + installerLanguages=[zh_CN] 决定（不设就是 1033 英文界面）；各页文案在 build/installer.nsh 的 MUI_* define 里。",
+  "//webui-hint": "前端产物由 files 里的 ../web/dist 打进 app.asar/webui，运行时只经 app://chaierww 读取；安装目录里没有独立 webui 目录，后端也不再托管 SPA。",
   "devDependencies": {
     "electron": "^43.8.12",
     "electron-builder": "^26.18.0"
@@ -49,24 +50,18 @@
       "main.js",
       "preload.js",
       "package.json",
-      "assets/tray-light.ico",
-      "assets/tray-light.png",
-      "assets/tray-dark.ico",
-      "assets/tray-dark.png",
-      "assets/trayTemplate.png",
-      "assets/trayTemplate@2x.png"
+      {
+        "from": "../web/dist",
+        "to": "webui",
+        "filter": [
+          "**/*"
+        ]
+      }
     ],
     "extraResources": [
       {
         "from": "backend/dist",
         "to": "backend",
-        "filter": [
-          "**/*"
-        ]
-      },
-      {
-        "from": "../web/dist",
-        "to": "webui",
         "filter": [
           "**/*"
         ]

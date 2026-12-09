@@ -202,6 +202,24 @@ nohup .venv/bin/chaierww >> ~/.chaierww/logs/console.log 2>&1 &
 这种方式不会开机自启，日志仍以 `~/.chaierww/logs/` 下的按天文件为准。
 删服务：`bash scripts/install-linux.sh --uninstall-systemd`（不碰仓库与数据）。
 
+### B5. 升级（源码部署）
+
+一条命令，自动完成「备份数据 → 切代码 → 装依赖 → 重建前端 → 重启 → 健康检查」：
+
+```bash
+bash scripts/update-linux.sh              # 升到 origin/main 最新
+bash scripts/update-linux.sh v2.10.0      # 升到指定 tag
+bash scripts/update-linux.sh --rollback   # 退回上一次升级前的提交
+```
+
+- 脚本会从正在跑的进程里读运行用户、`CHAIERWW_PORT`、`CHAIERWW_HOME`，再以那个用户
+  身份操作文件，**不要用 root 直接 `pip install`**（`.venv`、`web/dist` 会混进 root 属主）。
+- 数据先备份成 `~/.chaierww.bak-<时间戳>`，只保留最近三份。
+- 前端必须重建，否则页面还是旧版；机器上 Node 低于 20.19 时会跳过并提示你在本地
+  `npm run build` 后上传 `web/dist`（也可以用 `--skip-web` 明确跳过）。
+- 重启方式自动识别 Supervisor / systemd / systemd --user，都不是就按裸进程
+  `kill + nohup` 重启，最后用本地 HTTP 请求确认服务真的起来了。
+
 ---
 
 ## 3. CentOS 7
@@ -283,7 +301,7 @@ ssh -L 57910:127.0.0.1:57910 user@服务器
 | :-- | :-- | :-- |
 | `CHAIERWW_HOME` | 数据目录 | `~/.chaierww` |
 | `CHAIERWW_PORT` | 监听端口（host 固定回环，不能改） | `57910`；非法值启动即失败并写 startup-error |
-| `CHAIERWW_WEBUI` | 前端产物目录 | 源码运行时自动找仓库 `web/dist` |
+| `CHAIERWW_WEBUI` | 前端产物目录；设成空串 = 不托管网页（桌面端就是这么用的） | 源码运行时自动找仓库 `web/dist` |
 | `CHAIERWW_TRAE_STATE_DIR` | Trae 登录态目录 | `~/.config/Trae CN/User/globalStorage`（找不到试 `~/.config/Trae`） |
 | `CHAIERWW_WORKBUDDY_STATE_DIR` | WorkBuddy 登录态目录 | `~/.config/CodeBuddyExtension/Data/Public/auth` |
 | `CHAIERWW_TRAE_APP` / `CHAIERWW_WORKBUDDY_APP` | 客户端主程序路径 | 自动在 `/usr/bin`、`/opt` 下找 |

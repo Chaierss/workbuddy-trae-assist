@@ -97,6 +97,37 @@ def test_desktop_token_blocks_local_browser(tmp_path):
         )
 
 
+def test_desktop_token_alone_is_the_desktop_session(tmp_path):
+    """桌面端界面走 app://，API 由主进程反代并注入密钥：那个 Header 就是会话。
+
+    因此含 `/api/auth/session` 在内的 Cookie 都不是必需的；没有 Header 的浏览器
+    依旧拿不到任何东西。
+    """
+    with _client(tmp_path, desktop_token="desktop-secret") as client:
+        assert client.get("/api/scopes").status_code == 403
+        assert (
+            client.get("/api/scopes", headers={DESKTOP_HEADER: "desktop-secret"}).status_code
+            == 200
+        )
+        # 写方法仍要显式声明是本机客户端（反 CSRF），桌面端前端会带。
+        assert (
+            client.post(
+                "/api/accounts/import",
+                json={},
+                headers={DESKTOP_HEADER: "desktop-secret"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/accounts/import",
+                json={},
+                headers={DESKTOP_HEADER: "desktop-secret", CLIENT_HEADER: "web"},
+            ).status_code
+            != 403
+        )
+
+
 def test_desktop_token_keeps_bearer_scripts_working(tmp_path):
     with _client(tmp_path, desktop_token="desktop-secret") as client:
         token = (tmp_path / "api-token").read_text(encoding="utf-8").strip()

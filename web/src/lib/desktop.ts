@@ -102,22 +102,21 @@ export interface DesktopBridge {
     openApp: () => Promise<{ ok: boolean; error?: string }>;
   };
   /**
-   * 托盘换号：同步号池摘要给主进程，并接收托盘发起的切换。
-   * 只传账号标识与展示名，凭据、路径不出渲染进程。
+   * 全局切号快捷键：同步最近使用的 8 个号 id，并接收 Ctrl+Alt+1..8 的切换请求。
+   * 只传账号 id，凭据、路径不出渲染进程。
    */
-  tray?: {
-    syncAccounts: (payload: {
-      items: { id: string; name: string; platform: string; needsAttention: boolean }[];
-      currentId: string;
-    }) => void;
+  accounts?: {
+    sync: (ids: string[]) => void;
     /** 返回取消订阅函数，组件卸载时必须调用。 */
-    onSwitchAccount: (handler: (id: string) => void) => () => void;
-    /** 托盘里点了「处理凭据问题」：跳到号池页。 */
-    onFocusCredentialHealth: (handler: () => void) => () => void;
+    onSwitch: (handler: (id: string) => void) => () => void;
   };
-  /** 凭据问题系统通知：主进程按「每号每天一次」节流。 */
+  /**
+   * 凭据问题系统通知：主进程按「每号每天一次」节流。
+   * onFocus 是「用户点了那条通知」，返回取消订阅函数。
+   */
   health?: {
     notify: (payload: { items: { id: string; name: string }[] }) => void;
+    onFocus?: (handler: () => void) => () => void;
   };
 }
 
