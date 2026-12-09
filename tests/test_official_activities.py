@@ -464,8 +464,11 @@ def test_api_activity_runs_keep_ended_title(client):
         ]
     )
     runs = client.get("/api/activities/runs").json()["runs"]
-    assert runs[0]["title"] == "开学季活动"
-    assert runs[0]["ended"] is True
+    # 流水表在整个测试会话里是共享的：别的用例可能在同一秒写入更新的记录，
+    # 直接取 runs[0] 等于赌排序，只认这个账号自己的那条。
+    mine = [run for run in runs if run["accountId"] == account.id]
+    assert mine and mine[0]["title"] == "开学季活动"
+    assert mine[0]["ended"] is True
 
 
 # ---------- 活跃地图（0.12.0） ----------
