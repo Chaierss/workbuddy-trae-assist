@@ -464,9 +464,14 @@ def test_api_activity_runs_keep_ended_title(client):
         ]
     )
     runs = client.get("/api/activities/runs").json()["runs"]
-    # 流水表在整个测试会话里是共享的：别的用例可能在同一秒写入更新的记录，
-    # 直接取 runs[0] 等于赌排序，只认这个账号自己的那条。
-    mine = [run for run in runs if run["accountId"] == account.id]
+    # 流水表在整个测试会话里是共享的：别的用例可能给同一个号跑过别的活动
+    # （比如一轮「全部签到」），同一个号因此会有多天的多条记录，而同一秒内
+    # 写入的行靠 rowid 定先后并不可靠。这里按活动 key 取自己那条，不赌排序。
+    mine = [
+        run
+        for run in runs
+        if run["accountId"] == account.id and run["key"] == "workbuddy.school"
+    ]
     assert mine and mine[0]["title"] == "开学季活动"
     assert mine[0]["ended"] is True
 
