@@ -14,11 +14,12 @@
  */
 import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs'
 import { join, resolve, relative, extname, basename, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import process from 'node:process'
 
 /** 技能版本。改这里必须同步改 package.json / SKILL.md frontmatter，测试会校验三者一致。 */
-const KEEL_VERSION = '2.2.0'
+const KEEL_VERSION = '2.3.2'
 
 const HELP = `keel 体检
   --root <dir>       项目根（默认 cwd）
@@ -35,7 +36,8 @@ const DEFAULT_CONFIG = {
   wikiDir: 'docs/wiki',
   sourceExts: ['.vue', '.tsx', '.jsx', '.ts', '.js'],
   componentExts: ['.vue', '.tsx', '.jsx', '.svelte'],
-  excludeDirs: ['node_modules', 'dist', 'build', '.git', '.next', 'coverage'],
+  // 只用裸名；点开头的目录（.github/.husky/.vscode…）默认整体跳过，见 walkInto。
+  excludeDirs: ['node_modules', 'dist', 'build', 'coverage'],
   testPatterns: ['.test.', '.spec.', '.stories.'],
   demoSuffix: '.demo',
 }
@@ -114,6 +116,10 @@ function walkInto(absDir, exts, excludeDirs, acc, root) {
   for (const entry of entries) {
     const abs = join(absDir, entry.name)
     if (entry.isDirectory()) {
+      // 点开头的目录默认整体跳过（.github/.husky/.vscode/.workbuddy…）。
+      // 不给单个点目录开放行口子：每接一个工具就得加一条配置，加漏一次就是一次静默漏检。
+      // 需要纳入四件套的文件应放在正规目录里，由 componentsDirs / wikiDir 指定。
+      if (entry.name.startsWith('.')) continue
       if (excludeDirs.includes(entry.name)) continue
       walkInto(abs, exts, excludeDirs, acc, root)
     } else if (entry.isFile()) {
@@ -136,12 +142,14 @@ function main() {
   // 叫 CFG-01 而不是 MODE-01：这里查的是"配置就位且可解析"，与可见性边界无关。
   // 边界（哪些产物 / 谁能开 / 哪些字段）是人的判断，机器判定不了内容对错，所以不设门禁项，
   // 只把它写进 references/visibility.md 的验收清单，由人工逐条过。
+  // 路径取自 --root / cwd，而不是"脚本自己所在的包"：脚本装在项目里，
+  // 它旁边就应该是被检查的 keel/。自检（检查技能本体）用 --root 显式指过去。
   const consoleDir = resolve(root, DEFAULT_CONFIG.consoleDir)
   const configPath = join(consoleDir, 'console.config.json')
   let config = { ...DEFAULT_CONFIG }
   let configReady = false
   if (!existsSync(consoleDir)) {
-    push('CFG-01', 'error', `缺少 ${DEFAULT_CONFIG.consoleDir}/ 目录（唯一真相源应集中在此）`)
+    push('CFG-01', 'error', `缺少 ${posix(consoleDir)}（唯一真相源应集中在此；--root 或 cwd 指错了也会这样）`)
   } else {
     const loaded = readJson(configPath)
     if (loaded.ok) {
@@ -526,9 +534,11 @@ function main() {
   const warns = issues.filter((i) => i.level === 'warn')
 
   if (args.json) {
-    console.log(JSON.stringify({ root: posix(root), issues, stats, usage }, null, 2))
+    console.log(JSON.stringify({ root: posix(root), consoleDir: posix(consoleDir), issues, stats, usage }, null, 2))
   } else {
-    console.log(`\nkeel 体检 · ${posix(root)}\n`)
+    // 报告头打印实际读配置的目录：指错 --root 时能一眼看出"找不到 keel/"是路径问题，不是项目没装。
+    console.log(`\nkeel 体检 · ${posix(root)}`)
+    console.log(`配置：${posix(consoleDir)}\n`)
     const mark = { ok: '  ok  ', error: ' error', warn: ' warn ', info: ' info ' }
     for (const issue of issues) {
       console.log(`[${mark[issue.level]}] ${issue.id}  ${issue.message}`)
@@ -557,4 +567,11 @@ function safeRead(abs) {
   return content
 }
 
-main()
+// 只在被当作 CLI 直接执行时运行。被 import 时（测试、其他工具、宿主插件适配层）
+// 只导出函数，不打印、不退出 —— 否则一次 import 就会把整份报告打出来再 process.exit。
+// 与 preflight-scan.mjs 的 SELF 判断保持一致。
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main()
+}
+
+export { main, walkFiles, walkInto, readJson, parseArgs, compareVersion, DEFAULT_CONFIG, KEEL_VERSION }

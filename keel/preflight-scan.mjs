@@ -42,7 +42,9 @@ const TEXT_EXTS = new Set([
 ])
 
 const DEFAULT_EXCLUDE = new Set([
-  'node_modules', 'dist', 'build', '.git', '.next', 'coverage', 'vendor',
+  // 只用裸名。点开头的目录不在这里统一跳过 —— 安全扫描漏掉 .github/workflows/ 或 .husky/
+  // 比多扫几个文件危险得多；.git 对象库在 walk() 里单独排除。
+  'node_modules', 'dist', 'build', 'coverage', 'vendor',
   '__pycache__', '.venv', 'venv', 'target', '.idea', '.vscode', 'logs', '.ruff_cache',
 ])
 
@@ -279,6 +281,9 @@ function walk(absDir, root, exclude, acc) {
     const abs = join(absDir, entry.name)
     if (entry.isDirectory()) {
       if (exclude.has(entry.name)) continue
+      // 安全检查不能静默漏掉点目录：.github/workflows/ 里的 shell、.husky/ 里的钩子
+      // 都可能带凭证或危险命令。只跳过 .git 本身（对象库，不是源码），其余照扫。
+      if (entry.name === '.git') continue
       walk(abs, root, exclude, acc)
     } else if (entry.isFile()) {
       const ext = extname(entry.name).toLowerCase()
@@ -345,6 +350,15 @@ function main() {
         : [config.srcDir || 'src', 'backend', 'frontend', 'app', 'server', 'api'].filter((d) =>
             existsSync(join(root, d)),
           )
+
+    // 仓库根的 CI 与钩子目录必须扫：密钥最先露在这些地方（workflow 里的 token、
+    // husky 钩子里的凭据、IDE 配置里的路径）。它们不在 src 里，不补就永远是盲区。
+    const ROOT_DOT_DIRS = ['.github', '.husky', '.gitlab', '.circleci', '.buildkite', '.vscode', '.idea']
+    for (const dir of ROOT_DOT_DIRS) {
+      if (scanDirs.includes(dir)) continue
+      if (!existsSync(join(root, dir))) continue
+      scanDirs.push(dir)
+    }
 
     const exclude = new Set([...(config.excludeDirs || []), ...DEFAULT_EXCLUDE])
     if (args.includeDist) {
@@ -525,4 +539,10 @@ function main() {
   process.exit(exitCode)
 }
 
-main()
+// 只在被当作 CLI 直接执行时运行。被 import 时（测试、其他工具、宿主插件适配层）
+// 只导出函数，不打印、不退出。与 console-check.mjs 保持一致。
+if (process.argv[1] && resolve(process.argv[1]) === SELF) {
+  main()
+}
+
+export { main, walk, collectFiles, loadIgnore, readJsonSafe, parseArgs, RULES, TEXT_EXTS, DEFAULT_EXCLUDE }

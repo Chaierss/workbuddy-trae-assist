@@ -1,15 +1,39 @@
 {
   "$comment": "keel 的扫描范围。路径一律相对仓库根、正斜杠。version = 本文件结构版本；keelVersion = 这份模板来自哪个技能版本，升级体检靠它比对（见 references/upgrading.md）。",
   "version": 1,
-  "keelVersion": "2.2.0",
+  "keelVersion": "2.3.2",
   "consoleDir": "keel",
   "srcDir": "web/src",
-  "apiSourceDirs": ["src"],
-  "scanDirs": ["web/src", "src", "desktop"],
-  "componentsDirs": ["web/src/components"],
+  "apiSourceDirs": [
+    "src"
+  ],
+  "scanDirs": [
+    "web/src",
+    "src",
+    "desktop"
+  ],
+  "componentsDirs": [
+    "web/src/components"
+  ],
   "wikiDir": "docs",
-  "sourceExts": [".vue", ".ts", ".js"],
-  "excludeDirs": ["node_modules", "dist", "build", ".git", "coverage", ".venv", "__pycache__"],
-  "testPatterns": [".test.", ".spec.", ".stories."],
+  "sourceExts": [
+    ".vue",
+    ".ts",
+    ".js"
+  ],
+  "excludeDirs": [
+    "node_modules",
+    "dist",
+    "build",
+    ".git",
+    "coverage",
+    ".venv",
+    "__pycache__"
+  ],
+  "testPatterns": [
+    ".test.",
+    ".spec.",
+    ".stories."
+  ],
   "demoSuffix": ".demo"
 }
