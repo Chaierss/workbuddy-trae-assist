@@ -254,6 +254,39 @@ def test_capture_then_apply_creates_conversation(env):
     assert len(_rows(env["db"], "uid-b")) == 1
 
 
+def test_apply_materializes_session_without_body(env):
+    """空正文会话是合法状态，不能把整轮同步标成「部分会话落地失败」。
+
+    客户端 5.13 会留下只有索引行、没有 jsonl 的会话（中断 / 空会话 / 正文被清理）。
+    旧逻辑把空 sha 当成镜像缺失，每次落地都记一次失败。
+    """
+    a = env["make"]("uid-a", "账号甲")
+    b = env["make"]("uid-b", "账号乙")
+    cid = "15151515-1515-1515-1515-151515151515"
+    _seed_session(env["db"], cid, "uid-a", "(无标题)", cwd="C:/work/ws-a")
+
+    env["engine"].capture(SCOPE, a.id)
+    stored = [dict(item) for item in env["engine"]._sync.items(a.id)]
+    assert len(stored) == 1 and stored[0]["content_sha256"] == ""
+    # 新版采集不再把空会话分发给其它账号；这里补一条历史遗留的待应用记录。
+    env["engine"]._sync.upsert_many(
+        b.id, [{**stored[0], "local_cid": None, "applied_at": None}]
+    )
+    env["engine"]._sync.refresh_counts(b.id)
+
+    applied = env["engine"].apply(SCOPE, b.id)
+    assert applied.state == "ok"
+    assert applied.counts["failed"] == 0
+    assert applied.counts["created"] == 1
+
+    rows = _rows(env["db"], "uid-b")
+    assert len(rows) == 1
+    new_cid = rows[0][0]
+    body = env["projects"] / "C-work-ws-a" / f"{new_cid}.jsonl"
+    assert body.read_text(encoding="utf-8") == ""
+    assert env["engine"].items(SCOPE, b.id)[0]["pending"] is False
+
+
 def test_apply_copies_session_companion_state(env):
     """上下文用量等伴生状态要跟着会话落地到目标账号。"""
     a = env["make"]("uid-a", "账号甲")

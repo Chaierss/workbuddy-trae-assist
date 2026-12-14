@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+import chaierww.adapters.workbuddy as workbuddy_module
 from chaierww.adapters.base import NotLoggedIn, StateUnreadable
 from chaierww.adapters.workbuddy import (
     STATE_FILENAME,
@@ -445,5 +446,75 @@ def test_plan_switch_warns_when_key_mismatch(adapter, tmp_path, monkeypatch):
     plan = adapter.plan_switch(keyed_payload("uid-B", "old-key"))
 
     assert any("解不开" in warning for warning in plan.warnings)
+
+
+def _isolated_auth_layout(tmp_path, monkeypatch):
+    """把客户端配置根与旧目录都指到临时目录，避免受测试机真实安装影响。"""
+    config = tmp_path / "config"
+    legacy = tmp_path / "legacy" / "auth"
+    legacy.mkdir(parents=True)
+    (legacy / STATE_FILENAME).write_bytes(payload(UID_A))
+    monkeypatch.setenv("WORKBUDDY_CONFIG_DIR", str(config))
+    monkeypatch.delenv("CODEBUDDY_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CHAIERWW_WORKBUDDY_STATE_DIR", raising=False)
+    monkeypatch.setattr(workbuddy_module, "_legacy_auth_dir", lambda: legacy)
+    return config / "auth", legacy
+
+
+def test_resolve_auth_dir_follows_client_migration(tmp_path, monkeypatch):
+    """客户端升级后只认新目录：迁移标记一出现，就必须跟着写新目录。"""
+    modern, legacy = _isolated_auth_layout(tmp_path, monkeypatch)
+
+    # 还没迁移：老客户端仍读旧目录，写旧目录才有效。
+    assert workbuddy_module.resolve_auth_dir() == legacy
+
+    modern.mkdir(parents=True)
+    (modern / f"{STATE_FILENAME}.migrated").write_text("{}", encoding="utf-8")
+    assert workbuddy_module.resolve_auth_dir() == modern
+
+    # 登出标记同样代表客户端已经认领新目录（info 可能已被清掉）。
+    (modern / f"{STATE_FILENAME}.migrated").unlink()
+    (modern / f"{STATE_FILENAME}.logged-out").write_bytes(b"")
+    assert workbuddy_module.resolve_auth_dir() == modern
+
+
+def test_resolve_auth_dir_defaults_to_modern_when_nothing_exists(tmp_path, monkeypatch):
+    """从没登录过时新建就要建在对的位置，否则首次切号又会写到旧目录。"""
+    modern, legacy = _isolated_auth_layout(tmp_path, monkeypatch)
+    (legacy / STATE_FILENAME).unlink()
+
+    assert workbuddy_module.resolve_auth_dir() == modern
+
+
+def test_adapter_relocates_after_client_migration(tmp_path, monkeypatch):
+    """长期驻留的适配器要自己跟上迁移，不能等重启。"""
+    modern, legacy = _isolated_auth_layout(tmp_path, monkeypatch)
+    instance = WorkBuddyAdapter()
+    monkeypatch.setattr(instance, "is_running", lambda: False)
+
+    assert instance.state_dir() == legacy
+    assert instance.import_current().external_id == UID_A
+
+    modern.mkdir(parents=True)
+    (modern / STATE_FILENAME).write_bytes(payload("uid-B"))
+    (modern / f"{STATE_FILENAME}.migrated").write_text("{}", encoding="utf-8")
+
+    assert instance.state_dir() == modern
+    assert instance.import_current().external_id == "uid-B"
+
+
+def test_history_files_ignore_client_markers(adapter):
+    """``.migrated`` / ``.device-report`` 不是历史登录态，不能混进预演的 keep 列表。"""
+    state_file = adapter.state_dir() / STATE_FILENAME
+    state_file.write_bytes(payload(UID_A))
+    history = adapter.state_dir() / f"{STATE_FILENAME}.bak.20261201"
+    history.write_bytes(payload("uid-old"))
+    for suffix in (".logged-out", ".migrated", ".device-report"):
+        (adapter.state_dir() / f"{STATE_FILENAME}{suffix}").write_bytes(b"")
+    (adapter.state_dir() / f"{STATE_FILENAME}.abc.observation.json").write_text(
+        "{}", encoding="utf-8"
+    )
+
+    assert adapter._history_files() == [history]
 
 

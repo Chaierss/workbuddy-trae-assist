@@ -15,7 +15,7 @@ import {
 import SectionCard from "../../components/SectionCard.vue";
 import ConfirmDialog from "../../components/ConfirmDialog.vue";
 import StatusPill from "../../components/StatusPill.vue";
-import { clientDetections, health, savePreferences } from "../../stores/app";
+import { clientDetections, clientHost, health, savePreferences } from "../../stores/app";
 import { t, type MessageKey } from "../../lib/i18n";
 import { api, type MetricsFunnel, type RestoreResult } from "../../api";
 import { isDesktop } from "../../lib/desktop";
@@ -46,8 +46,18 @@ const boundaries: BoundaryItem[] = [
   { titleKey: "env.boundary4.title", descKey: "env.boundary4.desc", icon: EyeOff },
 ];
 
+/**
+ * 服务端部署没有桌面宿主：客户端状态不是「未安装」这种可修的缺项，
+ * 而是本来就不该有，文案要与号池页保持一致。
+ */
+const serverlessHost = computed(
+  () => clientHost.value !== null && !clientHost.value.desktop,
+);
+
 function statusText(client: { installed: boolean; loggedIn: boolean; running: boolean }): string {
-  if (!client.installed) return t("detect.notInstalled");
+  if (!client.installed) {
+    return serverlessHost.value ? t("accounts.clients.serverless") : t("detect.notInstalled");
+  }
   if (!client.loggedIn) return t("detect.notLoggedIn");
   return client.running ? t("detect.running") : t("detect.ready");
 }

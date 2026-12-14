@@ -11,6 +11,7 @@ import {
   type ActivityRun,
   type ActivityToday,
   type ClientDetection,
+  type ClientHost,
   type CredentialHealth,
   type CreditInfo,
   type Detection,
@@ -31,6 +32,8 @@ export const scope = ref("workbuddy-cn");
 export const scopes = ref<ScopeInfo[]>([]);
 export const detection = ref<Detection | null>(null);
 export const clientDetections = ref<ClientDetection[]>([]);
+/** 本机宿主：`desktop=false` 即服务端部署，切号 / 客户端同步按不可用处理。 */
+export const clientHost = ref<ClientHost | null>(null);
 export const accounts = ref<Account[]>([]);
 export const credits = ref<Record<string, CreditInfo>>({});
 export const creditsLoading = ref(false);
@@ -291,7 +294,12 @@ export const clientRunning = computed(() => detection.value?.running === true);
 
 export const switchBlockedReason = computed(() => {
   if (!detection.value) return t("state.detecting");
-  if (!detection.value.installed) return t("state.clientMissing");
+  if (!detection.value.installed) {
+    // 服务端部署：没有也不该有本机客户端。别把用户引到「去设置装客户端」，
+    // 直接说明切号不可用、账号请用扫码或凭据导入。
+    if (clientHost.value && !clientHost.value.desktop) return t("state.serverNoClient");
+    return t("state.clientMissing");
+  }
   return null;
 });
 
@@ -302,6 +310,8 @@ export const switchBlockedReason = computed(() => {
  */
 export const switchBlockedAction = computed<"redetect" | "settings" | null>(() => {
   if (!detection.value) return "redetect";
+  // 服务器上没有客户端可装，跳到「设置 → 环境」也解决不了，不给假动作。
+  if (clientHost.value && !clientHost.value.desktop) return null;
   if (!detection.value.installed) return "settings";
   return null;
 });
@@ -362,8 +372,10 @@ export function loadDetections(): Promise<void> {
     try {
       const data = await api.detectAll();
       clientDetections.value = data.clients;
+      clientHost.value = data.host ?? null;
     } catch {
       clientDetections.value = [];
+      clientHost.value = null;
     }
   });
 }

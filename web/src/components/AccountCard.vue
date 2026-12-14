@@ -61,6 +61,8 @@ const props = defineProps<{
   isolation?: IsolationItem | null;
   /** 号池里同号记录的总条数（含自己）：>1 时显示「同号 ×N」角标。 */
   duplicateCount?: number;
+  /** 本机是否有可读取的桌面客户端：服务端部署时没有，隐藏「从客户端导入」。 */
+  clientImportable?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -865,6 +867,7 @@ function formatCredits(value: number | null): string {
         {{ t("accounts.credential.reloginNow") }}
       </button>
       <button
+        v-if="clientImportable !== false"
         type="button"
         class="inline-flex flex-1 items-center justify-center gap-1 rounded-control border border-line bg-surface px-2 py-[3px] text-caption text-ink-soft transition-colors hover:border-line-strong hover:text-ink disabled:opacity-50"
         :disabled="busy"

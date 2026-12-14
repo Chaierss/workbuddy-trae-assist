@@ -61,6 +61,7 @@ import {
   activityPulse,
   attentionCount,
   clientDetections,
+  clientHost,
   credentialHealth,
   credentialIssueAccounts,
   credits,
@@ -1228,6 +1229,14 @@ const pendingClients = computed(() =>
       ),
   ),
 );
+/**
+ * 服务端部署（Linux 服务器等）：本机没有上游桌面客户端，也不该引导去装。
+ * 相关入口（下载 / 从客户端导入）统一按这一处判断收敛，避免各处口径漂移。
+ */
+const serverlessHost = computed(
+  () => clientHost.value !== null && !clientHost.value.desktop,
+);
+
 /** 一个平台的客户端状态：只展示可行动的一步（下载 / 启动 / 扫码 / 入池）。 */
 interface ClientRow {
   scope: string;
@@ -1248,12 +1257,15 @@ const clientRows = computed<ClientRow[]>(() => {
       label: client.label || platformLabel(client.platform),
     };
     if (!client.installed) {
+      // 服务端部署没有桌面宿主：不提示下载，说明账号从哪来即可。
       rows.push({
         ...base,
         tone: "normal",
-        status: t("accounts.clients.notInstalled"),
-        action: client.downloadUrl ? "download" : "",
-        href: client.downloadUrl ?? undefined,
+        status: serverlessHost.value
+          ? t("accounts.clients.serverless")
+          : t("accounts.clients.notInstalled"),
+        action: serverlessHost.value ? "" : client.downloadUrl ? "download" : "",
+        href: serverlessHost.value ? undefined : client.downloadUrl ?? undefined,
       });
       continue;
     }
@@ -2449,6 +2461,7 @@ const confirmText = computed(() => {
           :stability="stabilityRows[account.id] ?? null"
           :isolation="isolationRows[account.id] ?? null"
           :duplicate-count="duplicateCountById[account.id] ?? 0"
+          :client-importable="!serverlessHost"
           :density="density"
           class="h-full"
           @switch="(account) => openSwitch(account, 'manual')"

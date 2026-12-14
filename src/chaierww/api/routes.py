@@ -4,6 +4,7 @@ import contextlib
 import json
 import logging
 import math
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -592,14 +593,27 @@ def launch_client(request: Request, scope: str) -> dict[str, Any]:
         raise _handle(exc) from exc
 
 
+def _client_host() -> dict[str, Any]:
+    """本机能不能跑上游桌面客户端。
+
+    下载链接只给 Windows / macOS：Linux 服务器上装的是本工具的服务端，
+    把 Windows 安装包推给它是错的方向。``desktop=False`` 时界面改成
+    「服务端部署」说法，并隐藏下载 / 切号入口。
+    """
+    desktop = sys.platform in ("win32", "darwin")
+    return {"platform": sys.platform, "desktop": desktop}
+
+
 @router.get("/detection", summary="合并检测所有已实现客户端，含引导下载链接", tags=["基础"])
 def detect_all(request: Request) -> dict[str, Any]:
     """一次返回所有已实现平台的安装/运行/登录状态 + 引导下载链接。
 
     号池页顶部的安装检测状态条依赖这里：不区分平台，逐项列出，
     未安装的附下载链接（含邀请码），已安装未登录的提示登录。
+    ``host`` 说明本机是否是桌面宿主：服务器部署没有客户端，界面据此换成
+    「扫码 / 凭据导入」的说明，而不是引导下载安装包。
     """
-    return {"clients": _detection_items(request)}
+    return {"clients": _detection_items(request), "host": _client_host()}
 
 
 def _detection_items(request: Request) -> list[dict[str, Any]]:
@@ -640,7 +654,10 @@ def _detection_items(request: Request) -> list[dict[str, Any]]:
                 "appPath": app_path,
                 "message": message,
                 "currentAccountId": current,
-                "downloadUrl": DOWNLOAD_LINKS.get(scope.platform),
+                # 非桌面宿主（Linux 服务器）不推安装包：那会把 Windows 客户端装到服务器上。
+                "downloadUrl": (
+                    DOWNLOAD_LINKS.get(scope.platform) if _client_host()["desktop"] else None
+                ),
                 "slots": _slot_items(adapter),
                 "localPorts": (
                     local_listening_ports(adapter.matches_process)
@@ -1071,6 +1088,10 @@ def _import_scope(request: Request, scope: str | None) -> str:
     for key, adapter in request.app.state.adapters.items():
         if adapter.detect().logged_in:
             return key
+    if not _client_host()["desktop"]:
+        # 服务端部署本来就没有客户端可登录：别让用户去装一个装不上的东西，
+        # 直接指向本工具自己的两个入口。
+        raise NotLoggedIn("没有检测到已登录的客户端；服务端部署请用扫码登录或粘贴登录态导入")
     raise NotLoggedIn("没有检测到已登录的客户端，请先在客户端登录后再导入")
 
 

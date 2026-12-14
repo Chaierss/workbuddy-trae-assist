@@ -55,6 +55,8 @@ export const chromeZh = {
 
   "state.detecting": "正在检测客户端状态",
   "state.clientMissing": "未检测到客户端",
+  "state.serverNoClient":
+    "服务端部署：本机没有 WorkBuddy / Trae 客户端，切号不可用；账号请用扫码登录或凭据导入",
 
   "common.off": "已关闭",
   "common.save": "保存",
@@ -264,6 +266,8 @@ export const chromeEn = {
 
   "state.detecting": "Checking client status",
   "state.clientMissing": "No client detected",
+  "state.serverNoClient":
+    "Server deployment: no WorkBuddy / Trae client on this host, so switching is unavailable. Add accounts by QR sign-in or credential import.",
 
   "common.off": "Off",
   "common.save": "Save",

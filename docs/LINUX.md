@@ -303,12 +303,24 @@ ssh -L 57910:127.0.0.1:57910 user@服务器
 | `CHAIERWW_PORT` | 监听端口（host 固定回环，不能改） | `57910`；非法值启动即失败并写 startup-error |
 | `CHAIERWW_WEBUI` | 前端产物目录；设成空串 = 不托管网页（桌面端就是这么用的） | 源码运行时自动找仓库 `web/dist` |
 | `CHAIERWW_TRAE_STATE_DIR` | Trae 登录态目录 | `~/.config/Trae CN/User/globalStorage`（找不到试 `~/.config/Trae`） |
-| `CHAIERWW_WORKBUDDY_STATE_DIR` | WorkBuddy 登录态目录 | `~/.config/CodeBuddyExtension/Data/Public/auth` |
+| `CHAIERWW_WORKBUDDY_STATE_DIR` | WorkBuddy 登录态目录 | `~/.workbuddy/auth`（5.13+；老客户端回退到 `~/.local/share/CodeBuddyExtension/Data/Public/auth`） |
 | `CHAIERWW_TRAE_APP` / `CHAIERWW_WORKBUDDY_APP` | 客户端主程序路径 | 自动在 `/usr/bin`、`/opt` 下找 |
 | `CHAIERWW_API_GUARD=0` | **关闭**接口守卫 | 开。只在完全隔离的环境里用，关掉等于本机任何程序都能调接口 |
 
 路径猜不中时（比如客户端装在自定义目录），优先用上面四个变量显式指定，
 别去改代码。
+
+### 服务器上没有 WorkBuddy / Trae 客户端
+
+这是服务端部署的**正常形态**，不是故障，也不需要装客户端：
+
+- **照常可用**：号池管理、扫码登录添加账号、粘贴 token / 登录态文件导入、活动、
+  用量、积分、网关转发、账号库备份与恢复。凭据校验走的是上游接口，不依赖本机客户端。
+- **按设计不可用**：切号、会话同步、网页版登录态同步、客户端登录态快照。
+  这些动作的前提是本机运行着客户端、有可读写的登录态目录；服务器上两者都不存在。
+  界面会显示「服务端部署，无需客户端」，计划任务里对应条目写「本机未安装客户端，跳过」。
+- 服务器上换号没有实际意义（没有客户端可写）。需要多个号轮流使用时，用**网关的
+  账号池与指定账号**能力，而不是切号；要改本机登录态，请在客户端所在的电脑上装桌面端。
 
 ---
 

@@ -10,7 +10,7 @@ import {
   type SyncItem,
   type SyncReport,
 } from "../../api";
-import { loadPreferences, preferences as prefs, savePreferences } from "../../stores/app";
+import { clientHost, loadPreferences, preferences as prefs, savePreferences } from "../../stores/app";
 import { t } from "../../lib/i18n";
 
 /**
@@ -46,6 +46,14 @@ const conversationsSupported = computed(() =>
   Object.values(supported.value).some((item) => item.conversations),
 );
 
+/**
+ * 服务端部署没有本机客户端：会话同步读的就是客户端本地库，这里一件也做不了。
+ * 直接说清楚并关掉入口，比留一排永远失败（或空跑）的按钮好。
+ */
+const serverlessHost = computed(
+  () => clientHost.value !== null && !clientHost.value.desktop,
+);
+
 async function loadStatus(): Promise<void> {
   loading.value = true;
   try {
@@ -77,6 +85,8 @@ onActivated(async () => {
   } catch {
     // 偏好读不到时开关保持禁用，不影响会话状态展示。
   }
+  // 服务端部署没有客户端可采，不发这一轮请求。
+  if (serverlessHost.value) return;
   void loadStatus();
 });
 
@@ -189,6 +199,12 @@ function formatBytes(bytes: number): string {
 <template>
   <div class="space-y-4">
     <SectionCard :title="t('sync.title')" :subtitle="t('sync.subtitle')">
+      <p
+        v-if="serverlessHost"
+        class="mb-3 rounded-control bg-line-soft/50 px-3 py-2 text-caption leading-relaxed text-muted"
+      >
+        {{ t("sync.serverless") }}
+      </p>
       <div class="flex items-start justify-between gap-4">
         <div class="min-w-0">
           <p class="text-body-sm font-medium text-ink">{{ t("sync.master.label") }}</p>
@@ -198,7 +214,7 @@ function formatBytes(bytes: number): string {
         </div>
         <ToggleSwitch
           :model-value="prefs?.sessionSyncEnabled ?? false"
-          :disabled="!prefs || busy === 'prefs'"
+          :disabled="!prefs || busy === 'prefs' || serverlessHost"
           @update:model-value="toggleEnabled"
         />
       </div>
@@ -209,7 +225,7 @@ function formatBytes(bytes: number): string {
         <p>{{ t("sync.cap.boundary") }}</p>
       </div>
 
-      <p v-if="!conversationsSupported" class="mt-3 text-caption text-warn">
+      <p v-if="!conversationsSupported && !serverlessHost" class="mt-3 text-caption text-warn">
         {{ t("sync.unavailable") }}
       </p>
       <p v-if="blobBytes" class="mt-2 text-caption text-muted">
@@ -217,7 +233,11 @@ function formatBytes(bytes: number): string {
       </p>
     </SectionCard>
 
-    <SectionCard :title="t('sync.accounts.title')" :subtitle="t('sync.accounts.subtitle')">
+    <SectionCard
+      v-if="!serverlessHost"
+      :title="t('sync.accounts.title')"
+      :subtitle="t('sync.accounts.subtitle')"
+    >
       <p
         v-if="message"
         class="mb-3 rounded-control px-3 py-2 text-caption leading-relaxed"

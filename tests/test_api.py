@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -372,6 +373,30 @@ def test_import_without_scope_and_nobody_logged_in_is_409(client, monkeypatch):
     assert "登录" in response.json()["detail"]
 
 
+def test_import_on_server_host_points_to_qr_or_json(client, monkeypatch):
+    """服务端部署没有客户端可登录：报错要指向本工具自己的导入入口，而不是让用户去装客户端。"""
+    from chaierww.adapters.base import Detection
+    from chaierww.api import routes
+
+    for adapter in client.app.state.adapters.values():
+        monkeypatch.setattr(
+            adapter,
+            "detect",
+            lambda: Detection(
+                installed=False, running=False, logged_in=False,
+                state_dir=None, app_path=None, current_external_id=None,
+            ),
+        )
+    monkeypatch.setattr(routes, "_client_host", lambda: {"platform": "linux", "desktop": False})
+
+    response = client.post("/api/accounts/import", json={})
+
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert "扫码" in detail
+    assert "粘贴" in detail
+
+
 def test_detection_lists_implemented_clients_with_download_urls(client, monkeypatch):
     from chaierww.adapters.base import Detection
 
@@ -390,9 +415,11 @@ def test_detection_lists_implemented_clients_with_download_urls(client, monkeypa
     # 只有已实现的作用域才会出现在合并检测里
     scopes = {c["scope"] for c in clients}
     assert scopes == {"workbuddy-cn", "trae-cn"}
-    # 每个客户端都带引导下载链接（含邀请码）
+    # 只有桌面宿主才给安装包链接：Linux 服务器上推 Windows 安装包是错的方向。
+    desktop = body["host"]["desktop"]
+    assert desktop is (sys.platform in ("win32", "darwin"))
     for item in clients:
-        assert item["downloadUrl"]
+        assert bool(item["downloadUrl"]) is desktop
         assert item["installed"] is False
 
 

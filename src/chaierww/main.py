@@ -349,7 +349,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 }
             lines: list[str] = []
             for scope_key in ("workbuddy-cn", "trae-cn"):
-                if scope_key not in adapters:
+                adapter = adapters.get(scope_key)
+                if adapter is None:
+                    continue
+                # 服务器部署没有本机客户端：说清楚是「没有」而不是「没登录」，
+                # 否则用户会以为要去服务器上扫码登录。
+                try:
+                    installed = adapter.detect().installed
+                except Exception:  # noqa: BLE001 - 探测失败按「有客户端」处理，交给下一步判定
+                    installed = True
+                if not installed:
+                    lines.append(f"{scope_key}：本机未安装客户端，跳过")
                     continue
                 uid = engine.current_uid(scope_key)
                 account = repository.get_by_external(scope_key, uid) if uid else None

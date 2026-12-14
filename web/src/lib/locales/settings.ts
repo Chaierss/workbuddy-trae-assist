@@ -331,6 +331,8 @@ export const settingsZh = {
   "sync.cap.webview": "网页版登录态：仅 WorkBuddy，切换时随账号一起铺回。",
   "sync.cap.boundary": "边界：一期不跨设备、不跨平台、不实时；凭据仍受系统加密保护。",
   "sync.unavailable": "该平台没有本地会话库，一期不支持会话同步。",
+  "sync.serverless":
+    "服务端部署没有本机客户端，读不到客户端会话库，会话同步与网页版登录态不适用。账号请用扫码或粘贴登录态导入。",
   "sync.storage": "镜像正文占用 {size}",
   "sync.done": "已完成",
   "sync.loading": "正在读取同步状态…",
@@ -723,6 +725,8 @@ export const settingsEn = {
   "sync.cap.boundary":
     "Boundary: no cross-device, cross-platform or realtime sync in phase one; credentials stay OS-encrypted.",
   "sync.unavailable": "This platform has no local session store, so session sync is unsupported.",
+  "sync.serverless":
+    "A server deployment has no local client, so there is no client session store to read; session sync and web login state do not apply. Add accounts by QR sign-in or pasted session JSON.",
   "sync.storage": "Mirror text uses {size}",
   "sync.done": "Done",
   "sync.loading": "Reading sync status…",

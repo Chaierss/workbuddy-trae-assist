@@ -1,10 +1,16 @@
 """WorkBuddy（国内版）适配器。
 
-观察到的登录态结构（2026-10-19 只读探查）：
+登录态位置（2026-12-14 按客户端 5.13.1 的加载代码复核）：
 
-    <LOCALAPPDATA>/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info
+    5.13 起：<配置根>/auth/workbuddy-desktop.info      —— 配置根默认 ``~/.workbuddy``
+    5.12 及以前：<LOCALAPPDATA>/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info
 
-是一个 JSON 文件，含 account / accounts / allAccounts / auth 四个部分。
+客户端升级到 5.13 时会**就地迁移**：新目录里出现 info / ``.logged-out`` / ``.migrated``
+任一，就只认新目录，旧文件留在原处不再读取。因此「写旧路径」在升级后等于没切 ——
+账号还是登录页那个，界面看起来就是「切号失效」。本模块按同一套判据定位目录，
+并在每次操作时重新解析，客户端升级后无需重启本工具。
+
+登录态是一个 JSON 文件，含 account / accounts / allAccounts / auth 四个部分。
 其中 nickname、phoneNumber、accessToken、refreshToken 都是平台加密后的信封
 （形如 {"$wbEncrypted": 1, "envelope": "..."}），本工具**不解密也不解析**。
 
@@ -60,6 +66,14 @@ KEYBLOB_FILENAME = "keyblob"
 LOGOUT_MARKER_SUFFIX = ".logged-out"
 #: 观测账本后缀。文件名 = ``<info>.<sha256(origin)[:16]>.observation.json``。
 OBSERVATION_SUFFIX = ".observation.json"
+#: 5.13 的迁移完成标记 ``<info>.migrated``：出现即表示旧目录只作历史备份。
+MIGRATED_MARKER_SUFFIX = ".migrated"
+#: 设备上报标记 ``<info>.device-report``：内容含账号 uid，不能当历史登录态。
+DEVICE_REPORT_SUFFIX = ".device-report"
+#: 登录态目录名（5.13 起在配置根下）。
+AUTH_DIR_NAME = "auth"
+#: 客户端自己读取的配置根覆盖变量，顺序与客户端一致。
+CONFIG_DIR_ENVS = ("WORKBUDDY_CONFIG_DIR", "CODEBUDDY_CONFIG_DIR")
 # 只按可执行文件名匹配客户端主程序，禁止用子串匹配整条路径：
 # `~/.workbuddy/binaries/python/...` 这类运行时路径同样含 "workbuddy"，
 # 子串判断会把 chaierww 自身后端等无关进程一并杀掉。
@@ -130,6 +144,65 @@ def _workbuddy_home() -> Path:
     """``~/.workbuddy``：客户端 5.9.2 起的用户级数据根。"""
     raw = os.environ.get("USERPROFILE")
     return (Path(raw) if raw else Path.home()) / ".workbuddy"
+
+
+def _config_dir() -> Path:
+    """客户端自己的配置根。5.13 起支持环境变量覆盖，登录态目录挂在它下面。"""
+    for name in CONFIG_DIR_ENVS:
+        raw = os.environ.get(name)
+        if raw and raw.strip():
+            return Path(raw.strip()).expanduser()
+    return _workbuddy_home()
+
+
+def _legacy_auth_dir() -> Path:
+    """5.12 及以前的登录态目录。找不到 LOCALAPPDATA 时按家目录推断，不抛错。"""
+    if os.name == "nt":
+        raw = os.environ.get("LOCALAPPDATA")
+        base = Path(raw) if raw else Path.home() / "AppData" / "Local"
+        return base / "CodeBuddyExtension" / "Data" / "Public" / "auth"
+    return (
+        Path.home()
+        / ".local"
+        / "share"
+        / "CodeBuddyExtension"
+        / "Data"
+        / "Public"
+        / "auth"
+    )
+
+
+def _auth_dir_ready(directory: Path) -> bool:
+    """这个目录是否已经被客户端「认领」为登录态目录。
+
+    与客户端的 ``resolveSettledState`` 同口径：出现 info、登出标记或迁移标记任一即可。
+    只看文件名，不读内容 —— 客户端运行中可能锁着 info。
+    """
+    return any(
+        (directory / name).exists()
+        for name in (
+            STATE_FILENAME,
+            STATE_FILENAME + LOGOUT_MARKER_SUFFIX,
+            STATE_FILENAME + MIGRATED_MARKER_SUFFIX,
+        )
+    )
+
+
+def resolve_auth_dir() -> Path:
+    """按客户端 5.13 的迁移规则定位登录态目录。
+
+    优先级刻意与客户端一致，避免出现「本工具写一份、客户端读另一份」：
+
+    1. 新目录（``<配置根>/auth``）已有 info / 登出标记 / 迁移标记 → 只认新目录；
+    2. 新目录还没被认领、旧目录有登录态 → 仍写旧目录（老客户端读得到，
+       新客户端下次启动会把它迁过去）；
+    3. 两边都没有 → 用新目录（客户端 5.13 起就建在这里，新建也建在对的地方）。
+    """
+    modern = _config_dir() / AUTH_DIR_NAME
+    if _auth_dir_ready(modern):
+        return modern
+    legacy = _legacy_auth_dir()
+    return legacy if _auth_dir_ready(legacy) else modern
 
 
 def _keyblob_key_ids(path: Path | None = None) -> set[str]:
@@ -214,10 +287,10 @@ def _local_appdata() -> Path:
     return Path(raw)
 
 
-def _config_home() -> Path:
-    """Linux 的配置根：XDG_CONFIG_HOME，缺省 ``~/.config``。"""
-    raw = os.environ.get("XDG_CONFIG_HOME")
-    return Path(raw) if raw else Path.home() / ".config"
+def _state_dir() -> Path:
+    """登录态目录：显式覆盖优先，否则按客户端自己的迁移标记定位。"""
+    override = os.environ.get("CHAIERWW_WORKBUDDY_STATE_DIR")
+    return Path(override).expanduser() if override else resolve_auth_dir()
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,7 +394,7 @@ def _launcher_for(app: Path) -> Path:
 
 
 def _windows_paths() -> WorkBuddyPaths:
-    state_dir = _local_appdata() / "CodeBuddyExtension" / "Data" / "Public" / "auth"
+    state_dir = _state_dir()
     # 装在非默认位置（比如自选盘符）的用户用这个变量指定，比猜路径可靠。
     override = os.environ.get("CHAIERWW_WORKBUDDY_APP")
     bases = (
@@ -354,17 +427,12 @@ def _windows_paths() -> WorkBuddyPaths:
 
 
 def _linux_paths() -> WorkBuddyPaths:
-    """Linux：Electron 的 appData 落在 ``~/.config``，与 Windows 的 LocalAppData 对齐。
+    """Linux：5.13 起登录态与 Windows 同构，都在 ``<配置根>/auth``。
 
     客户端若没有 Linux 版，这里会表现为「未安装」——检测只看路径存不存在，
     不会因为猜不到目录就报错；路径确实不同时用 ``CHAIERWW_WORKBUDDY_STATE_DIR`` 覆盖。
     """
-    override_dir = os.environ.get("CHAIERWW_WORKBUDDY_STATE_DIR")
-    state_dir = (
-        Path(override_dir)
-        if override_dir
-        else _config_home() / "CodeBuddyExtension" / "Data" / "Public" / "auth"
-    )
+    state_dir = _state_dir()
     override_app = os.environ.get("CHAIERWW_WORKBUDDY_APP")
     candidates = tuple(
         c
@@ -502,12 +570,27 @@ class WorkBuddyAdapter:
     scope = "workbuddy-cn"
 
     def __init__(self, paths: WorkBuddyPaths | None = None) -> None:
+        self._fixed_paths = paths
         self._paths = paths or default_paths()
+
+    def _locate(self) -> WorkBuddyPaths:
+        """取当前有效的路径。
+
+        客户端升级（5.13）会把登录态从旧目录迁到 ``<配置根>/auth``，并留下迁移标记；
+        同时也会把主程序换到新的 ``versions/<版本>`` 目录。只在启动时解析一次，
+        升级后就会一直读旧登录态、用旧主程序取密钥 —— 用户看到的就是「切号失效」。
+        因此这里每次都重新解析，让长期驻留的桌面端自己跟上；
+        显式注入路径（测试 / 排障）时保持不动。
+        """
+        if self._fixed_paths is not None:
+            return self._fixed_paths
+        self._paths = default_paths()
+        return self._paths
 
     # ---------- 探测 ----------
 
     def state_dir(self) -> Path:
-        return self._paths.state_dir
+        return self._locate().state_dir
 
     # ---------- 上游兼容雷达（只读，不含任何凭据值） ----------
 
@@ -517,7 +600,7 @@ class WorkBuddyAdapter:
         只收集键路径，不碰值：登录态文件里的令牌都是加密信封，但即便将来变成明文，
         这份探测也不会把它们带出去。
         """
-        state_file = self._paths.state_file
+        state_file = self._locate().state_file
         missing: list[str] = []
         detail = ""
         document: object = None
@@ -548,11 +631,11 @@ class WorkBuddyAdapter:
     # ---------- 登录态文件族（5.9.2 起由一个文件变成「文件 + 标记 + 账本」） ----------
 
     def _logout_marker(self) -> Path:
-        state_file = self._paths.state_file
+        state_file = self._locate().state_file
         return state_file.with_name(state_file.name + LOGOUT_MARKER_SUFFIX)
 
     def _observation_files(self) -> list[Path]:
-        state_file = self._paths.state_file
+        state_file = self._locate().state_file
         if not state_file.parent.is_dir():
             return []
         return sorted(state_file.parent.glob(f"{state_file.name}.*{OBSERVATION_SUFFIX}"))
@@ -600,7 +683,7 @@ class WorkBuddyAdapter:
         return removed
 
     def app_path(self) -> Path | None:
-        for candidate in self._paths.app_candidates:
+        for candidate in self._locate().app_candidates:
             if candidate.is_file():
                 return candidate
         return None
@@ -620,8 +703,9 @@ class WorkBuddyAdapter:
         return _is_client_process(name.lower(), exe.lower())
 
     def detect(self) -> Detection:
+        paths = self._locate()
         app = self.app_path()
-        state_file = self._paths.state_file
+        state_file = paths.state_file
         running = self.is_running()
 
         if app is None and not state_file.exists():
@@ -664,7 +748,7 @@ class WorkBuddyAdapter:
             installed=True,
             running=running,
             logged_in=logged_in,
-            state_dir=self._paths.state_dir,
+            state_dir=paths.state_dir,
             app_path=app,
             message=message,
             current_external_id=current_external_id,
@@ -677,13 +761,15 @@ class WorkBuddyAdapter:
 
         `slot_adapter()` 对未适配位一律报错 —— 宁可不切，也不往没实测过的路径写。
         """
+        paths = self._locate()
+        app = self.app_path()
         desktop = Slot(
             key="desktop",
             label="桌面端",
             writable=True,
-            installed=self.app_path() is not None or self._paths.state_file.exists(),
-            state_file=self._paths.state_file,
-            app_path=self.app_path(),
+            installed=app is not None or paths.state_file.exists(),
+            state_file=paths.state_file,
+            app_path=app,
         )
         unadapted = tuple(
             Slot(key=key, label=label, writable=False, installed=False, reason=reason)
@@ -702,7 +788,7 @@ class WorkBuddyAdapter:
     # ---------- 导入 ----------
 
     def import_current(self) -> ImportedAccount:
-        state_file = self._paths.state_file
+        state_file = self._locate().state_file
         if self._logout_marker().exists():
             # 标记存在时客户端不会使用 info，导出的会是一份「已失效」的凭据。
             raise NotLoggedIn(
@@ -737,7 +823,7 @@ class WorkBuddyAdapter:
         就是本机当前登录的号，信封能用本机 protector key 解开，昵称就能回到号池。
         解不开（号是别处导入的）返回空显示名，调用方保留原值，不写「用户 uin」。
         """
-        state_file = self._paths.state_file
+        state_file = self._locate().state_file
         if not state_file.is_file():
             return None
         try:
@@ -787,7 +873,7 @@ class WorkBuddyAdapter:
     # ---------- 切换 ----------
 
     def plan_switch(self, payload: bytes) -> SwitchPlan:
-        state_file = self._paths.state_file
+        state_file = self._locate().state_file
         warnings: list[str] = []
 
         if state_file.exists():
@@ -858,21 +944,32 @@ class WorkBuddyAdapter:
         return tuple(items)
 
     def _history_files(self) -> list[Path]:
-        if not self._paths.state_dir.is_dir():
+        """同目录下客户端自己留的历史登录态。
+
+        5.9.2 起同目录混进了标记与账本（``.logged-out`` / ``.migrated`` /
+        ``.device-report`` / ``.observation.json``），它们不是「旧登录态」，
+        列进预演会让人误以为切号会改它们。
+        """
+        paths = self._locate()
+        if not paths.state_dir.is_dir():
             return []
-        current = self._paths.state_file.name
-        marker = self._logout_marker().name
+        current = paths.state_file.name
+        auxiliary = (
+            LOGOUT_MARKER_SUFFIX,
+            OBSERVATION_SUFFIX,
+            MIGRATED_MARKER_SUFFIX,
+            DEVICE_REPORT_SUFFIX,
+        )
         return sorted(
             p
-            for p in self._paths.state_dir.glob(f"{current.split('.')[0]}.*")
+            for p in paths.state_dir.glob(f"{current.split('.')[0]}.*")
             if p.is_file()
             and p.name != current
-            and p.name != marker
-            and not p.name.endswith(OBSERVATION_SUFFIX)
+            and not p.name.endswith(auxiliary)
         )
 
     def apply_switch(self, payload: bytes) -> None:
-        target = self._paths.state_file
+        target = self._locate().state_file
         target.parent.mkdir(parents=True, exist_ok=True)
 
         # 先写同目录临时文件再原子替换：避免写到一半留下损坏的登录态。
@@ -906,7 +1003,7 @@ class WorkBuddyAdapter:
 
     def plan_token_switch(self, account: dict) -> SwitchPlan:
         """token 账号切换预演：与文件切换同样只写认证文件，但内容是构造出来的。"""
-        state_file = self._paths.state_file
+        state_file = self._locate().state_file
         warnings: list[str] = []
         files = (
             PlannedFile(
@@ -1029,7 +1126,7 @@ class WorkBuddyAdapter:
         return all_accounts
 
     def _read_existing(self) -> dict:
-        state_file = self._paths.state_file
+        state_file = self._locate().state_file
         if not state_file.exists():
             return {}
         try:
@@ -1045,7 +1142,7 @@ class WorkBuddyAdapter:
         if self._logout_marker().exists():
             return False
         try:
-            raw = self._paths.state_file.read_bytes()
+            raw = self._locate().state_file.read_bytes()
             external_id, _, _ = parse_identity(raw)
         except (OSError, StateUnreadable, NotLoggedIn):
             return False
@@ -1117,14 +1214,14 @@ class WorkBuddyAdapter:
 
     def snapshot_root(self) -> Path:
         """备份范围 = 整个 auth 目录（含客户端自己的历史备份）。"""
-        return self._paths.state_dir
+        return self._locate().state_dir
 
     def restore_from(self, source_dir: Path) -> None:
         """用备份目录精确还原 auth 目录。
 
         先把当前文件挪开（而不是直接删），出错还能拿回来。
         """
-        target = self._paths.state_dir
+        target = self._locate().state_dir
         target.mkdir(parents=True, exist_ok=True)
         staging = target / ".chaierww-restore-old"
         if staging.exists():

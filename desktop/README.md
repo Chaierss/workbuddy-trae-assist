@@ -95,7 +95,7 @@ Linux 的登录态路径与覆盖变量：
 | 客户端 | 默认路径 | 覆盖变量 |
 | --- | --- | --- |
 | Trae CN | `~/.config/Trae CN/User/globalStorage`（找不到时试 `~/.config/Trae`） | `CHAIERWW_TRAE_STATE_DIR` |
-| WorkBuddy | `~/.config/CodeBuddyExtension/Data/Public/auth` | `CHAIERWW_WORKBUDDY_STATE_DIR` |
+| WorkBuddy | `~/.workbuddy/auth`（5.13+；老客户端回退到 `~/.local/share/CodeBuddyExtension/Data/Public/auth`） | `CHAIERWW_WORKBUDDY_STATE_DIR` |
 
 客户端主程序位置猜不中时，用 `CHAIERWW_TRAE_APP` / `CHAIERWW_WORKBUDDY_APP` 显式指定。
 

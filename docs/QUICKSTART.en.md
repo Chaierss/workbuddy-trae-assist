@@ -15,6 +15,8 @@ From download to your first successful account switch. No terminal, no admin rig
   desktop build** — run the backend from source instead, see
   [desktop notes](../desktop/README.md#centos-用户先读这一段).
 - At least one client installed and signed in: WorkBuddy (China) or Trae (China).
+  A pure server deployment (no client) does not need this; see
+  [Linux deployment](LINUX.md) for what still works there.
 - Switching restarts the target client: **quit it yourself first**. The tool refuses to
   write while the client is running — that is a safeguard, not a bug.
 

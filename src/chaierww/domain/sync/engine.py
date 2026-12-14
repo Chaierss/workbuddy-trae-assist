@@ -190,6 +190,25 @@ def _json_safe(value: Any) -> Any:
     return value if isinstance(value, (str, int, float, bool)) or value is None else None
 
 
+def _workspace_folder(cwd: str) -> str:
+    """把会话的 cwd 映射成客户端 ``projects/`` 下的工作区目录名。
+
+    客户端规则：去掉盘符冒号、路径分隔符统一换成 ``-``。
+    没有 jsonl 的会话（中断、空会话）采集时拿不到目录名，只能从 cwd 反推；
+    先按大小写不敏感匹配已有目录，避免在 Linux / 大小写改动后多出一个重复分组。
+    """
+    name = (cwd or "").strip().replace(":", "").replace("\\", "-").replace("/", "-")
+    if not name:
+        return ""
+    try:
+        for existing in projects_dir().iterdir():
+            if existing.is_dir() and existing.name.lower() == name.lower():
+                return existing.name
+    except OSError:
+        pass
+    return name
+
+
 class SyncEngine:
     def __init__(
         self,
@@ -335,10 +354,14 @@ class SyncEngine:
 
             # 把本次采到的会话分发给同一作用域里的其它账号（各一份「待应用」记录）。
             # 这样目标账号在切过去之前就已经知道自己该补哪些会话。
-            if items:
-                pending = [
-                    {**item, "local_cid": None, "applied_at": None} for item in items
-                ]
+            # 空正文（只有索引行、没有 jsonl）不分发：复制过去只是一条空会话，
+            # 会在目标账号侧栏里凭空多出一条无名记录；软删除则照常分发，否则删不掉。
+            pending = [
+                {**item, "local_cid": None, "applied_at": None}
+                for item in items
+                if item.get("content_sha256") or item.get("deleted_at")
+            ]
+            if pending:
                 for other in self._repo.list_accounts(scope):
                     if other.id == account.id:
                         continue
@@ -879,11 +902,21 @@ class SyncEngine:
         space_cache: dict[str, str] | None = None,
     ) -> tuple[bool, str]:
         meta = SyncRepository.meta(item)
-        mirror = self._blobs.get(item.get("content_sha256") or "")
-        if mirror is None:
-            return False, "镜像正文缺失或校验失败"
+        # 空正文是**合法状态**：客户端会留下只有索引行、没有 jsonl 的会话
+        # （中断、空会话、正文被清理过）。以前把空 sha 当成「镜像缺失」，
+        # 每次落地都把它记成失败，整轮同步因此被标成「部分会话落地失败」。
+        sha = str(item.get("content_sha256") or "")
+        mirror = ""
+        if sha:
+            mirror = self._blobs.get(sha) or ""
+            if not mirror:
+                return False, "镜像正文缺失或校验失败"
 
         workspace = str(meta.get("workspace") or item.get("workspace") or "").strip()
+        if not workspace:
+            columns_hint = meta.get("columns")
+            if isinstance(columns_hint, dict):
+                workspace = _workspace_folder(str(columns_hint.get("cwd") or ""))
         if not workspace:
             return False, "缺少工作区目录，无法定位正文存放位置"
         dest = projects_dir() / workspace / f"{new_cid}.jsonl"

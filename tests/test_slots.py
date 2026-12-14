@@ -165,13 +165,17 @@ def test_linux_trae_state_dir_override_wins(monkeypatch, tmp_path):
     assert paths.state_dir == tmp_path / "custom"
 
 
-def test_linux_workbuddy_paths_follow_xdg(monkeypatch, tmp_path):
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+def test_linux_workbuddy_paths_follow_client_config_dir(monkeypatch, tmp_path):
+    """5.13 起登录态挂在客户端配置根下的 auth 目录，Linux 与 Windows 同构。"""
+    monkeypatch.setenv("WORKBUDDY_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.delenv("CODEBUDDY_CONFIG_DIR", raising=False)
     monkeypatch.delenv("CHAIERWW_WORKBUDDY_STATE_DIR", raising=False)
+    # 隔离本机真实旧目录，避免测试结果取决于跑测试的机器装没装过老客户端。
+    monkeypatch.setattr(
+        workbuddy_module, "_legacy_auth_dir", lambda: tmp_path / "legacy-absent"
+    )
 
     paths = workbuddy_module._linux_paths()
 
-    assert paths.state_dir == (
-        tmp_path / "CodeBuddyExtension" / "Data" / "Public" / "auth"
-    )
+    assert paths.state_dir == tmp_path / "config" / "auth"
     assert paths.state_file.name == STATE_FILENAME

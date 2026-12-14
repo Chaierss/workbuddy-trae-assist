@@ -707,6 +707,12 @@ export interface LocalPorts {
   reason: string;
 }
 
+/** 本机宿主：`desktop=false` 表示服务端部署，没有（也不该装）上游客户端。 */
+export interface ClientHost {
+  platform: string;
+  desktop: boolean;
+}
+
 export interface ClientDetection {
   scope: string;
   platform: string;
@@ -2001,7 +2007,8 @@ export const api = {
     request<Detection>(`/api/detect?scope=${encodeURIComponent(scope)}`),
 
   /** 合并检测：一次返回所有已实现客户端的安装/运行/登录状态 + 引导下载链接。 */
-  detectAll: () => request<{ clients: ClientDetection[] }>("/api/detection"),
+  detectAll: () =>
+    request<{ clients: ClientDetection[]; host: ClientHost }>("/api/detection"),
 
   /** 启动未运行的客户端；已运行 / 未安装会原样返回原因，不重复拉起。 */
   launchClient: (scope: string) =>
