@@ -642,6 +642,14 @@ def _detection_items(request: Request) -> list[dict[str, Any]]:
             state_dir = None
             current = None
 
+        conflict: dict[str, object] | None = None
+        checker = getattr(adapter, "legacy_state_conflict", None)
+        if checker is not None:
+            try:
+                conflict = checker()
+            except Exception:  # noqa: BLE001 - 分叉检测只是提示，失败不该影响检测结果
+                conflict = None
+
         items.append(
             {
                 "scope": key,
@@ -654,6 +662,8 @@ def _detection_items(request: Request) -> list[dict[str, Any]]:
                 "appPath": app_path,
                 "message": message,
                 "currentAccountId": current,
+                # 新旧目录都留着不同的登录态：界面据此提示「可能还在读旧文件」。
+                "legacyStateConflict": conflict,
                 # 非桌面宿主（Linux 服务器）不推安装包：那会把 Windows 客户端装到服务器上。
                 "downloadUrl": (
                     DOWNLOAD_LINKS.get(scope.platform) if _client_host()["desktop"] else None

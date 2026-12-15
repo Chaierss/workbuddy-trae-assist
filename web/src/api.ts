@@ -91,6 +91,8 @@ export interface SyncAccountStatus {
   /** 还没铺进这个账号客户端的条数。 */
   pending: number;
   conflicts: number;
+  /** 只有索引、没有正文的会话：正常状态，不当成缺正文。 */
+  empty?: number;
   lastCapturedAt: string | null;
   lastAppliedAt: string | null;
   lastError: string;
@@ -99,7 +101,13 @@ export interface SyncAccountStatus {
 export interface SyncStatus {
   scope: string;
   supported: { conversations: boolean; webview: boolean };
-  totals: { accounts: number; items: number; pending: number; conflicts: number };
+  totals: {
+    accounts: number;
+    items: number;
+    pending: number;
+    conflicts: number;
+    empty?: number;
+  };
   /** 镜像正文占用的磁盘字节数。 */
   blobBytes: number;
   accounts: SyncAccountStatus[];
@@ -725,8 +733,19 @@ export interface ClientDetection {
   message: string;
   currentAccountId: string | null;
   downloadUrl: string | null;
+  /** 新旧登录态目录各有一份不同的 info 时的对比信息；正常为 null。 */
+  legacyStateConflict?: LegacyStateConflict | null;
   slots: ClientSlot[];
   localPorts: LocalPorts;
+}
+
+/** 旧目录里残留的另一份登录态：只提示，不删除（可能是旧版本工具写的）。 */
+export interface LegacyStateConflict {
+  path: string;
+  activePath: string;
+  /** 旧文件比新文件还新，说明还有程序在往旧目录写。 */
+  staleIsNewer: boolean;
+  staleUpdatedAt: string;
 }
 
 /** 一键启动客户端的结果：已运行 / 未安装都不算失败，`message` 给人看。 */

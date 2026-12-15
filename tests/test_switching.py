@@ -306,6 +306,43 @@ def test_switch_can_relaunch(world):
     assert world["adapter"].launched is True
 
 
+def test_switch_confirms_what_client_actually_reads(world, monkeypatch):
+    """启动后要问客户端自己：认到的确实是目标账号才算确认。"""
+    account = world["add"]("uid-B")
+    seen: list[str] = []
+
+    def confirm(external_id: str):
+        seen.append(external_id)
+        return True, "客户端已启动并认到了目标账号"
+
+    monkeypatch.setattr(world["adapter"], "confirm_client_account", confirm, raising=False)
+
+    report = world["engine"].execute(SCOPE, account.id, relaunch=True)
+
+    assert seen == ["uid-B"]
+    step = next(item for item in report.steps if item.step == "客户端确认")
+    assert step.ok is True
+    assert not any("没有认到" in warning for warning in report.warnings)
+
+
+def test_switch_warns_when_client_reads_another_account(world, monkeypatch):
+    """客户端启动后仍认旧账号：不判切换失败（文件已写对），但要显式告警。"""
+    account = world["add"]("uid-B")
+    monkeypatch.setattr(
+        world["adapter"],
+        "confirm_client_account",
+        lambda external_id: (False, "客户端里显示的还是原账号"),
+        raising=False,
+    )
+
+    report = world["engine"].execute(SCOPE, account.id, relaunch=True)
+
+    assert report.state == "succeeded"
+    step = next(item for item in report.steps if item.step == "客户端确认")
+    assert step.ok is False
+    assert "客户端里显示的还是原账号" in report.warnings
+
+
 def test_switch_can_leave_client_stopped(world):
     """用户关掉「切换后自动重启」：退出客户端但不再拉起，并在报告里说明。"""
     account = world["add"]("uid-B")

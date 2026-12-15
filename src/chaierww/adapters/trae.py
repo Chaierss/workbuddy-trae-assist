@@ -26,6 +26,7 @@ import contextlib
 import json
 import os
 import shutil
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -441,6 +442,27 @@ class TraeAdapter:
 
     def state_dir(self) -> Path:
         return self._paths.state_dir
+
+    def confirm_client_account(self, external_id: str, timeout: float = 15.0) -> tuple[bool, str]:
+        """启动客户端后回读它认到的账号，确认切换真的被客户端接受。
+
+        与 WorkBuddy 同一套口径：读不到目标账号就说「未确认」，
+        不因为回读自己的写入成功就宣称切换完成。
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            with contextlib.suppress(Exception):
+                result = self.detect()
+                if result.running and result.current_external_id == external_id:
+                    return True, "客户端已启动并认到了目标账号"
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
+        return False, (
+            f"客户端已启动，但 {int(timeout)} 秒内没有认到目标账号。"
+            "如果客户端里显示的还是原账号，说明它读的不是本工具写入的登录态："
+            "到「设置 → 环境」核对目录后反馈"
+        )
 
     # ---------- 上游兼容雷达（只读，不含任何凭据值） ----------
 

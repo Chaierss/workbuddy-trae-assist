@@ -275,9 +275,9 @@ class SyncEngine:
                 report.state = "unavailable"
                 report.error = "该平台没有本地会话库，一期不支持会话同步"
                 report.add("能力检查", "unavailable", report.error)
-                self._sync.update_state(
-                    account_id, state=SYNC_IDLE, last_error=report.error
-                )
+                # 能力不支持不是故障：不在账号行上留一条永远消不掉的错误，
+                # 否则会话同步页会把 Trae 的每个号都标成异常。
+                self._sync.update_state(account_id, state=SYNC_IDLE, last_error="")
                 return report
 
             job_id = (
@@ -1123,16 +1123,26 @@ class SyncEngine:
         states = {row["account_id"]: row for row in self._sync.state_rows(scope)}
         accounts = self._repo.list_accounts(scope)
         rows: list[dict[str, Any]] = []
-        totals = {"accounts": len(accounts), "items": 0, "pending": 0, "conflicts": 0}
+        totals = {
+            "accounts": len(accounts),
+            "items": 0,
+            "pending": 0,
+            "conflicts": 0,
+            # 只有索引行、没有正文的会话：正常状态（中断 / 空会话 / 正文被清理），
+            # 单独计数，免得被误读成「镜像缺正文」。
+            "empty": 0,
+        }
         for account in accounts:
             state = states.get(account.id, {})
             items = self._sync.items(account.id)
             conflicts = len([item for item in items if item.get("conflict_sha256")])
+            empty = len([item for item in items if int(item.get("content_bytes") or 0) == 0])
             total = int(state.get("items_total") or len(items))
             pending = int(state.get("items_pending") or 0)
             totals["items"] += total
             totals["pending"] += pending
             totals["conflicts"] += conflicts
+            totals["empty"] += empty
             rows.append(
                 {
                     "accountId": account.id,
@@ -1143,6 +1153,7 @@ class SyncEngine:
                     "items": total,
                     "pending": pending,
                     "conflicts": conflicts,
+                    "empty": empty,
                     "lastCapturedAt": state.get("last_captured_at"),
                     "lastAppliedAt": state.get("last_applied_at"),
                     "lastError": state.get("last_error", ""),

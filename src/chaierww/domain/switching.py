@@ -581,6 +581,14 @@ class SwitchEngine:
             if not leave_stopped and (relaunch or was_running):
                 launched = adapter.launch()
                 run.add("重启客户端", launched, "已重启" if launched else "未能启动，请手动打开")
+                # 启动后回读一次：确认客户端真的读到了刚写入的登录态。
+                # 只认适配器显式提供的确认能力，避免给不支持的平台编一个「已确认」。
+                confirmer = getattr(adapter, "confirm_client_account", None)
+                if launched and confirmer is not None:
+                    confirmed, detail = self._confirm_client(confirmer, account.external_id)
+                    run.add("客户端确认", confirmed, detail)
+                    if not confirmed:
+                        warnings.append(detail)
             elif was_running:
                 run.add("重启客户端", True, "客户端已退出；按设置未自动重启，需要时可在概览页打开")
 
@@ -600,6 +608,22 @@ class SwitchEngine:
                 snapshot_id=snapshot.id,
                 migration=migration,
                 warnings=tuple(warnings),
+            )
+
+    @staticmethod
+    def _confirm_client(confirmer: Any, external_id: str) -> tuple[bool, str]:
+        """让客户端自己回答「现在是哪个号」。
+
+        写到哪、回读一致，只能证明本工具自洽；客户端若读的是另一个目录，
+        用户看到的就是「切了没反应」。这里用适配器的探测结果对账，
+        确认失败不把已完成的切换判成失败，但会作为警告显式返回。
+        """
+        try:
+            return confirmer(external_id)
+        except Exception as exc:  # noqa: BLE001 - 确认只是最后一道对账，不能反过来毁掉切换结果
+            return False, (
+                f"客户端确认失败（{type(exc).__name__}: {exc}）；"
+                "请查看客户端当前登录的是否为目标账号"
             )
 
     def _rollback_and_report(

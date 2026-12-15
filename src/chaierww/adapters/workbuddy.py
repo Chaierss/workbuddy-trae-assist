@@ -592,6 +592,62 @@ class WorkBuddyAdapter:
     def state_dir(self) -> Path:
         return self._locate().state_dir
 
+    def confirm_client_account(self, external_id: str, timeout: float = 15.0) -> tuple[bool, str]:
+        """启动客户端后回读它认到的账号，确认切换真的被客户端接受。
+
+        5.13 改过登录态目录；本工具写得对、回读也一致，但客户端读的若是别处，
+        用户看到的就是「切了没反应」。这里轮询客户端自己的探测结果，
+        读不到目标账号就明确说「未确认」，不冒充成功。
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            with contextlib.suppress(Exception):
+                result = self.detect()
+                if result.running and result.current_external_id == external_id:
+                    return True, "客户端已启动并认到了目标账号"
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
+        return False, (
+            f"客户端已启动，但 {int(timeout)} 秒内没有认到目标账号。"
+            "如果客户端里显示的还是原账号，说明它读的不是本工具写入的目录："
+            "到「设置 → 环境」核对登录态目录，并把该路径反馈出来"
+        )
+
+    def legacy_state_conflict(self) -> dict[str, object] | None:
+        """新旧两个登录态目录各有一份不同的 info 时，返回旧文件的对比信息。
+
+        只读判断，不删除、不移动任何文件：旧文件可能是别的程序（旧版本工具、
+        客户端升级过程）留下的，删掉反而丢证据。给界面一条「分叉」提示即可。
+        """
+        from datetime import UTC, datetime
+
+        modern = _config_dir() / AUTH_DIR_NAME
+        legacy = _legacy_auth_dir()
+        try:
+            if modern.resolve() == legacy.resolve():
+                return None
+        except OSError:
+            return None
+        active = modern / STATE_FILENAME
+        stale = legacy / STATE_FILENAME
+        try:
+            if not active.is_file() or not stale.is_file():
+                return None
+            if active.read_bytes() == stale.read_bytes():
+                return None
+            active_mtime = active.stat().st_mtime
+            stale_mtime = stale.stat().st_mtime
+        except OSError:
+            return None
+        # 旧文件比新文件还新，说明还有程序在往旧目录写 —— 这是最值得提醒的一种分叉。
+        return {
+            "path": str(stale),
+            "activePath": str(active),
+            "staleIsNewer": stale_mtime > active_mtime,
+            "staleUpdatedAt": datetime.fromtimestamp(stale_mtime, UTC).isoformat(),
+        }
+
     # ---------- 上游兼容雷达（只读，不含任何凭据值） ----------
 
     def probe_client(self) -> ClientProbe:

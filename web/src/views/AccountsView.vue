@@ -1237,6 +1237,19 @@ const serverlessHost = computed(
   () => clientHost.value !== null && !clientHost.value.desktop,
 );
 
+/**
+ * 旧目录里残留的另一份登录态：客户端 5.13 之后只认新目录，
+ * 旧文件被谁写着都说明「两份登录态分叉」，切号看着成功、客户端不跟随多源于此。
+ */
+const legacyConflicts = computed(() =>
+  clientDetections.value
+    .filter((client) => client.legacyStateConflict)
+    .map((client) => ({
+      label: client.label || platformLabel(client.platform),
+      ...client.legacyStateConflict!,
+    })),
+);
+
 /** 一个平台的客户端状态：只展示可行动的一步（下载 / 启动 / 扫码 / 入池）。 */
 interface ClientRow {
   scope: string;
@@ -2005,6 +2018,17 @@ const confirmText = computed(() => {
     <p v-if="localPortsNote" class="mt-2 text-caption text-muted">
       {{ localPortsNote }}
     </p>
+
+    <!-- 登录态分叉：新旧目录各有一份不同的 info，先提示再让用户重切一次 -->
+    <div
+      v-if="legacyConflicts.length"
+      class="mt-3 space-y-1 rounded-card border border-warn/30 bg-warn-soft px-4 py-2.5 text-caption leading-relaxed text-warn"
+    >
+      <p v-for="item in legacyConflicts" :key="item.path">
+        {{ t("accounts.clients.legacyConflict", { label: item.label, path: item.path }) }}
+        <span v-if="item.staleIsNewer">{{ t("accounts.clients.legacyStaleWriter") }}</span>
+      </p>
+    </div>
 
     <!-- 客户端状态条：每个平台给出当前状态与下一步动作（下载 / 启动 / 扫码 / 入池） -->
     <div

@@ -78,6 +78,10 @@ export const accountsZh = {
   "accounts.clients.pending": "已登录未入池",
   "accounts.clients.inPool": "已入池",
   "accounts.clients.current": "使用中",
+  "accounts.clients.legacyConflict":
+    "{label} 的旧客户端目录里还留着一份不同的登录态（{path}）。切号只改新目录；如果客户端里显示的还是原账号，请用本版重新切一次。",
+  "accounts.clients.legacyStaleWriter":
+    "这份旧文件比新文件还新，说明可能还有旧版本程序在往旧目录写，退出旧版本后重试。",
   "accounts.clients.launch": "启动",
   "accounts.clients.launching": "启动中…",
   "accounts.clients.launched": "已启动客户端",
@@ -561,6 +565,10 @@ export const accountsEn = {
   "accounts.clients.pending": "signed in, not in pool",
   "accounts.clients.inPool": "in pool",
   "accounts.clients.current": "in use",
+  "accounts.clients.legacyConflict":
+    "The legacy client folder for {label} still holds a different login state ({path}). Switching only writes the new folder; if the client still shows the old account, switch once more with this version.",
+  "accounts.clients.legacyStaleWriter":
+    "That legacy file is newer than the active one, so an older build may still be writing there. Quit it and try again.",
   "accounts.clients.launch": "Launch",
   "accounts.clients.launching": "Launching…",
   "accounts.clients.launched": "Client launched",

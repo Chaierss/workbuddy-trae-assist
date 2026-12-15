@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 
 import pytest
@@ -484,6 +485,72 @@ def test_resolve_auth_dir_defaults_to_modern_when_nothing_exists(tmp_path, monke
     (legacy / STATE_FILENAME).unlink()
 
     assert workbuddy_module.resolve_auth_dir() == modern
+
+
+def test_legacy_state_conflict_reports_diverged_copy(tmp_path, monkeypatch):
+    """新旧目录各有一份不同的登录态时提示分叉；只是副本或只有一份都不提示。"""
+    modern, legacy = _isolated_auth_layout(tmp_path, monkeypatch)
+    modern.mkdir(parents=True)
+    active = modern / STATE_FILENAME
+    active.write_bytes(payload(UID_A))
+    stale = legacy / STATE_FILENAME
+    adapter = WorkBuddyAdapter(
+        paths=WorkBuddyPaths(state_dir=modern, state_file=active, app_candidates=())
+    )
+
+    # 内容一模一样：只是副本，不算分叉。
+    stale.write_bytes(payload(UID_A))
+    assert adapter.legacy_state_conflict() is None
+
+    # 旧文件还比新文件新：说明可能仍有程序在往旧目录写。
+    os.utime(active, (1_700_000_000, 1_700_000_000))
+    stale.write_bytes(payload(UID_A, uin="330128657222"))
+    conflict = adapter.legacy_state_conflict()
+
+    assert conflict is not None
+    assert conflict["path"] == str(stale)
+    assert conflict["activePath"] == str(active)
+    assert conflict["staleIsNewer"] is True
+
+
+def test_legacy_state_conflict_ignores_single_copy(tmp_path, monkeypatch):
+    """新目录还没有 info（客户端刚装好、没登录）时不该报分叉。"""
+    modern, _legacy = _isolated_auth_layout(tmp_path, monkeypatch)
+    modern.mkdir(parents=True)
+    adapter = WorkBuddyAdapter(
+        paths=WorkBuddyPaths(
+            state_dir=modern, state_file=modern / STATE_FILENAME, app_candidates=()
+        )
+    )
+
+    assert adapter.legacy_state_conflict() is None
+
+
+def test_confirm_client_account_matches_running_uid(adapter, monkeypatch):
+    """客户端认到的账号与目标一致才算确认；不一致要明确说「没认到」。"""
+    from chaierww.adapters.base import Detection
+
+    def detection(uid: str | None):
+        return Detection(
+            installed=True,
+            running=True,
+            logged_in=True,
+            state_dir=None,
+            app_path=None,
+            current_external_id=uid,
+        )
+
+    monkeypatch.setattr(adapter, "detect", lambda: detection(UID_A))
+    assert adapter.confirm_client_account(UID_A, timeout=0) == (
+        True,
+        "客户端已启动并认到了目标账号",
+    )
+
+    monkeypatch.setattr(adapter, "detect", lambda: detection("other-uid"))
+    ok, detail = adapter.confirm_client_account(UID_A, timeout=0)
+    assert ok is False
+    assert "没有认到目标账号" in detail
+
 
 
 def test_adapter_relocates_after_client_migration(tmp_path, monkeypatch):

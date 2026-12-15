@@ -28,6 +28,8 @@ const SCOPES = ["workbuddy-cn", "trae-cn"];
 const statuses = ref<Record<string, SyncAccountStatus>>({});
 const supported = ref<Record<string, { conversations: boolean; webview: boolean }>>({});
 const blobBytes = ref(0);
+/** 只有索引、没有正文的会话条数：正常状态，单独说明而不是当成错误。 */
+const emptyItems = ref(0);
 const loading = ref(false);
 const busy = ref("");
 const message = ref("");
@@ -60,11 +62,15 @@ async function loadStatus(): Promise<void> {
     const next: Record<string, SyncAccountStatus> = {};
     const caps: Record<string, { conversations: boolean; webview: boolean }> = {};
     let bytes = 0;
+    let empty = 0;
     for (const scope of SCOPES) {
       try {
         const data = await api.syncStatus(scope);
         caps[scope] = data.supported;
         bytes = Math.max(bytes, data.blobBytes);
+        // 平台没有本地会话库时不具备这项能力：别把每个号都列成一行「不支持」。
+        if (!data.supported.conversations) continue;
+        empty = Math.max(empty, data.totals.empty ?? 0);
         for (const row of data.accounts) next[row.accountId] = row;
       } catch {
         // 某个平台取不到就跳过，不冒充「已同步」。
@@ -73,6 +79,7 @@ async function loadStatus(): Promise<void> {
     statuses.value = next;
     supported.value = caps;
     blobBytes.value = bytes;
+    emptyItems.value = empty;
   } finally {
     loading.value = false;
   }
@@ -230,6 +237,9 @@ function formatBytes(bytes: number): string {
       </p>
       <p v-if="blobBytes" class="mt-2 text-caption text-muted">
         {{ t("sync.storage", { size: formatBytes(blobBytes) }) }}
+      </p>
+      <p v-if="emptyItems" class="mt-1 text-caption text-muted">
+        {{ t("sync.emptyItems", { count: emptyItems }) }}
       </p>
     </SectionCard>
 

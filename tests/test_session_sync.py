@@ -659,6 +659,22 @@ def test_trae_is_unavailable_and_writes_nothing(env):
     report = env["engine"].capture("trae-cn", trae.id)
     assert report.state == "unavailable"
     assert env["engine"].apply("trae-cn", trae.id).state == "unavailable"
+    # 能力不支持不是故障：账号行上不能留一条永远消不掉的错误。
+    assert env["engine"].overview("trae-cn")["accounts"][0]["lastError"] == ""
+
+
+def test_overview_counts_body_less_sessions_as_empty(env):
+    """只有索引没有正文的会话是正常状态：单独计数，不当成缺正文或失败。"""
+    account = env["make"]("uid-a", "账号甲")
+    cid = "88888888-8888-8888-8888-888888888888"
+    _seed_session(env["db"], cid, "uid-a", "空会话")
+
+    report = env["engine"].capture(SCOPE, account.id)
+
+    assert report.state == "ok"
+    overview = env["engine"].overview(SCOPE)
+    assert overview["totals"]["empty"] == 1
+    assert overview["accounts"][0]["empty"] == 1
 
 
 def test_forget_account_removes_items_and_garbage_collects(env):

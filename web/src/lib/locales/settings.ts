@@ -334,6 +334,8 @@ export const settingsZh = {
   "sync.serverless":
     "服务端部署没有本机客户端，读不到客户端会话库，会话同步与网页版登录态不适用。账号请用扫码或粘贴登录态导入。",
   "sync.storage": "镜像正文占用 {size}",
+  "sync.emptyItems":
+    "其中 {count} 条是只有索引、没有正文的空会话（中断或已清理）：按空会话落地，不算失败。",
   "sync.done": "已完成",
   "sync.loading": "正在读取同步状态…",
   "sync.accounts.title": "按账号处理",
@@ -728,6 +730,8 @@ export const settingsEn = {
   "sync.serverless":
     "A server deployment has no local client, so there is no client session store to read; session sync and web login state do not apply. Add accounts by QR sign-in or pasted session JSON.",
   "sync.storage": "Mirror text uses {size}",
+  "sync.emptyItems":
+    "{count} of them are index-only sessions with no body (interrupted or cleaned up): they land as empty sessions and do not count as failures.",
   "sync.done": "Done",
   "sync.loading": "Reading sync status…",
   "sync.accounts.title": "Per account",
