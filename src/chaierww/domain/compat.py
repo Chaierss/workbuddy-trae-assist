@@ -61,6 +61,8 @@ class ClientProbe:
     state_paths_ok: bool = False
     missing_paths: tuple[str, ...] = ()
     detail: str = ""
+    #: 参与指纹的键路径（排序去重）。存下来才能给出「哪一个字段变了」。
+    paths: tuple[str, ...] = ()
 
     def payload(self) -> dict[str, Any]:
         return {
@@ -131,10 +133,43 @@ def _row_payload(row: sqlite3.Row) -> dict[str, Any]:
         "fingerprint": row["fingerprint"],
         "statePathsOk": bool(row["state_paths_ok"]),
         "missingPaths": missing,
+        "paths": _path_list(row),
         "firstSeenAt": row["first_seen_at"],
         "lastSeenAt": row["last_seen_at"],
         "confirmedAt": row["confirmed_at"],
     }
+
+
+def _path_list(row: sqlite3.Row) -> list[str]:
+    """读一行快照里的键路径；老库（v11 之前）没有这一列，按空列表处理。"""
+    try:
+        raw = row["paths"]
+    except (IndexError, KeyError):
+        return []
+    try:
+        parsed = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item) for item in parsed]
+
+
+#: 事件里一次最多列多少个字段名：够看出是「哪个位置变了」，又不至于刷屏。
+DIFF_LIMIT = 12
+
+
+def diff_paths(before: list[str], after: list[str]) -> dict[str, list[str]]:
+    """两版键路径的差集：``added`` 是新增字段，``removed`` 是消失字段。
+
+    只比结构、不比值；数量超过 ``DIFF_LIMIT`` 时截断（完整清单仍在快照里）。
+    """
+    old = set(before)
+    new = set(after)
+    added = sorted(new - old)[:DIFF_LIMIT]
+    removed = sorted(old - new)[:DIFF_LIMIT]
+    return {"added": added, "removed": removed}
+
 
 
 class CompatService:
@@ -206,6 +241,7 @@ class CompatService:
         """同一 ``(platform, scope, fingerprint)`` 只更新末次时间；返回是否新结构。"""
         stamp = _stamp()
         missing = json.dumps(list(probe.missing_paths), ensure_ascii=False)
+        paths = json.dumps(list(probe.paths), ensure_ascii=False)
         with self._lock, transaction(self._conn):
             row = self._conn.execute(
                 """
@@ -219,8 +255,8 @@ class CompatService:
                     """
                     INSERT INTO compat_snapshots (
                         platform, scope, client_version, fingerprint,
-                        state_paths_ok, missing_paths, first_seen_at, last_seen_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        state_paths_ok, missing_paths, paths, first_seen_at, last_seen_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         probe.platform,
@@ -229,6 +265,7 @@ class CompatService:
                         probe.fingerprint,
                         int(bool(probe.state_paths_ok)),
                         missing,
+                        paths,
                         stamp,
                         stamp,
                     ),
@@ -240,10 +277,18 @@ class CompatService:
                    SET last_seen_at = ?,
                        client_version = ?,
                        state_paths_ok = ?,
-                       missing_paths = ?
+                       missing_paths = ?,
+                       paths = ?
                  WHERE id = ?
                 """,
-                (stamp, probe.client_version, int(bool(probe.state_paths_ok)), missing, row["id"]),
+                (
+                    stamp,
+                    probe.client_version,
+                    int(bool(probe.state_paths_ok)),
+                    missing,
+                    paths,
+                    row["id"],
+                ),
             )
         return False
 
@@ -291,6 +336,9 @@ class CompatService:
 
         只读 ``compat_snapshots``，不发探测请求。读不到结构（``missing``）时
         没有指纹可确认，交给兼容页的缺失提示处理，这里不出事件。
+
+        每项额外带 ``diff``：与上一版不同指纹的键路径做差集，
+        回答「到底哪个字段变了」，而不是只说「结构变了」。
         """
         with self._lock:
             rows = self._conn.execute(
@@ -305,14 +353,38 @@ class CompatService:
             latest.setdefault((row["platform"], row["scope"]), row)
             if row["confirmed_at"]:
                 confirmed.add((row["platform"], row["scope"], row["fingerprint"]))
-        return [
-            _row_payload(row)
-            for row in latest.values()
-            if row["confirmed_at"] is None
-            and row["state_paths_ok"]
+        out: list[dict[str, Any]] = []
+        for row in latest.values():
+            if row["confirmed_at"] is not None or not row["state_paths_ok"]:
+                continue
             # 回滚到曾经确认过的结构不算新变化，不再要求确认第二次。
-            and (row["platform"], row["scope"], row["fingerprint"]) not in confirmed
-        ]
+            if (row["platform"], row["scope"], row["fingerprint"]) in confirmed:
+                continue
+            payload = _row_payload(row)
+            previous = self._previous_fingerprint_row(
+                row["platform"], row["scope"], row["fingerprint"]
+            )
+            payload["diff"] = (
+                diff_paths(_path_list(previous), payload["paths"])
+                if previous is not None
+                else {"added": [], "removed": []}
+            )
+            out.append(payload)
+        return out
+
+    def _previous_fingerprint_row(
+        self, platform: str, scope: str, fingerprint: str
+    ) -> sqlite3.Row | None:
+        """同一作用域里、指纹不同的最近一版快照（字段级差异的对照组）。"""
+        return self._conn.execute(
+            """
+            SELECT * FROM compat_snapshots
+             WHERE platform = ? AND scope = ? AND fingerprint != ?
+             ORDER BY last_seen_at DESC, id DESC
+             LIMIT 1
+            """,
+            (platform, scope, fingerprint),
+        ).fetchone()
 
     def history(self, platform: str, scope: str, *, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:

@@ -231,6 +231,14 @@ def classify_skip(message: str) -> str:
     return REASON_OTHER
 
 
+#: 同一天同一个号已经成功过的活动，重复执行不再调用上游，只记一条「已完成」。
+#: 计划任务一天要跑好几轮，不降噪的话流水里全是同一项反复成功，看不出真实变化。
+DONE_TODAY_MESSAGE = "今日已完成过，本轮不再重复调用接口"
+
+#: 一天里可能多次可领的活动：派猫猫的领取阶段一天能领多次，
+#: 不能因为「今天成功过一次」就跳过，豁免项照常执行。
+DEDUPE_EXEMPT_KEYS = frozenset({"workbuddy.travel"})
+
 CACHE_TTL_SECONDS = 120.0
 ACCOUNT_GAP_SECONDS = 0.8
 #: 失败重试前的退避（秒）。上游 5xx / 网络抖动往往几秒内就恢复，但立刻重打只会再失败一次。
@@ -1553,11 +1561,12 @@ class ActivitiesService:
         # 已结束的活动一律不执行：上游不再发奖励，代做只会得到一串业务失败。
         # 这里统一收口，计划任务、全量执行、单活动执行都受益。
         keys = available_keys() if keys is None else keys & available_keys()
+        done = self._ok_today()
         retried = 0
         retry_ok = 0
         try:
             results = self._run_accounts(
-                accounts, include_growth=include_growth, keys=keys
+                accounts, include_growth=include_growth, keys=keys, done=done
             )
             if retry_failed:
                 retry_targets = _retry_targets(accounts, results)
@@ -1567,7 +1576,10 @@ class ActivitiesService:
                     second = [
                         replace(item, attempt=2)
                         for item in self._run_accounts(
-                            retry_targets, include_growth=include_growth, keys=keys
+                            retry_targets,
+                            include_growth=include_growth,
+                            keys=keys,
+                            done=done,
                         )
                     ]
                     retry_ok = sum(1 for item in second if item.status == RESULT_OK)
@@ -1637,12 +1649,25 @@ class ActivitiesService:
         report["ignored"] = ignored
         return report
 
+    def _ok_today(self) -> dict[str, set[str]]:
+        """今天（本地时区）每个账号已经真正成功过的活动 key。
+
+        读不到就当没有：最多多打一次上游，不能因为流水读失败把活动也停掉。
+        """
+        day = datetime.now(UTC).astimezone().date().isoformat()
+        try:
+            return self._repo.activity_ok_keys(day)
+        except Exception:  # noqa: BLE001 - 降噪是优化，不是执行前提
+            logger.warning("读取今日活动成功记录失败", exc_info=True)
+            return {}
+
     def _run_accounts(
         self,
         accounts: list[Account],
         *,
         include_growth: bool = True,
         keys: set[str] | None = None,
+        done: dict[str, set[str]] | None = None,
     ) -> list[RunResult]:
         results: list[RunResult] = []
         for index, account in enumerate(accounts):
@@ -1650,7 +1675,12 @@ class ActivitiesService:
                 # 连续打上游容易被风控；账号之间留一点间隔。
                 time.sleep(ACCOUNT_GAP_SECONDS)
             results.extend(
-                self._run_one(account, include_growth=include_growth, keys=keys)
+                self._run_one(
+                    account,
+                    include_growth=include_growth,
+                    keys=keys,
+                    done=(done or {}).get(account.id, set()),
+                )
             )
         return results
 
@@ -1727,6 +1757,7 @@ class ActivitiesService:
         *,
         include_growth: bool = True,
         keys: set[str] | None = None,
+        done: set[str] | None = None,
     ) -> list[RunResult]:
         try:
             platform = get_scope(account.scope).platform
@@ -1754,10 +1785,10 @@ class ActivitiesService:
             return []
         if platform == "workbuddy":
             return self._run_workbuddy(
-                account, credential, include_growth=include_growth, keys=keys
+                account, credential, include_growth=include_growth, keys=keys, done=done
             )
         if platform == "trae":
-            return self._run_trae(account, credential, keys=keys)
+            return self._run_trae(account, credential, keys=keys, done=done)
         return []
 
     def _run_workbuddy(
@@ -1767,11 +1798,33 @@ class ActivitiesService:
         *,
         include_growth: bool = True,
         keys: set[str] | None = None,
+        done: set[str] | None = None,
     ) -> list[RunResult]:
         key, title = "workbuddy.daily_checkin", "每日签到"
 
         def want(activity_key: str) -> bool:
             return keys is None or activity_key in keys
+
+        done_keys = done or frozenset()
+
+        def pending(activity_key: str, activity_title: str) -> bool:
+            """今天已经成功过的项不再调用上游，只登记一条「已完成」。
+
+            返回 ``True`` 表示「该继续执行」。豁免项（一天可多次领奖）直接放行。
+            """
+            if activity_key not in done_keys or activity_key in DEDUPE_EXEMPT_KEYS:
+                return True
+            results.append(
+                self._result(
+                    account,
+                    activity_key,
+                    activity_title,
+                    RESULT_SKIPPED,
+                    DONE_TODAY_MESSAGE,
+                    reason=REASON_DONE,
+                )
+            )
+            return False
 
         try:
             token, uid, domain = workbuddy_credentials(credential)
@@ -1804,7 +1857,7 @@ class ActivitiesService:
 
         # 先读状态：已签到的直接跳过，不产生任何写请求。
         # 只跑其它活动（例如派猫猫）时跳过这一步，避免多打一次上游。
-        if want(key):
+        if want(key) and pending(key, title):
             status_code, body, error = _call(
                 self._client, "POST", f"{origin}{WB_CHECKIN_STATUS_PATH}", headers, {}
             )
@@ -1857,7 +1910,7 @@ class ActivitiesService:
         # 单项失败只记该项，不影响其它项（上游经常单项 500）。
         extras: list[ExtraStep] = []
         if include_growth:
-            if want("workbuddy.streak"):
+            if want("workbuddy.streak") and pending("workbuddy.streak", "连签里程"):
                 try:
                     extras.extend(run_streak_rewards(extra_call, origin, headers, uid))
                 except Exception as exc:  # noqa: BLE001
@@ -1865,7 +1918,7 @@ class ActivitiesService:
                     extras.append(
                         ExtraStep("workbuddy.streak", "连签里程", RESULT_FAILED, str(exc))
                     )
-            if want("workbuddy.active_map"):
+            if want("workbuddy.active_map") and pending("workbuddy.active_map", "活跃地图"):
                 try:
                     extras.append(run_active_map(extra_call, origin, headers, uid))
                 except Exception as exc:  # noqa: BLE001
@@ -1881,7 +1934,7 @@ class ActivitiesService:
                     extras.append(
                         ExtraStep("workbuddy.travel", "派猫猫旅行", RESULT_FAILED, str(exc))
                     )
-            if want("workbuddy.black_cat"):
+            if want("workbuddy.black_cat") and pending("workbuddy.black_cat", "夜猫子"):
                 try:
                     extras.append(run_black_cat(extra_call, origin, headers, uid))
                 except Exception as exc:  # noqa: BLE001
@@ -1889,7 +1942,7 @@ class ActivitiesService:
                     extras.append(
                         ExtraStep("workbuddy.black_cat", "夜猫子", RESULT_FAILED, str(exc))
                     )
-            if want("workbuddy.school"):
+            if want("workbuddy.school") and pending("workbuddy.school", "开学季活动"):
                 school = school_headers(token, uid, domain, origin)
                 try:
                     extras.append(run_school(extra_call, origin, school, uid))
@@ -1992,10 +2045,23 @@ class ActivitiesService:
         credential: dict[str, Any],
         *,
         keys: set[str] | None = None,
+        done: set[str] | None = None,
     ) -> list[RunResult]:
         key, title = "trae.daily_checkin", "每日签到"
         if keys is not None and key not in keys:
             return []
+        if key in (done or ()):
+            # 今天已经签成功过：不再打状态接口，也不发出签到请求。
+            return [
+                self._result(
+                    account,
+                    key,
+                    title,
+                    RESULT_SKIPPED,
+                    DONE_TODAY_MESSAGE,
+                    reason=REASON_DONE,
+                )
+            ]
         try:
             jwt, _device_id, host = trae_credentials(credential)
         except CredentialError as exc:

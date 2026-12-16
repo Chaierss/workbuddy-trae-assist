@@ -347,6 +347,10 @@ export const settingsZh = {
   "sync.state.blocked": "待客户端退出",
   "sync.state.failed": "失败",
   "sync.row.counts": "已镜像 {items} · 待应用 {pending}",
+  "sync.row.pendingNow":
+    "这个号的 {count} 条待应用可直接落地：退出客户端后点「应用」。",
+  "sync.row.pendingLater":
+    "这个号的 {count} 条待应用要切到该号才会落地（客户端一次只登一个号）。",
   "sync.row.conflicts": "{count} 条冲突",
   "sync.row.review": "处理",
   "sync.action.capture": "采集",
@@ -744,6 +748,10 @@ export const settingsEn = {
   "sync.state.blocked": "Waiting for client exit",
   "sync.state.failed": "Failed",
   "sync.row.counts": "Mirrored {items} · pending {pending}",
+  "sync.row.pendingNow":
+    "{count} pending sessions can land right away: quit the client and click Apply.",
+  "sync.row.pendingLater":
+    "{count} pending sessions land after you switch to this account (the client signs in one account at a time).",
   "sync.row.conflicts": "{count} conflicts",
   "sync.row.review": "Resolve",
   "sync.action.capture": "Capture",

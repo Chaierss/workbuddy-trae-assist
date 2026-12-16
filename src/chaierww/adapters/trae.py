@@ -48,7 +48,7 @@ from chaierww.adapters.base import (
     client_file_version,
     sanitize_child_env,
 )
-from chaierww.domain.compat import ClientProbe, fingerprint_of
+from chaierww.domain.compat import ClientProbe, fingerprint_of, structure_paths
 from chaierww.domain.trae_crypto import (
     TraeCryptoError,
     device_keypair_from_storage,
@@ -489,6 +489,7 @@ class TraeAdapter:
             except json.JSONDecodeError:
                 detail = "登录态文件不是有效 JSON，客户端可能正在写入"
         fingerprint = ""
+        paths: tuple[str, ...] = ()
         if isinstance(document, dict):
             auth = _cloudide_payload(document)
             if auth is None:
@@ -498,7 +499,9 @@ class TraeAdapter:
             else:
                 # 只算 storage.json 外层会漏掉信封内部的变化（例如账号合并的 uidFusionInfo，
                 # 外层键一个都没变）。把解密后的信封结构一起算进来，值仍然不参与。
-                fingerprint = fingerprint_of({"storage": document, "auth": auth})
+                composite = {"storage": document, "auth": auth}
+                fingerprint = fingerprint_of(composite)
+                paths = tuple(structure_paths(composite))
         return ClientProbe(
             platform="trae",
             scope=self.scope,
@@ -507,6 +510,7 @@ class TraeAdapter:
             state_paths_ok=not missing,
             missing_paths=tuple(missing),
             detail=detail,
+            paths=paths,
         )
 
     def app_path(self) -> Path | None:

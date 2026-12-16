@@ -57,7 +57,7 @@ from chaierww.adapters.base import (
     client_file_version,
     sanitize_child_env,
 )
-from chaierww.domain.compat import ClientProbe, fingerprint_of
+from chaierww.domain.compat import ClientProbe, fingerprint_of, structure_paths
 
 STATE_FILENAME = "workbuddy-desktop.info"
 #: ``~/.workbuddy/keyblob``：包裹 at-rest 主密钥的密钥库，用来判断凭据是否还解得开。
@@ -682,6 +682,8 @@ class WorkBuddyAdapter:
             state_paths_ok=not missing,
             missing_paths=tuple(missing),
             detail=detail,
+            # 键路径本身也带回去：指纹只能回答「变了」，路径能回答「哪个字段变了」。
+            paths=tuple(structure_paths(document)) if isinstance(document, dict) else (),
         )
 
     # ---------- 登录态文件族（5.9.2 起由一个文件变成「文件 + 标记 + 账本」） ----------

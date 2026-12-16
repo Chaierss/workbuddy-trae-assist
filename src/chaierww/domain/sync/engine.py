@@ -1156,7 +1156,11 @@ class SyncEngine:
                     "empty": empty,
                     "lastCapturedAt": state.get("last_captured_at"),
                     "lastAppliedAt": state.get("last_applied_at"),
-                    "lastError": state.get("last_error", ""),
+                    # 老版本把「平台没有本地会话库」写进过 last_error：
+                    # 能力不支持不是错误，读出来时也按空处理，避免历史脏数据一直挂着。
+                    "lastError": (
+                        "" if not conversation_supported(scope) else state.get("last_error", "")
+                    ),
                 }
             )
         return {

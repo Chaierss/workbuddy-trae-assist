@@ -96,6 +96,8 @@ export interface SyncAccountStatus {
   lastCapturedAt: string | null;
   lastAppliedAt: string | null;
   lastError: string;
+  /** 是否客户端当前登录的号：只有当前号能立刻落地，别的号要切过去才会落地。 */
+  current?: boolean;
 }
 
 export interface SyncStatus {
@@ -110,6 +112,8 @@ export interface SyncStatus {
   };
   /** 镜像正文占用的磁盘字节数。 */
   blobBytes: number;
+  /** 能不能读到客户端当前登录号；读不到时所有行的 current 都是 false。 */
+  currentKnown?: boolean;
   accounts: SyncAccountStatus[];
 }
 

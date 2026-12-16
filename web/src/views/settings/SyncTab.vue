@@ -312,6 +312,13 @@ function formatBytes(bytes: number): string {
           <p v-if="account.lastError" class="mt-1 text-caption leading-relaxed text-warn">
             {{ account.lastError }}
           </p>
+          <p v-if="account.pending" class="mt-1 text-caption leading-relaxed text-muted">
+            {{
+              account.current
+                ? t("sync.row.pendingNow", { count: account.pending })
+                : t("sync.row.pendingLater", { count: account.pending })
+            }}
+          </p>
           <p v-if="account.conflicts" class="mt-1 flex items-center gap-1 text-caption text-warn">
             <AlertTriangle :size="11" :stroke-width="2" />
             {{ t("sync.row.conflicts", { count: account.conflicts }) }}

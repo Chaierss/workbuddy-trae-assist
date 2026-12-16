@@ -140,6 +140,36 @@ def test_compat_confirm_acknowledges_only_current_fingerprint(tmp_path):
         conn.close()
 
 
+def test_compat_unconfirmed_reports_field_level_diff(tmp_path):
+    """结构变了要能说清「哪个字段变了」，而不是只说「结构不同」。"""
+    conn = open_database(tmp_path / "compat.db")
+
+    def probe(document: dict) -> ClientProbe:
+        return ClientProbe(
+            platform="workbuddy",
+            scope="workbuddy-cn",
+            client_version="6.0.0",
+            fingerprint=fingerprint_of(document),
+            state_paths_ok=True,
+            paths=tuple(structure_paths(document)),
+        )
+
+    adapter = _ProbeAdapter(probe({"auth": {"token": "t", "uid": "u"}}))
+    service = CompatService(conn, {"workbuddy-cn": adapter})
+    try:
+        service.probe()
+        service.confirm("workbuddy-cn")
+        adapter._probe = probe(
+            {"auth": {"token": "t", "uidFusionInfo": "f", "device": "d"}}
+        )
+        service.probe()
+        item = service.unconfirmed()[0]
+        assert item["diff"]["added"] == ["auth.device", "auth.uidFusionInfo"]
+        assert item["diff"]["removed"] == ["auth.uid"]
+    finally:
+        conn.close()
+
+
 def test_compat_reports_missing_paths_without_fingerprint(tmp_path):
     conn = open_database(tmp_path / "compat.db")
     adapter = _ProbeAdapter(
@@ -428,7 +458,7 @@ def test_v8_adds_login_and_catalog_columns(tmp_path):
         }
         assert "catalog_version" in run_columns
         # v8 的列仍然要加上；版本号随 1.9.0 的截止快照 / 隔离台账一起前进。
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 11
 
         repo = AccountRepository(conn, InMemoryBox())
         repo.upsert(

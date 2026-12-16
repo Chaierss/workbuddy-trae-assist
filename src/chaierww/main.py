@@ -78,6 +78,7 @@ from chaierww.domain.scopes import all_scopes
 from chaierww.domain.stability import StabilityService
 from chaierww.domain.switching import SwitchEngine, build_adapters, encode_payload
 from chaierww.domain.sync import SyncEngine
+from chaierww.domain.sync.engine import conversation_supported
 from chaierww.domain.sync.repository import SyncRepository
 from chaierww.domain.trae_oauth import build_trae_oauth
 from chaierww.domain.usage import UsageService
@@ -352,6 +353,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 adapter = adapters.get(scope_key)
                 if adapter is None:
                     continue
+                # 能力边界先于登录态判断：没有本地会话库的平台，登录谁都不会同步，
+                # 说成「未登录或未导入」会让用户白跑一趟去扫码。
+                if not conversation_supported(scope_key):
+                    lines.append(f"{scope_key}：该平台没有本地会话库，不支持会话同步")
+                    continue
                 # 服务器部署没有本机客户端：说清楚是「没有」而不是「没登录」，
                 # 否则用户会以为要去服务器上扫码登录。
                 try:
@@ -363,16 +369,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     continue
                 uid = engine.current_uid(scope_key)
                 account = repository.get_by_external(scope_key, uid) if uid else None
-                if account is not None and account.is_deleted:
-                    # 客户端还登着一个已经进回收站的号：跳过即可，不该让整轮同步报异常。
-                    account = None
                 if account is None:
-                    lines.append(f"{scope_key}：当前未登录或未导入，跳过")
+                    if uid:
+                        # 客户端登着一个没入池的号：这不是没登录，得说清是哪一种，
+                        # 否则用户会反复扫码却始终对不上。
+                        lines.append(
+                            f"{scope_key}：客户端登录的账号不在号池（{uid}），跳过"
+                        )
+                    else:
+                        lines.append(f"{scope_key}：客户端当前未登录，跳过")
+                    continue
+                if account.is_deleted:
+                    # 客户端还登着一个已经进回收站的号：跳过即可，不该让整轮同步报异常。
+                    lines.append(f"{scope_key}：客户端登录的是回收站里的号，跳过")
                     continue
                 report = sync_engine.capture(scope_key, account.id)
-                if report.state == "unavailable":
-                    lines.append(f"{scope_key}：不支持会话同步")
-                    continue
                 lines.append(
                     f"{scope_key}：{report.state}，镜像 {report.counts.get('captured', 0)} 条"
                 )

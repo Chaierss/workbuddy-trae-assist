@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from chaierww.domain.accounts.repository import AccountRepository
-from chaierww.domain.activities import RESULT_FAILED
+from chaierww.domain.activities import RESULT_FAILED, RESULT_OK, RESULT_SKIPPED
 from chaierww.domain.health_center import HealthCenterError, HealthCenterService
 from chaierww.infra.db import open_database
 from chaierww.infra.secrets import InMemoryBox
@@ -66,12 +66,31 @@ class FakeLifecycle:
 
 
 class FakeActivities:
-    def __init__(self) -> None:
+    def __init__(self, status: str = RESULT_OK, message: str = "签到成功") -> None:
         self.pairs: list[tuple[str, str]] = []
+        self.calls = 0
+        self.status = status
+        self.message = message
 
     def rerun_failed(self, accounts: list[object], pairs: list[tuple[str, str]] | None = None):
+        self.calls += 1
         self.pairs = list(pairs or [])
-        return {"summary": {"ok": 1, "failed": 0}}
+        results = [
+            {
+                "accountId": account_id,
+                "key": key,
+                "status": self.status,
+                "message": self.message,
+            }
+            for account_id, key in self.pairs
+        ]
+        return {
+            "results": results,
+            "summary": {
+                "ok": sum(1 for item in results if item["status"] == RESULT_OK),
+                "failed": sum(1 for item in results if item["status"] == RESULT_FAILED),
+            },
+        }
 
 
 class FakeScheduler:
@@ -97,6 +116,18 @@ def _compat_item(scope: str = "workbuddy-cn") -> dict[str, object]:
     }
 
 
+class FakePreferences:
+    """最小偏好替身：自动续期 / 自动补跑默认都开。"""
+
+    def __init__(self, refresh: bool = True, rerun: bool = True) -> None:
+        self.value = SimpleNamespace(
+            health_auto_refresh=refresh, health_auto_rerun=rerun
+        )
+
+    def load(self):
+        return self.value
+
+
 def _service(
     tmp_path,
     *,
@@ -106,6 +137,7 @@ def _service(
     lifecycle=None,
     activities=None,
     scheduler=None,
+    preferences=None,
     now=None,
     clock=None,
 ) -> tuple[HealthCenterService, AccountRepository, sqlite3.Connection]:
@@ -120,6 +152,7 @@ def _service(
         lifecycle=lifecycle or FakeLifecycle(),
         activities=activities or FakeActivities(),
         scheduler=scheduler or FakeScheduler(),
+        preferences=preferences or FakePreferences(),
         now=now or (lambda: datetime(2026, 11, 16, 9, 0, tzinfo=UTC)),
         clock=clock or (lambda: 0.0),
     )
@@ -250,6 +283,26 @@ def test_schedule_failure_event_and_retry(tmp_path):
         conn.close()
 
 
+def test_compat_event_carries_field_level_diff(tmp_path):
+    """兼容事件要写清「哪个字段变了」，用户才能判断要不要确认适配。"""
+    item = _compat_item()
+    item["diff"] = {"added": ["auth.device"], "removed": ["auth.uid"]}
+    service, repo, conn = _service(tmp_path, compat=FakeCompat([item]))
+    try:
+        event = service.snapshot()["items"][0]
+        assert event["kind"] == "compat_changed"
+        assert "新增 auth.device" in event["detail"]
+        assert "移除 auth.uid" in event["detail"]
+        assert event["evidence"]["addedPaths"] == ["auth.device"]
+        assert event["evidence"]["removedPaths"] == ["auth.uid"]
+
+        # 一键确认：确认后事件随信号消失自动解决，不需要再点第二次。
+        service.act(event["id"], "confirm_compat")
+        assert service.snapshot()["summary"]["open"] == 0
+    finally:
+        conn.close()
+
+
 def test_activity_failure_event_and_rerun(tmp_path):
     activities = FakeActivities()
     service, repo, conn = _service(tmp_path, activities=activities)
@@ -274,6 +327,119 @@ def test_activity_failure_event_and_rerun(tmp_path):
 
         service.act(event["id"], "rerun_activity")
         assert activities.pairs == [(account.id, "workbuddy.sign_in")]
+    finally:
+        conn.close()
+
+
+def test_activity_failure_survives_later_skip(tmp_path):
+    """同日失败后再跑一轮被跳过，不能把失败覆盖成「已恢复」。
+
+    真实场景：签到因网络失败 → 同一任务下一轮因「今天已经试过」返回 skipped
+    → 若按最新一条判定，事件立刻变 resolved，自动补跑永远不会触发。
+    """
+    service, repo, conn = _service(tmp_path)
+    try:
+        account = _account(repo)
+
+        def run(attempt: int, status: str, message: str, at: str) -> dict[str, object]:
+            return {
+                "accountId": account.id,
+                "key": "trae.sign_in",
+                "day": "2026-11-16",
+                "attempt": attempt,
+                "status": status,
+                "message": message,
+                "at": at,
+            }
+
+        repo.record_activity_runs(
+            [
+                run(1, RESULT_FAILED, "网络请求失败：连接被重置", "2026-11-16T01:00:00+00:00"),
+                run(2, RESULT_SKIPPED, "今日已尝试", "2026-11-16T08:00:00+00:00"),
+            ]
+        )
+
+        items = service.snapshot()["items"]
+        assert [item["kind"] for item in items] == ["activity_failed"]
+        assert items[0]["evidence"]["message"] == "网络请求失败：连接被重置"
+
+        # 只有真的成功才算恢复。
+        repo.record_activity_runs(
+            [run(3, RESULT_OK, "签到成功", "2026-11-16T09:00:00+00:00")]
+        )
+        assert service.snapshot()["summary"]["open"] == 0
+    finally:
+        conn.close()
+
+
+def test_auto_rerun_success_writes_back_and_resolves(tmp_path):
+    """补跑成功就把事件直接置为已解决，并留下「第几次补跑」的审计。"""
+    activities = FakeActivities()
+    service, repo, conn = _service(tmp_path, activities=activities)
+    try:
+        account = _account(repo)
+        repo.record_activity_runs(
+            [
+                {
+                    "accountId": account.id,
+                    "key": "workbuddy.sign_in",
+                    "day": "2026-11-16",
+                    "attempt": 1,
+                    "status": RESULT_FAILED,
+                    "message": "上游 502",
+                    "at": "2026-11-16T01:00:00+00:00",
+                }
+            ]
+        )
+        service.snapshot()
+        outcome = service.auto_dispose()
+        assert outcome["rerunPairs"] == 1
+        assert outcome["rerunSummary"]["resolved"] == 1
+
+        # 不等下一轮采集：补跑成功当下就置为 resolved。
+        row = conn.execute("SELECT id, state FROM health_events").fetchone()
+        assert row["state"] == "resolved"
+        messages = [item["message"] for item in service.actions(row["id"])]
+        assert any("第 1 次补跑成功" in text for text in messages)
+        assert all("上游 502" not in text for text in messages)
+    finally:
+        conn.close()
+
+
+def test_auto_rerun_failure_keeps_event_and_waits_a_day(tmp_path):
+    """补跑失败：事件保留、尝试次数可见，24 小时内不再自动重打。"""
+    activities = FakeActivities(status=RESULT_FAILED, message="网络请求失败：连接被重置")
+    service, repo, conn = _service(tmp_path, activities=activities)
+    try:
+        account = _account(repo)
+        repo.record_activity_runs(
+            [
+                {
+                    "accountId": account.id,
+                    "key": "workbuddy.sign_in",
+                    "day": "2026-11-16",
+                    "attempt": 1,
+                    "status": RESULT_FAILED,
+                    "message": "上游 502",
+                    "at": "2026-11-16T01:00:00+00:00",
+                }
+            ]
+        )
+        service.snapshot()
+        first = service.auto_dispose()
+        assert first["rerunPairs"] == 1
+        assert first["rerunSummary"]["resolved"] == 0
+        assert service.snapshot()["summary"]["open"] == 1
+
+        event = service.snapshot()["items"][0]
+        messages = [item["message"] for item in service.actions(event["id"])]
+        assert any("第 1 次补跑未成功" in text for text in messages)
+        assert any("连接被重置" in text for text in messages)
+
+        # 同一小时内再跑一轮：失败也算「试过了」，不会把同一项再打一次上游。
+        again = service.auto_dispose()
+        assert again["rerunPairs"] == 0
+        assert activities.calls == 1
     finally:
         conn.close()
 
@@ -386,7 +552,7 @@ def test_v9_health_tables_are_idempotent(tmp_path):
     path = tmp_path / "v9.db"
     conn = open_database(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 11
         tables = {
             row["name"]
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -404,6 +570,6 @@ def test_v9_health_tables_are_idempotent(tmp_path):
 
     reopened = open_database(path)
     try:
-        assert reopened.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert reopened.execute("PRAGMA user_version").fetchone()[0] == 11
     finally:
         reopened.close()

@@ -24,7 +24,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from chaierww.domain.accounts.models import CredentialState
-from chaierww.domain.activities import ACTIVITY_CATALOG, RESULT_FAILED
+from chaierww.domain.activities import ACTIVITY_CATALOG, RESULT_FAILED, RESULT_OK
 from chaierww.domain.credential_lifecycle import (
     AUTH_FAILURE_LIMIT,
     MODE_FORCE,
@@ -132,6 +132,29 @@ def _scope_label(key: str) -> str:
         return key
 
 
+def _describe_diff(added: list[str], removed: list[str]) -> str:
+    """把结构差集拼成一句人话；没有差异返回空串（事件文案会省掉括号）。"""
+    if not added and not removed:
+        return ""
+    parts: list[str] = []
+    if added:
+        parts.append("新增 " + "、".join(added))
+    if removed:
+        parts.append("移除 " + "、".join(removed))
+    return "字段变化：" + "；".join(parts)
+
+
+def _same_activity(left: str, right: str) -> bool:
+    """两个活动 key 是否指同一项。
+
+    成长任务在流水里按 ``workbuddy.growth_tasks.<子码>`` 一行一项，重跑时却按父
+    key 执行、返回的仍是子项 —— 所以父与子都算同一项，只比字符串会永远匹配不上。
+    """
+    if not left or not right:
+        return False
+    return left == right or left.startswith(f"{right}.") or right.startswith(f"{left}.")
+
+
 def _json_loads(text: Any, fallback: Any) -> Any:
     if not isinstance(text, str) or not text:
         return fallback
@@ -216,6 +239,10 @@ class HealthCenterService:
         for item in self._compat.unconfirmed():
             scope = str(item["scope"])
             version = item.get("clientVersion") or "未知版本"
+            diff = item.get("diff") if isinstance(item.get("diff"), dict) else {}
+            added = [str(entry) for entry in (diff.get("added") or [])]
+            removed = [str(entry) for entry in (diff.get("removed") or [])]
+            change = _describe_diff(added, removed)
             signals.append(
                 Signal(
                     kind="compat_changed",
@@ -224,14 +251,18 @@ class HealthCenterService:
                     account_id=None,
                     title="上游结构待确认",
                     detail=(
-                        f"{_scope_label(scope)} 客户端 {version} 的登录态结构与历史不同，"
-                        "自动续期与切换仍会照常执行；确认可用后点「确认已适配」就不再提示"
+                        f"{_scope_label(scope)} 客户端 {version} 的登录态结构与历史不同"
+                        + (f"（{change}）" if change else "")
+                        + "，自动续期与切换仍会照常执行；"
+                        "确认可用后点「确认已适配」就不再提示"
                     ),
                     evidence={
                         "fingerprint": item.get("fingerprint") or "",
                         "clientVersion": version,
                         "firstSeenAt": item.get("firstSeenAt") or "",
                         "platform": item.get("platform") or "",
+                        "addedPaths": added,
+                        "removedPaths": removed,
                     },
                     actions=(
                         _action("confirm_compat", "compat_confirm", "确认已适配"),
@@ -460,33 +491,38 @@ class HealthCenterService:
         today = self._now().date().isoformat()
         rows = self._repo.activity_runs(today, limit=500)
         names = {account.id: self._name(account) for account in self._accounts()}
-        seen: set[tuple[str, str]] = set()
-        signals: list[Signal] = []
+        # 流水新的在前。判断「是否已恢复」不能只看最新一条：
+        # 同日失败后再跑一轮，往往因为「今天已经试过」被跳过（skipped），
+        # 把失败覆盖成「已恢复」会让自动补跑彻底失效。
+        # 只有真正成功（ok）才算恢复；skipped 不推翻失败。
+        latest: dict[tuple[str, str], dict[str, Any]] = {}
+        failed: dict[tuple[str, str], dict[str, Any]] = {}
         for row in rows:
-            account_id = str(row.get("accountId") or "")
-            key = str(row.get("key") or "")
-            pair = (account_id, key)
-            if pair in seen:
-                continue  # 流水新的在前：第一次出现就是这一对的最新结论
-            seen.add(pair)
-            if str(row.get("status") or "") != RESULT_FAILED:
-                continue
+            pair = (str(row.get("accountId") or ""), str(row.get("key") or ""))
+            latest.setdefault(pair, row)
+            if str(row.get("status") or "") == RESULT_FAILED:
+                failed.setdefault(pair, row)
+        signals: list[Signal] = []
+        for pair, first in failed.items():
+            if str(latest[pair].get("status") or "") == RESULT_OK:
+                continue  # 当天后来真的成功了：事件才算恢复
+            account_id, key = pair
             title = _ACTIVITY_TITLES.get(key, key)
             name = names.get(account_id) or f"账号 {account_id[-8:]}"
             signals.append(
                 Signal(
                     kind="activity_failed",
                     severity="warn",
-                    scope=str(row.get("scope") or ""),
+                    scope=str(first.get("scope") or ""),
                     account_id=account_id or None,
                     title="活动执行失败",
-                    detail=f"{name}：{title} 执行失败（{row.get('message') or '未知原因'}）",
+                    detail=f"{name}：{title} 执行失败（{first.get('message') or '未知原因'}）",
                     evidence={
                         "accountName": name,
                         "key": key,
                         "title": title,
                         "day": today,
-                        "message": row.get("message") or "",
+                        "message": first.get("message") or "",
                     },
                     actions=(
                         _action("rerun_activity", "activity_rerun", "重跑这一项"),
@@ -1080,6 +1116,63 @@ class HealthCenterService:
                 (event_id, action, int(ok), message, self._stamp()),
             )
 
+    def _auto_attempts(self, event_id: str, action: str) -> int:
+        """同一事件已经自动处置过几次（含失败）——审计里写「第几次」用。"""
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM health_actions WHERE event_id = ? AND action = ?",
+            (event_id, action),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def _resolve_event(self, event_id: str) -> None:
+        """把事件直接置为已解决。
+
+        补跑成功就是「信号已经消失」：不等下一轮采集，避免用户在刷新前一直看到
+        一条已经修好的告警。
+        """
+        stamp = self._stamp()
+        with self._lock, transaction(self._conn):
+            self._conn.execute(
+                """
+                UPDATE health_events
+                   SET state = ?, resolved_at = ?, state_changed_at = ?
+                 WHERE id = ? AND state != ?
+                """,
+                (STATE_RESOLVED, stamp, stamp, event_id, STATE_RESOLVED),
+            )
+
+    @staticmethod
+    def _rerun_outcome(
+        results: list[dict[str, Any]], account_id: str, key: str
+    ) -> tuple[str, str]:
+        """从补跑结果里取这一项（账号 + 活动）的结论。
+
+        返回 ``(status, note)``：只有 ``ok`` 才算解决；跳过 / 失败 / 结果里没这一项
+        都保留事件，并把上游原话当作下一条审计的说明。
+        """
+        matched = [
+            item
+            for item in results
+            if str(item.get("accountId") or "") == account_id
+            and _same_activity(str(item.get("key") or ""), key)
+        ]
+        if not matched:
+            return "", "补跑结果里没有这一项，按未解决处理"
+        if any(str(item.get("status") or "") == RESULT_OK for item in matched):
+            message = next(
+                (
+                    str(item.get("message") or "")
+                    for item in matched
+                    if str(item.get("status") or "") == RESULT_OK and item.get("message")
+                ),
+                "",
+            )
+            return RESULT_OK, message or "已成功"
+        first = matched[0]
+        message = str(first.get("message") or "").strip()
+        status = str(first.get("status") or "") or RESULT_FAILED
+        return status, message or f"状态 {status}"
+
     def actions(self, event_id: str, limit: int = 20) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             """
@@ -1164,7 +1257,11 @@ class HealthCenterService:
             if (
                 do_rerun
                 and row["kind"] == "activity_failed"
-                and not self._recent_auto_action(row["id"], "auto:activity_rerun", hours=24)
+                # 补跑失败也算「试过了」：24 小时内不再自动重打，避免失败项每轮
+                # 都被拉出来再失败一次，把上游风控和流水一起放大。
+                and not self._recent_auto_action(
+                    row["id"], "auto:activity_rerun", hours=24, only_ok=False
+                )
             ):
                 evidence = _json_loads(row["evidence"], {})
                 pair = (
@@ -1179,13 +1276,34 @@ class HealthCenterService:
         if rerun_pairs and self._activities is not None:
             try:
                 report = self._activities.rerun_failed(self._accounts(), rerun_pairs)
-                rerun_result = report.get("summary") or {}
-                message = (
-                    f"自动补跑 {len(rerun_pairs)} 项：成功 {rerun_result.get('ok', 0)}，"
-                    f"失败 {rerun_result.get('failed', 0)}"
-                )
-                for event_id in rerun_events:
-                    self._audit(event_id, "auto:activity_rerun", ok=True, message=message)
+                summary = dict(report.get("summary") or {})
+                results = [
+                    item for item in (report.get("results") or []) if isinstance(item, dict)
+                ]
+                resolved = 0
+                for event_id, pair in zip(rerun_events, rerun_pairs, strict=True):
+                    status, note = self._rerun_outcome(results, *pair)
+                    attempts = self._auto_attempts(event_id, "auto:activity_rerun") + 1
+                    if status == RESULT_OK:
+                        resolved += 1
+                        self._audit(
+                            event_id,
+                            "auto:activity_rerun",
+                            ok=True,
+                            message=f"第 {attempts} 次补跑成功，事件已解决：{note}",
+                        )
+                        self._resolve_event(event_id)
+                    else:
+                        # 失败 / 跳过 / 没返回都保留事件：24 小时内不再自动重试，
+                        # 尝试次数写进审计，避免「补跑了但没人知道结果」。
+                        self._audit(
+                            event_id,
+                            "auto:activity_rerun",
+                            ok=False,
+                            message=f"第 {attempts} 次补跑未成功（24 小时内不再自动重试）：{note}",
+                        )
+                summary["resolved"] = resolved
+                rerun_result = summary
             except Exception as exc:  # noqa: BLE001
                 for event_id in rerun_events:
                     self._audit(
@@ -1205,17 +1323,19 @@ class HealthCenterService:
 
     # ---------- 小工具 ----------
 
-    def _recent_auto_action(self, event_id: str, action: str, *, hours: int = 12) -> bool:
-        """同一事件在窗口内已经自动处置过就不再重复，避免一天续期两次 / 补跑两次。"""
+    def _recent_auto_action(
+        self, event_id: str, action: str, *, hours: int = 12, only_ok: bool = True
+    ) -> bool:
+        """同一事件在窗口内已经自动处置过就不再重复，避免一天续期两次 / 补跑两次。
+
+        ``only_ok=False`` 时把失败的尝试也算进去：补跑失败同样要等到下一个 24h
+        窗口，否则每一轮都会把同一个失败项再打一次上游。
+        """
         cutoff = (self._now() - timedelta(hours=hours)).replace(microsecond=0).isoformat()
-        row = self._conn.execute(
-            """
-            SELECT 1 FROM health_actions
-             WHERE event_id = ? AND action = ? AND ok = 1 AND at >= ?
-             LIMIT 1
-            """,
-            (event_id, action, cutoff),
-        ).fetchone()
+        sql = "SELECT 1 FROM health_actions WHERE event_id = ? AND action = ? AND at >= ?"
+        if only_ok:
+            sql += " AND ok = 1"
+        row = self._conn.execute(f"{sql} LIMIT 1", (event_id, action, cutoff)).fetchone()
         return row is not None
 
     def _auto_refresh_due(self, row: sqlite3.Row) -> bool:

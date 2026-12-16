@@ -6,7 +6,7 @@ from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 #: 迁移前备份保留份数（按文件名时间排序滚动）。
 KEEP_PRE_MIGRATE = 5
 
@@ -411,6 +411,22 @@ def _migrate_v10(conn: sqlite3.Connection) -> None:
     conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA_V10 + "\nCOMMIT;")
 
 
+#: v11：兼容雷达存下「结构键路径」本身（仍然只有键路径，没有任何值）。
+#:
+#: 只存指纹哈希回答不了「到底哪个字段变了」——事件里只能写「结构待确认」。
+#: 存下排序后的键路径，就能和上一版做差集，给出「新增了哪些字段、移除了哪些」。
+_SCHEMA_V11 = """
+ALTER TABLE compat_snapshots ADD COLUMN paths TEXT NOT NULL DEFAULT '[]';
+"""
+
+
+def _migrate_v11(conn: sqlite3.Connection) -> None:
+    # SQLite 的 ADD COLUMN 没有 IF NOT EXISTS：先查列，避免中断重跑时卡在「已存在」。
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(compat_snapshots)")}
+    if "paths" not in columns:
+        conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA_V11 + "\nCOMMIT;")
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version >= SCHEMA_VERSION:
@@ -436,6 +452,8 @@ def migrate(conn: sqlite3.Connection) -> int:
         _migrate_v9(conn)
     if version < 10:
         _migrate_v10(conn)
+    if version < 11:
+        _migrate_v11(conn)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     return SCHEMA_VERSION
 

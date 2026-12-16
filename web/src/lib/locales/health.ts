@@ -109,7 +109,8 @@ export const healthZh = {
   "settings.health.refreshTitle": "到期自动续期",
   "settings.health.refreshDesc": "对已过期或 24 小时内到期的号自动续期一次；每轮最多 3 个，避免集中触发风控。",
   "settings.health.rerunTitle": "失败活动自动补跑",
-  "settings.health.rerunDesc": "当天确有失败的活动，在下一轮计划任务里自动重跑一次；只重跑失败项。",
+  "settings.health.rerunDesc":
+    "失败项当日会自动补跑，同一项 24 小时最多一次；补跑成功即标记已解决，仍失败则保留并记下尝试次数。",
 
   "schedule.healthAutoTitle": "健康自动处置",
   "schedule.healthAutoDesc": "按常规设置里的两个开关，自动续期到期号与补跑失败活动。",
@@ -230,7 +231,7 @@ export const healthEn: Record<keyof typeof healthZh, string> = {
     "Refresh credentials that expired or expire within 24 hours, up to 3 accounts per run to avoid rate limits.",
   "settings.health.rerunTitle": "Re-run failed activities",
   "settings.health.rerunDesc":
-    "Failed activities from today are retried once during the next scheduled run; only failed items are retried.",
+    "Failed items are retried automatically the same day, at most once per 24 hours; a successful retry resolves the event, a failed one keeps it with the attempt count.",
 
   "schedule.healthAutoTitle": "Automatic remediation",
   "schedule.healthAutoDesc":

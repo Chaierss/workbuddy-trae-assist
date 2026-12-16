@@ -2650,6 +2650,26 @@ def _sync_scope(request: Request, scope: str, account_id: str) -> str:
     raise HTTPException(status_code=400, detail="缺少 scope 或 accountId")
 
 
+def _mark_current_account(
+    request: Request, scope: str, payload: dict[str, Any]
+) -> dict[str, Any]:
+    """给每行标出「是不是客户端当前登录号」。
+
+    「待应用」只有落在当前登录号上才可能现在就落地；别的号的会话要切过去之后
+    才会跟着切号流程写进客户端。这是客户端一次只登一个号的设计约束，不是同步
+    失败 —— 前端据 ``current`` 把文案分成「可落地」与「等切到该号后落地」。
+    """
+    try:
+        uid = _engine(request).current_uid(scope)
+    except Exception:  # noqa: BLE001 - 读不到按未知处理，不让概况页 500
+        uid = None
+    known = bool(uid)
+    for row in payload.get("accounts") or []:
+        row["current"] = known and str(row.get("externalId") or "") == str(uid)
+    payload["currentKnown"] = known
+    return payload
+
+
 class SyncCaptureRequest(BaseModel):
     accountId: str = ""
     scope: str = ""
@@ -2671,7 +2691,7 @@ class SyncResolveRequest(BaseModel):
 @router.get("/sync/status", summary="会话同步概况：每号镜像条数、待应用、冲突", tags=["同步"])
 def sync_status(request: Request, scope: str = "workbuddy-cn") -> dict[str, Any]:
     try:
-        return _sync(request).overview(scope)
+        return _mark_current_account(request, scope, _sync(request).overview(scope))
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
 

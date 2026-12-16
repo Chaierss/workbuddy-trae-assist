@@ -684,6 +684,25 @@ class AccountRepository:
         ]
 
     @_serialized
+    def activity_ok_keys(self, day: str) -> dict[str, set[str]]:
+        """某天真正成功过的「账号 → 活动 key 集合」，供执行前降噪。
+
+        只认 ``ok``：``skipped`` 里既有「今天已做完」也有「状态读不出来」，
+        拿它当已完成会把没做完的项一起跳过。
+        """
+        rows = self._conn.execute(
+            """
+            SELECT DISTINCT account_id, activity_key FROM activity_runs
+             WHERE day = ? AND status = 'ok'
+            """,
+            (day,),
+        ).fetchall()
+        done: dict[str, set[str]] = {}
+        for row in rows:
+            done.setdefault(str(row["account_id"]), set()).add(str(row["activity_key"]))
+        return done
+
+    @_serialized
     def activity_history(
         self, since_day: str, key: str | list[str] | None = None
     ) -> list[dict[str, object]]:

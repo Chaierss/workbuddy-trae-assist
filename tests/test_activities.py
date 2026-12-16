@@ -111,6 +111,8 @@ class _FakeRepo:
         self._credential = credential
         self.states: dict[str, CredentialState] = {}
         self.runs: list[dict[str, Any]] = []
+        #: 当天已成功的活动（账号 → key 集合），供执行前降噪使用。
+        self.ok_keys: dict[str, set[str]] = {}
 
     def current_credential(self, account_id: str) -> dict[str, Any]:
         if self._credential is None:
@@ -122,6 +124,9 @@ class _FakeRepo:
 
     def record_activity_runs(self, rows: list[dict[str, Any]]) -> None:
         self.runs.extend(rows)
+
+    def activity_ok_keys(self, day: str) -> dict[str, set[str]]:
+        return {account_id: set(keys) for account_id, keys in self.ok_keys.items()}
 
 
 def _wb_credential(token: str = "tok") -> dict[str, Any]:
@@ -501,6 +506,46 @@ def test_run_claims_when_pending(monkeypatch):
     assert summary["total"] == len(report["results"])
     assert summary["ok"] == 1
     assert summary["failed"] == 0
+    service.close()
+
+
+def test_run_skips_activities_already_ok_today_without_calls(monkeypatch):
+    """同日同号已经成功过的项不再调用上游，流水里只留一条「已完成」。"""
+    urls = _fake_calls(
+        monkeypatch,
+        status=(200, {"code": 0, "data": _wb_checkin(done=False)}, ""),
+        claim=(200, {"code": 0, "data": {"today_credit": 100}}, ""),
+    )
+    repo = _FakeRepo(_wb_credential())
+    account = _FakeAccount()
+    repo.ok_keys[account.id] = {"workbuddy.daily_checkin", "workbuddy.streak"}
+    service = ActivitiesService(repo)
+    report = service.run([account])
+
+    # 签到已被降噪：既没有状态查询，也没有签到写请求。
+    assert not any(mod.WB_CHECKIN_STATUS_PATH in url for url in urls)
+    assert not any(url.endswith(mod.WB_CHECKIN_PATH) for url in urls)
+    checkin = next(
+        item for item in report["results"] if item["key"] == "workbuddy.daily_checkin"
+    )
+    assert checkin["status"] == RESULT_SKIPPED
+    assert checkin["reason"] == "done"
+    assert checkin["message"] == mod.DONE_TODAY_MESSAGE
+    service.close()
+
+
+def test_run_does_not_dedupe_multi_claim_activities(monkeypatch):
+    """派猫猫一天能领多次：即使今天成功过也要照常执行。"""
+    urls = _fake_calls(
+        monkeypatch,
+        status=(200, {"code": 0, "data": _wb_checkin(done=True)}, ""),
+    )
+    repo = _FakeRepo(_wb_credential())
+    account = _FakeAccount()
+    repo.ok_keys[account.id] = {"workbuddy.travel"}
+    service = ActivitiesService(repo)
+    service.run([account], keys={"workbuddy.travel"})
+    assert urls  # 豁免项仍然打了上游
     service.close()
 
 
