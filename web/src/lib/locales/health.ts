@@ -33,6 +33,7 @@ export const healthZh = {
   "health.filter.kind": "类别",
   "health.filter.allKinds": "全部类别",
   "health.filter.auto": "可自动处理 {count}",
+  "health.filter.retryFailed": "补跑未成功 {count}",
   "health.filter.account": "账号",
   "health.filter.allAccounts": "全部账号",
   "health.filter.clear": "清除筛选",
@@ -97,6 +98,9 @@ export const healthZh = {
   "health.audit.empty": "还没有处置记录",
   "health.audit.auto": "自动",
 
+  "health.retry.waiting": "已自动补跑 {count} 次，{time} 后可再次自动补跑；手动点「重跑这一项」不受这个间隔限制。",
+  "health.retry.due": "已自动补跑 {count} 次，下一轮自动处置会再试一次；也可以现在手动重跑。",
+
   "health.empty.active.title": "没有待处理的异常",
   "health.empty.active.desc": "上游结构、登录态、号池供给与活动都正常；有变化会自动出现在这里。",
   "health.empty.resolved.title": "还没有已解决事件",
@@ -151,6 +155,7 @@ export const healthEn: Record<keyof typeof healthZh, string> = {
   "health.filter.kind": "Category",
   "health.filter.allKinds": "All categories",
   "health.filter.auto": "Auto-handled ({count})",
+  "health.filter.retryFailed": "Retry unsuccessful ({count})",
   "health.filter.account": "Account",
   "health.filter.allAccounts": "All accounts",
   "health.filter.clear": "Clear filters",
@@ -214,6 +219,11 @@ export const healthEn: Record<keyof typeof healthZh, string> = {
 
   "health.audit.empty": "No actions yet",
   "health.audit.auto": "Automatic",
+
+  "health.retry.waiting":
+    "Auto-retried {count}× · next automatic retry after {time}. Clicking “Retry this item” is not limited by that interval.",
+  "health.retry.due":
+    "Auto-retried {count}× · the next automatic pass will try again. You can also retry it manually now.",
 
   "health.empty.active.title": "Nothing needs attention",
   "health.empty.active.desc":

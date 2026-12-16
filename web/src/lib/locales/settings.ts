@@ -351,6 +351,9 @@ export const settingsZh = {
     "这个号的 {count} 条待应用可直接落地：退出客户端后点「应用」。",
   "sync.row.pendingLater":
     "这个号的 {count} 条待应用要切到该号才会落地（客户端一次只登一个号）。",
+  "sync.row.switchTo": "切到该号",
+  "sync.row.switchHint": "切换会退出并重开客户端；切过去后再点「应用」写入会话。",
+  "sync.row.switchMissing": "号池里找不到这个账号，可能已被删除或在回收站。",
   "sync.row.conflicts": "{count} 条冲突",
   "sync.row.review": "处理",
   "sync.action.capture": "采集",
@@ -752,6 +755,11 @@ export const settingsEn = {
     "{count} pending sessions can land right away: quit the client and click Apply.",
   "sync.row.pendingLater":
     "{count} pending sessions land after you switch to this account (the client signs in one account at a time).",
+  "sync.row.switchTo": "Switch to it",
+  "sync.row.switchHint":
+    "Switching quits and relaunches the client; click Apply afterwards to write the sessions.",
+  "sync.row.switchMissing":
+    "This account is no longer in the pool — it may have been deleted or moved to trash.",
   "sync.row.conflicts": "{count} conflicts",
   "sync.row.review": "Resolve",
   "sync.action.capture": "Capture",

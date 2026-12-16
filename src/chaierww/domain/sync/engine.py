@@ -1122,6 +1122,9 @@ class SyncEngine:
         require_implemented(scope)
         states = {row["account_id"]: row for row in self._sync.state_rows(scope)}
         accounts = self._repo.list_accounts(scope)
+        # 冲突 / 空正文 / 待落地统一在 SQL 里按账号聚合：以前逐号 ``items()``
+        # 只为数几个数字，号多时等于把整个镜像表读了一遍。
+        stats = self._sync.item_stats(scope)
         rows: list[dict[str, Any]] = []
         totals = {
             "accounts": len(accounts),
@@ -1134,10 +1137,10 @@ class SyncEngine:
         }
         for account in accounts:
             state = states.get(account.id, {})
-            items = self._sync.items(account.id)
-            conflicts = len([item for item in items if item.get("conflict_sha256")])
-            empty = len([item for item in items if int(item.get("content_bytes") or 0) == 0])
-            total = int(state.get("items_total") or len(items))
+            agg = stats.get(account.id) or {}
+            conflicts = int(agg.get("conflicts") or 0)
+            empty = int(agg.get("empty") or 0)
+            total = int(state.get("items_total") or agg.get("total") or 0)
             pending = int(state.get("items_pending") or 0)
             totals["items"] += total
             totals["pending"] += pending

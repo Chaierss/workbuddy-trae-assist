@@ -1,4 +1,4 @@
-import { t } from "./lib/i18n";
+import { localeTag, t } from "./lib/i18n";
 import type { OpenApiSpec } from "./lib/openapi";
 import { reportRequestResult } from "./lib/healthWatch";
 
@@ -990,7 +990,7 @@ export interface Preferences {
   autoGlobalParts: string[];
   /** 首启引导版本：0 = 还没判定过，1 = 已初始化（老用户会自动置为完成）。 */
   onboardingVersion: number;
-  /** 已完成的引导步骤 id（后端白名单：install / signin / first_switch / retention / daily_run）。 */
+  /** 已完成的引导步骤 id（后端白名单：install / signin / first_switch / retention / auto_run / daily_run）。 */
   onboardingCompleted: string[];
   /** 用户跳过/收起引导的时间；非空 = 不再自动展示。 */
   onboardingDismissedAt: string | null;
@@ -1220,6 +1220,10 @@ export interface HealthEvent {
   stateChangedAt: string | null;
   snoozedUntil: string | null;
   resolvedAt: string | null;
+  /** 这条事件已经自动补跑过几次。 */
+  autoAttempts: number;
+  /** 下次允许自动补跑的时间；空串表示现在就可以（或还没补跑过）。 */
+  autoRetryAt: string;
 }
 
 export interface HealthSummary {
@@ -2744,6 +2748,20 @@ export const api = {
     }),
 };
 
+/**
+ * 绝对时间（本地时区，月-日 时:分）。用于「下次什么时候再试」这类**未来**时间点：
+ * 相对说法（刚才 / N 分钟前）对未来的时间点没有意义。
+ */
+export function formatClock(iso: string | null): string {
+  if (!iso) return t("api.never");
+  return new Date(iso).toLocaleString(localeTag(), {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 export function formatTime(iso: string | null): string {
   if (!iso) return t("api.never");
   const date = new Date(iso);
@@ -2751,11 +2769,13 @@ export function formatTime(iso: string | null): string {
   const minute = 60_000;
   const hour = 60 * minute;
   const day = 24 * hour;
+  // 未来时间点（下次补跑、稍后提醒到期）统一走绝对时间，不再显示成「刚刚」。
+  if (diff < 0) return formatClock(iso);
   if (diff < minute) return t("api.justNow");
   if (diff < hour) return t("api.minutesAgo", { count: Math.floor(diff / minute) });
   if (diff < day) return t("api.hoursAgo", { count: Math.floor(diff / hour) });
   if (diff < 30 * day) return t("api.daysAgo", { count: Math.floor(diff / day) });
-  return date.toLocaleDateString();
+  return date.toLocaleDateString(localeTag());
 }
 
 /**
@@ -2770,7 +2790,7 @@ export function formatExpiry(epochSeconds: number | null): string {
   if (diffMs < day) return t("api.expiresToday");
   const days = Math.floor(diffMs / day);
   if (days <= 30) return t("api.daysLeft", { days });
-  return new Date(epochSeconds * 1000).toLocaleDateString();
+  return new Date(epochSeconds * 1000).toLocaleDateString(localeTag());
 }
 
 export function formatBytes(bytes: number): string {

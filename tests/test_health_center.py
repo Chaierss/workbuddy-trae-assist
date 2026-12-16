@@ -444,6 +444,79 @@ def test_auto_rerun_failure_keeps_event_and_waits_a_day(tmp_path):
         conn.close()
 
 
+def test_activity_failure_survives_more_than_500_rows(tmp_path):
+    """一天流水超过 500 条时，最早的失败项也不能被截断掉。
+
+    以前健康中心读当天前 500 条流水自己归并，号多时失败项会直接从事件流里
+    「消失」；现在判定交给仓储的聚合查询，条数再多也只看每组的最新结论。
+    """
+    service, repo, conn = _service(tmp_path)
+    try:
+        account = _account(repo)
+        rows: list[dict[str, object]] = [
+            {
+                "accountId": account.id,
+                "key": "workbuddy.sign_in",
+                "day": "2026-11-16",
+                "attempt": 1,
+                "status": RESULT_FAILED,
+                "message": "上游 502",
+                "at": "2026-11-16T00:00:00+00:00",
+            }
+        ]
+        for index in range(600):
+            rows.append(
+                {
+                    "accountId": account.id,
+                    "key": f"trae.other_{index}",
+                    "day": "2026-11-16",
+                    "attempt": 1,
+                    "status": RESULT_OK,
+                    "message": "完成",
+                    "at": f"2026-11-16T01:{index // 60:02d}:{index % 60:02d}+00:00",
+                }
+            )
+        repo.record_activity_runs(rows)
+
+        items = service.snapshot()["items"]
+        assert [item["kind"] for item in items] == ["activity_failed"]
+        assert items[0]["evidence"]["message"] == "上游 502"
+    finally:
+        conn.close()
+
+
+def test_event_payload_reports_auto_retry_window(tmp_path):
+    """事件要告诉用户「自动补跑过几次、下次什么时候再试」，而不是只留一句失败。"""
+    activities = FakeActivities(status=RESULT_FAILED, message="上游 502")
+    service, repo, conn = _service(tmp_path, activities=activities)
+    try:
+        account = _account(repo)
+        repo.record_activity_runs(
+            [
+                {
+                    "accountId": account.id,
+                    "key": "workbuddy.sign_in",
+                    "day": "2026-11-16",
+                    "attempt": 1,
+                    "status": RESULT_FAILED,
+                    "message": "上游 502",
+                    "at": "2026-11-16T01:00:00+00:00",
+                }
+            ]
+        )
+        event = service.snapshot()["items"][0]
+        assert event["autoAttempts"] == 0
+        assert event["autoRetryAt"] == ""
+
+        service.auto_dispose()
+        after = service.snapshot()["items"][0]
+        assert after["autoAttempts"] == 1
+        # 冷却窗口从「上次补跑时间」起算：2026-11-16T09:00 + 24h。
+        assert after["autoRetryAt"] == "2026-11-17T09:00:00+00:00"
+    finally:
+        conn.close()
+
+
 def test_auto_dispose_respects_switches(tmp_path):
     class Prefs:
         def __init__(self, refresh: bool, rerun: bool) -> None:

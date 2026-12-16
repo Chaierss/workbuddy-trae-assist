@@ -21,6 +21,7 @@ import Skeleton from "../components/Skeleton.vue";
 import StatusPill from "../components/StatusPill.vue";
 import {
   api,
+  formatClock,
   formatTime,
   type CompatItem,
   type CompatOverview,
@@ -52,6 +53,7 @@ const kindFilter = ref("all");
 const accountFilter = ref("");
 const groupFilter = ref("");
 const autoOnly = ref(false);
+const retryOnly = ref(false);
 const loading = ref(true);
 const error = ref("");
 const busy = ref<string | null>(null);
@@ -276,6 +278,8 @@ function autoActionable(event: HealthEvent): boolean {
   );
 }
 const autoCount = computed(() => items.value.filter(autoActionable).length);
+/** 自动补跑过但还没解决的事件：这些才是「系统自己没搞定、需要人接手」的。 */
+const retryCount = computed(() => items.value.filter((item) => item.autoAttempts > 0).length);
 
 /** 账号筛选只列当前事件流里出现过的号；名字优先取证据里的 accountName。 */
 const accountOptions = computed(() => {
@@ -291,13 +295,20 @@ const accountOptions = computed(() => {
 });
 
 const filtering = computed(
-  () => kindFilter.value !== "all" || Boolean(accountFilter.value) || Boolean(groupFilter.value),
+  () =>
+    kindFilter.value !== "all" ||
+    Boolean(accountFilter.value) ||
+    Boolean(groupFilter.value) ||
+    autoOnly.value ||
+    retryOnly.value,
 );
 
 function clearFilters(): void {
   kindFilter.value = "all";
   accountFilter.value = "";
   groupFilter.value = "";
+  autoOnly.value = false;
+  retryOnly.value = false;
 }
 
 const visible = computed(() =>
@@ -306,7 +317,8 @@ const visible = computed(() =>
       (kindFilter.value === "all" || item.kind === kindFilter.value) &&
       (!groupFilter.value || GROUP_KINDS[groupFilter.value]?.includes(item.kind)) &&
       (!accountFilter.value || item.accountId === accountFilter.value) &&
-      (!autoOnly.value || autoActionable(item)),
+      (!autoOnly.value || autoActionable(item)) &&
+      (!retryOnly.value || item.autoAttempts > 0),
   ),
 );
 const selectable = computed(() => visible.value.filter((item) => item.state !== "resolved"));
@@ -713,6 +725,20 @@ onMounted(() => {
         {{ t("health.filter.auto", { count: autoCount }) }}
       </button>
 
+      <button
+        v-if="retryCount"
+        type="button"
+        class="rounded-control border px-3 py-2 text-body-sm transition-colors"
+        :class="
+          retryOnly
+            ? 'border-warn/30 bg-warn-soft font-medium text-warn'
+            : 'border-line bg-surface text-ink-soft hover:border-line-strong hover:text-ink'
+        "
+        @click="retryOnly = !retryOnly"
+      >
+        {{ t("health.filter.retryFailed", { count: retryCount }) }}
+      </button>
+
       <div class="relative">
         <select
           v-model="kindFilter"
@@ -872,6 +898,16 @@ onMounted(() => {
                 </div>
                 <h3 class="mt-1.5 text-body font-semibold text-ink">{{ event.title }}</h3>
                 <p class="mt-1 text-body-sm leading-relaxed text-ink-soft">{{ event.detail }}</p>
+                <p v-if="event.autoAttempts" class="mt-1 text-caption leading-relaxed text-muted">
+                  {{
+                    event.autoRetryAt
+                      ? t("health.retry.waiting", {
+                          count: event.autoAttempts,
+                          time: formatClock(event.autoRetryAt),
+                        })
+                      : t("health.retry.due", { count: event.autoAttempts })
+                  }}
+                </p>
               </div>
             </div>
 

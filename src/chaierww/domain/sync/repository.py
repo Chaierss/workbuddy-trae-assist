@@ -134,6 +134,46 @@ class SyncRepository:
         return [dict(row) for row in self._conn.execute(sql, (account_id,)).fetchall()]
 
     @_serialized
+    def item_stats(self, scope: str) -> dict[str, dict[str, int]]:
+        """按账号聚合镜像概况（条数 / 待落地 / 冲突 / 空正文）。
+
+        概况页以前对每个号 ``items()`` 全量取回再在 Python 里数，号多时是一堆
+        只为了 ``len()`` 的读；这里一次 GROUP BY 出全部账号的数字。
+        """
+        rows = self._conn.execute(
+            """
+            SELECT item.account_id,
+                   COUNT(*) AS total,
+                   SUM(
+                       CASE WHEN item.local_cid IS NULL AND item.deleted_at IS NULL
+                            THEN 1 ELSE 0 END
+                   ) AS pending,
+                   SUM(
+                       CASE WHEN item.conflict_sha256 IS NOT NULL AND item.deleted_at IS NULL
+                            THEN 1 ELSE 0 END
+                   ) AS conflicts,
+                   SUM(
+                       CASE WHEN item.content_bytes = 0 AND item.deleted_at IS NULL
+                            THEN 1 ELSE 0 END
+                   ) AS empty
+              FROM sync_items AS item
+              JOIN accounts AS account ON account.id = item.account_id
+             WHERE account.scope = ? AND account.deleted_at IS NULL
+             GROUP BY item.account_id
+            """,
+            (scope,),
+        ).fetchall()
+        return {
+            str(row["account_id"]): {
+                "total": int(row["total"] or 0),
+                "pending": int(row["pending"] or 0),
+                "conflicts": int(row["conflicts"] or 0),
+                "empty": int(row["empty"] or 0),
+            }
+            for row in rows
+        }
+
+    @_serialized
     def upsert_item(self, account_id: str, item: dict[str, Any]) -> bool:
         """写入一条镜像。返回 ``True`` 表示内容有变化。"""
         existing = self._conn.execute(

@@ -16,7 +16,7 @@ import { t } from "./i18n";
 import { track } from "./metrics";
 
 /**
- * 首启引导：3+1 步的可推进清单。
+ * 首启引导：按顺序推进的清单。
  *
  * 设计约束（方案 §1.5）：
  * - **不阻挡**：可折叠、可跳过、只出现一次；任何一步都不锁死主界面。
@@ -27,13 +27,14 @@ import { track } from "./metrics";
  *   信号读不到时提供「重试」而不是放行。
  */
 
-export const ONBOARDING_VERSION = 3;
+export const ONBOARDING_VERSION = 4;
 
 export const ONBOARDING_STEPS = [
   "install",
   "signin",
   "first_switch",
   "retention",
+  "auto_run",
   "daily_run",
 ] as const;
 export type OnboardingStep = (typeof ONBOARDING_STEPS)[number];
@@ -102,6 +103,10 @@ export const items = computed<OnboardingItem[]>(() => {
     gatewayKeyCount.value > 0;
   const retentionDone = saved.has("retention") || checkinRan;
   const dailyRunDone = saved.has("daily_run") || activityOkCount.value > 0;
+  // 「每天自动跑」= 计划任务里的「每日活动」已启用：到点自己跑，不用每天手动点。
+  const autoRunOn =
+    saved.has("auto_run") ||
+    scheduleTasks.value.some((task) => task.key === "activity_run" && task.enabled);
 
   return [
     {
@@ -141,6 +146,16 @@ export const items = computed<OnboardingItem[]>(() => {
       locked: !lastThreeDone,
     },
     {
+      step: "auto_run",
+      title: t("onboarding.autoRun.title"),
+      hint: t("onboarding.autoRun.hint"),
+      cta: autoRunOn ? t("onboarding.autoRun.done") : t("onboarding.autoRun.cta"),
+      to: "/settings?tab=schedule",
+      done: autoRunOn,
+      // 先有自动签到（retention），再谈把它交给计划任务。
+      locked: !(lastThreeDone && retentionDone),
+    },
+    {
       step: "daily_run",
       title: t("onboarding.dailyRun.title"),
       hint: t("onboarding.dailyRun.hint"),
@@ -149,8 +164,8 @@ export const items = computed<OnboardingItem[]>(() => {
         : t("onboarding.dailyRun.cta"),
       to: "/activity",
       done: dailyRunDone,
-      // 上一项（auto 签到 / 网关）完成后才解锁：先能自己跑，再谈每天一键。
-      locked: !(lastThreeDone && retentionDone),
+      // 上一项（自动跑）完成后才解锁：先让它自己跑，再谈每天一键。
+      locked: !(lastThreeDone && retentionDone && autoRunOn),
     },
   ];
 });

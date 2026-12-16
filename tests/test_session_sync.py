@@ -628,6 +628,12 @@ def test_conflict_keeps_local_and_creates_copy(env):
     titles = [row[2] for row in _rows(env["db"], "uid-b")]
     assert any("冲突副本" in title for title in titles)
 
+    # 概况页的冲突数来自按账号聚合，必须和单号明细一致。
+    overview = env["engine"].overview(SCOPE)
+    assert overview["totals"]["conflicts"] == 1
+    assert overview["accounts"][1]["conflicts"] == 1
+    assert overview["accounts"][0]["conflicts"] == 0
+
 
 def test_tombstone_soft_deletes_target(env):
     a = env["make"]("uid-a", "账号甲")

@@ -26,12 +26,13 @@ FILENAME = "preferences.json"
 
 #: 首启引导的步骤 id。前端据此推进清单，后端只负责持久化与白名单校验。
 #: ``retention`` 是可选项（开自动签到 / 签发网关 Key），前 3 步完成后才出现；
-#: ``daily_run``（0.12.0）是「每天一键执行活动」，``retention`` 完成后才解锁。
+#: ``auto_run``（2.14.0）是「打开每天自动跑」，``daily_run`` 是「每天一键执行活动」。
 ONBOARDING_STEPS: tuple[str, ...] = (
     "install",
     "signin",
     "first_switch",
     "retention",
+    "auto_run",
     "daily_run",
 )
 

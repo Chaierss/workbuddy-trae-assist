@@ -53,6 +53,8 @@ SEVERITY_ORDER = {"high": 0, "warn": 1, "info": 2}
 
 #: 同一个事件连续点两次处置的最小间隔，避免重复点击连打上游。
 ACTION_COOLDOWN_SECONDS = 5.0
+#: 同一失败项两次自动补跑之间的最小间隔（小时）：补跑失败也算「已经试过」。
+AUTO_RERUN_COOLDOWN_HOURS = 24
 #: 稍后提醒的可选时长上限（小时）。
 MAX_SNOOZE_HOURS = 168
 #: 已解决事件保留天数：够回看，又不会让表无限增长。
@@ -489,40 +491,35 @@ class HealthCenterService:
 
     def _activity_signals(self) -> list[Signal]:
         today = self._now().date().isoformat()
-        rows = self._repo.activity_runs(today, limit=500)
-        names = {account.id: self._name(account) for account in self._accounts()}
-        # 流水新的在前。判断「是否已恢复」不能只看最新一条：
-        # 同日失败后再跑一轮，往往因为「今天已经试过」被跳过（skipped），
-        # 把失败覆盖成「已恢复」会让自动补跑彻底失效。
-        # 只有真正成功（ok）才算恢复；skipped 不推翻失败。
-        latest: dict[tuple[str, str], dict[str, Any]] = {}
-        failed: dict[tuple[str, str], dict[str, Any]] = {}
-        for row in rows:
-            pair = (str(row.get("accountId") or ""), str(row.get("key") or ""))
-            latest.setdefault(pair, row)
-            if str(row.get("status") or "") == RESULT_FAILED:
-                failed.setdefault(pair, row)
+        accounts = self._accounts()
+        names = {account.id: self._name(account) for account in accounts}
+        scopes = {account.id: str(getattr(account, "scope", "")) for account in accounts}
+        # 判定「今天是否真的失败」交给仓储一次算完：以前读当天前 500 条流水自己
+        # 归并，号一多就会截断，失败项直接从健康中心「消失」。
         signals: list[Signal] = []
-        for pair, first in failed.items():
-            if str(latest[pair].get("status") or "") == RESULT_OK:
-                continue  # 当天后来真的成功了：事件才算恢复
-            account_id, key = pair
+        for item in self._repo.activity_failures(today):
+            account_id = str(item.get("accountId") or "")
+            key = str(item.get("key") or "")
+            if not account_id or not key:
+                continue
             title = _ACTIVITY_TITLES.get(key, key)
             name = names.get(account_id) or f"账号 {account_id[-8:]}"
+            message = str(item.get("message") or "")
             signals.append(
                 Signal(
                     kind="activity_failed",
                     severity="warn",
-                    scope=str(first.get("scope") or ""),
+                    scope=scopes.get(account_id, ""),
                     account_id=account_id or None,
                     title="活动执行失败",
-                    detail=f"{name}：{title} 执行失败（{first.get('message') or '未知原因'}）",
+                    detail=f"{name}：{title} 执行失败（{message or '未知原因'}）",
                     evidence={
                         "accountName": name,
                         "key": key,
                         "title": title,
                         "day": today,
-                        "message": first.get("message") or "",
+                        "message": message,
+                        "at": str(item.get("at") or ""),
                     },
                     actions=(
                         _action("rerun_activity", "activity_rerun", "重跑这一项"),
@@ -851,7 +848,8 @@ class HealthCenterService:
             """,
             (*params, max(1, min(int(limit), 1000))),
         ).fetchall()
-        items = [self._row_payload(row) for row in rows]
+        retries = self._retry_map([str(row["id"]) for row in rows])
+        items = [self._row_payload(row, retry=retries.get(str(row["id"]), {})) for row in rows]
         # 先按时间倒序，再按严重度稳定排序：同级内新的在前，高级别永远压在上面。
         items.sort(key=lambda item: str(item["lastSeenAt"]), reverse=True)
         items.sort(key=lambda item: SEVERITY_ORDER.get(str(item["severity"]), 3))
@@ -949,7 +947,45 @@ class HealthCenterService:
             raise HealthCenterError("事件不存在或已被清理")
         return row
 
-    def _row_payload(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _retry_map(self, event_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """一条 SQL 取回每条事件的自动补跑次数与最后一次时间。
+
+        逐个事件查 ``health_actions`` 会变 N+1；列表一次 200 条时差距很明显。
+        """
+        if not event_ids:
+            return {}
+        placeholders = ",".join("?" for _ in event_ids)
+        rows = self._conn.execute(
+            f"""
+            SELECT event_id,
+                   COUNT(*) AS attempts,
+                   MAX(at) AS last_at,
+                   SUM(CASE WHEN ok = 1 THEN 1 ELSE 0 END) AS ok_attempts
+              FROM health_actions
+             WHERE action = 'auto:activity_rerun'
+               AND event_id IN ({placeholders})
+             GROUP BY event_id
+            """,
+            tuple(event_ids),
+        ).fetchall()
+        return {str(row["event_id"]): dict(row) for row in rows}
+
+    def _row_payload(
+        self, row: sqlite3.Row, retry: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        if retry is None:
+            retry = self._retry_map([str(row["id"])]).get(str(row["id"]), {})
+        attempts = int(retry.get("attempts") or 0)
+        # 「下次可自动补跑」= 上次补跑时间 + 冷却窗口；已经过了就留空（下一轮就会试）。
+        next_retry_at = ""
+        if attempts:
+            last = _parse_iso(retry.get("last_at"))
+            if last is not None:
+                upcoming = (last + timedelta(hours=AUTO_RERUN_COOLDOWN_HOURS)).replace(
+                    microsecond=0
+                )
+                if upcoming > self._now():
+                    next_retry_at = upcoming.isoformat()
         return {
             "id": row["id"],
             "kind": row["kind"],
@@ -966,6 +1002,10 @@ class HealthCenterService:
             "stateChangedAt": row["state_changed_at"],
             "snoozedUntil": row["snoozed_until"],
             "resolvedAt": row["resolved_at"],
+            # 自动补跑的战况：前端据此告诉用户「试过几次、下次什么时候再试」，
+            # 手动点「重跑这一项」不受这个冷却限制。
+            "autoAttempts": attempts,
+            "autoRetryAt": next_retry_at,
         }
 
     # ---------- 处置 ----------
@@ -1260,7 +1300,10 @@ class HealthCenterService:
                 # 补跑失败也算「试过了」：24 小时内不再自动重打，避免失败项每轮
                 # 都被拉出来再失败一次，把上游风控和流水一起放大。
                 and not self._recent_auto_action(
-                    row["id"], "auto:activity_rerun", hours=24, only_ok=False
+                    row["id"],
+                    "auto:activity_rerun",
+                    hours=AUTO_RERUN_COOLDOWN_HOURS,
+                    only_ok=False,
                 )
             ):
                 evidence = _json_loads(row["evidence"], {})
@@ -1300,7 +1343,10 @@ class HealthCenterService:
                             event_id,
                             "auto:activity_rerun",
                             ok=False,
-                            message=f"第 {attempts} 次补跑未成功（24 小时内不再自动重试）：{note}",
+                            message=(
+                                f"第 {attempts} 次补跑未成功"
+                                f"（{AUTO_RERUN_COOLDOWN_HOURS} 小时内不再自动重试）：{note}"
+                            ),
                         )
                 summary["resolved"] = resolved
                 rerun_result = summary

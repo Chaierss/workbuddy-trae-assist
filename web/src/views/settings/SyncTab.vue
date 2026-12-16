@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, ref } from "vue";
+import { computed, onActivated, ref, watch } from "vue";
 import { AlertTriangle, Layers, Play, RefreshCw, Upload } from "lucide-vue-next";
 import SectionCard from "../../components/SectionCard.vue";
 import StatusPill from "../../components/StatusPill.vue";
@@ -10,7 +10,14 @@ import {
   type SyncItem,
   type SyncReport,
 } from "../../api";
-import { clientHost, loadPreferences, preferences as prefs, savePreferences } from "../../stores/app";
+import {
+  accounts as poolAccounts,
+  clientHost,
+  loadPreferences,
+  preferences as prefs,
+  savePreferences,
+} from "../../stores/app";
+import { openSwitch, switchFlow } from "../../lib/switchFlow";
 import { t } from "../../lib/i18n";
 
 /**
@@ -96,6 +103,14 @@ onActivated(async () => {
   if (serverlessHost.value) return;
   void loadStatus();
 });
+
+// 从本页发起的切换成功后，「当前号」变了：立刻重拉一次，让待应用行与「应用」按钮跟上。
+watch(
+  () => switchFlow.report?.succeeded,
+  (ok) => {
+    if (ok) void loadStatus();
+  },
+);
 
 async function toggleEnabled(): Promise<void> {
   if (!prefs.value) return;
@@ -188,6 +203,20 @@ async function resolve(
   } finally {
     busy.value = "";
   }
+}
+
+/**
+ * 非当前号的待应用会话只能切过去落地。切号统一走全局状态机：
+ * 它会先弹只读预检（程序位、要迁移的东西），确认后才退出并重开客户端。
+ */
+function switchTo(account: SyncAccountStatus): void {
+  const target = poolAccounts.value.find((item) => item.id === account.accountId);
+  if (!target) {
+    message.value = t("sync.row.switchMissing");
+    messageError.value = true;
+    return;
+  }
+  void openSwitch(target, "manual");
 }
 
 function formatBytes(bytes: number): string {
@@ -318,6 +347,15 @@ function formatBytes(bytes: number): string {
                 ? t("sync.row.pendingNow", { count: account.pending })
                 : t("sync.row.pendingLater", { count: account.pending })
             }}
+            <button
+              v-if="!account.current"
+              type="button"
+              class="ml-1 rounded-control border border-line px-1.5 py-[1px] text-micro text-ink-soft transition-colors hover:border-line-strong hover:text-ink"
+              :title="t('sync.row.switchHint')"
+              @click="switchTo(account)"
+            >
+              {{ t("sync.row.switchTo") }}
+            </button>
           </p>
           <p v-if="account.conflicts" class="mt-1 flex items-center gap-1 text-caption text-warn">
             <AlertTriangle :size="11" :stroke-width="2" />

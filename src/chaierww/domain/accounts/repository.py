@@ -656,31 +656,50 @@ class AccountRepository:
 
     @_serialized
     def activity_failures(self, day: str) -> list[dict[str, str]]:
-        """某天最终结论为 ``failed`` 的 (accountId, key) 组合。
+        """某天最终结论为 ``failed`` 的 (accountId, key) 组合，带失败原因。
 
-        同一组合有多次尝试时只看最新一条；当天成功过一次就不再进重跑列表
-        （后续检测被网关掐断，不代表活动没做成）。
+        同一组合有多次尝试时取最近一次**失败**的原因；当天只要成功过一次就不再进
+        重跑列表（后续检测被网关掐断，不代表活动没做成）。
+
+        ``skipped`` 不推翻失败：失败后再跑一轮，往往因为「今天已经试过」被跳过，
+        把它当成「已恢复」会让自动补跑彻底失效。只有 ``ok`` 才算恢复。
+
+        判定在 SQL 里一次算完（窗口函数），不再把当天流水全读进 Python：
+        号多时一天能有上千条，读回来再取「每组最新」既慢，也容易被调用方
+        顺手加个 ``LIMIT`` 截断，把真正的失败项漏掉。
         """
         rows = self._conn.execute(
             """
-            SELECT account_id, activity_key, status FROM activity_runs
-             WHERE day = ?
-             ORDER BY at ASC, rowid ASC
+            SELECT account_id, activity_key, message, at
+              FROM (
+                    SELECT account_id, activity_key, status, message, at,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY account_id, activity_key
+                               ORDER BY CASE WHEN status = 'failed' THEN 0 ELSE 1 END,
+                                        at DESC, rowid DESC
+                           ) AS rn,
+                           SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) OVER (
+                               PARTITION BY account_id, activity_key
+                           ) AS ok_seen,
+                           SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) OVER (
+                               PARTITION BY account_id, activity_key
+                           ) AS failed_seen
+                      FROM activity_runs
+                     WHERE day = ?
+              )
+             WHERE rn = 1 AND ok_seen = 0 AND failed_seen > 0
+             ORDER BY activity_key, account_id
             """,
             (day,),
         ).fetchall()
-        latest: dict[tuple[str, str], str] = {}
-        succeeded: set[tuple[str, str]] = set()
-        for row in rows:
-            pair = (str(row["account_id"]), str(row["activity_key"]))
-            status = str(row["status"] or "")
-            if status == "ok":
-                succeeded.add(pair)
-            latest[pair] = status
         return [
-            {"accountId": account_id, "key": key}
-            for (account_id, key), status in latest.items()
-            if status == "failed" and (account_id, key) not in succeeded
+            {
+                "accountId": str(row["account_id"]),
+                "key": str(row["activity_key"]),
+                "message": str(row["message"] or ""),
+                "at": str(row["at"] or ""),
+            }
+            for row in rows
         ]
 
     @_serialized
