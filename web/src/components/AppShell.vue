@@ -13,6 +13,7 @@ import { closeSwitch, confirmSwitch, openSwitch, switchFlow } from "../lib/switc
 import { initUpdateStore } from "../stores/update";
 import { taskDrawerOpen } from "../stores/tasks";
 import { resolveFocusModule } from "../lib/focusMode";
+import { useMainScrollMemory } from "../lib/useMainScrollMemory";
 import { NAV_DESTINATIONS } from "../lib/nav";
 import {
   accounts,
@@ -50,6 +51,11 @@ const route = useRoute();
 const router = useRouter();
 const navCollapsed = ref(false);
 const paletteOpen = ref(false);
+
+/* ---------- 主站滚动位置记忆（记忆与还原都在 lib/useMainScrollMemory.ts） ---------- */
+
+const { mainRef, contentRef, onScroll: onMainScroll, cancelRestore } = useMainScrollMemory();
+
 /** 菜单按钮 / 面板 / 菜单项的共用样式，避免四份菜单各写一遍。 */
 const menuBtnClass =
   "flex h-[22px] items-center rounded-[6px] px-1 text-caption text-muted transition-colors hover:bg-surface hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/35";
@@ -685,9 +691,21 @@ watch(
       :class="contentOffsetClass"
       :style="{ paddingTop: 'var(--titlebar-height)' }"
     >
-      <main :class="mainClasses">
+      <main
+        ref="mainRef"
+        :class="mainClasses"
+        @scroll.passive="onMainScroll"
+        @wheel.passive="cancelRestore"
+        @touchstart.passive="cancelRestore"
+        @pointerdown.passive="cancelRestore"
+        @keydown.passive="cancelRestore"
+      >
         <!-- 宽屏上限：内容列不跟着显示器无限拉宽，卡片和表格保持可读的行长。 -->
-        <div class="mx-auto w-full" :class="layoutMode === 'normal' ? 'max-w-[1560px]' : 'h-full'">
+        <div
+          ref="contentRef"
+          class="mx-auto w-full"
+          :class="layoutMode === 'normal' ? 'max-w-[1560px]' : 'h-full'"
+        >
           <RouterView v-slot="{ Component }">
             <Transition name="page" mode="out-in">
               <component :is="Component" />

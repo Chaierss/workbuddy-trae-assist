@@ -46,7 +46,6 @@ export const settingsZh = {
   "settings.components.hint": "前端通用组件注册表，新增组件登记后统一管理",
 
   "settings.rail.title": "设置",
-  "settings.rail.subtitle": "返回主站",
 
   "settings.backup.backupNow": "立即备份",
   "settings.backup.fileCount": "{count} 个文件",
@@ -286,7 +285,6 @@ export const settingsZh = {
   "gateway.tab.logs.hint": "每次调用走了哪个账号、耗时多少",
 
   "gateway.shell.title": "网关",
-  "gateway.shell.subtitle": "返回主站",
 
   // ---- 版本更新（桌面端专属） ----
   "settings.update.title": "版本与更新",
@@ -440,7 +438,6 @@ export const settingsEn = {
     "Registry of shared frontend components; register new ones to manage them here",
 
   "settings.rail.title": "Settings",
-  "settings.rail.subtitle": "Back to main site",
 
   "settings.backup.backupNow": "Back up now",
   "settings.backup.fileCount": "{count} files",
@@ -688,7 +685,6 @@ export const settingsEn = {
   "gateway.tab.logs.hint": "Which account each call used, and how long it took",
 
   "gateway.shell.title": "Gateway",
-  "gateway.shell.subtitle": "Back to main site",
 
   // ---- Updates (desktop only) ----
   "settings.update.title": "Version & updates",

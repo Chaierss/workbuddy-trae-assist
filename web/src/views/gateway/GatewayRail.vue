@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { useRoute, useRouter } from "vue-router";
+import { ArrowLeft } from "lucide-vue-next";
 import { t } from "../../lib/i18n";
+import { lastMainLocation, returnTarget, returnToMain } from "../../lib/lastLocation";
+import { destinationOf } from "../../lib/nav";
 import { GATEWAY_ROUTE, GATEWAY_TABS, resolveGatewayKey } from "./tabs";
 
 /**
@@ -16,13 +19,20 @@ const router = useRouter();
 
 const activeKey = computed(() => resolveGatewayKey(route.query.tab));
 
+/** 返回按钮直接写出目标页名：点之前就知道会回到哪一页，不用先试一次。 */
+const backLabel = computed(() => {
+  const dest = destinationOf(returnTarget(lastMainLocation()));
+  return t("shell.backTo", { page: dest ? t(dest.labelKey) : t("nav.accounts") });
+});
+
 function openTab(key: string): void {
   // replace：切 tab 不该把浏览器的后退栈塞满。
   void router.replace({ path: GATEWAY_ROUTE, query: { tab: key } });
 }
 
 function backToMain(): void {
-  void router.push("/overview");
+  // 回到离开时的页面与位置，而不是固定跳号池首页。
+  returnToMain(router);
 }
 
 /**
@@ -48,7 +58,10 @@ const railInnerStyle = {
       @click="backToMain"
     >
       <h1 class="text-body font-semibold tracking-tight text-ink">{{ t("gateway.shell.title") }}</h1>
-      <p class="mt-0.5 text-caption text-muted">{{ t("gateway.shell.subtitle") }}</p>
+      <p class="mt-0.5 flex items-center gap-1 text-caption text-muted">
+        <ArrowLeft :size="13" :stroke-width="2" class="shrink-0" />
+        {{ backLabel }}
+      </p>
     </button>
 
     <nav class="flex-1 space-y-0.5 overflow-y-auto px-2 pb-3 pt-3">

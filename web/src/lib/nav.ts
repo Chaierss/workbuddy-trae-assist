@@ -8,6 +8,7 @@ import {
   Users,
 } from "lucide-vue-next";
 import type { MessageKey } from "./i18n";
+import { modulePathOf } from "./routePath";
 
 /**
  * 主导航目的地的唯一登记处：侧栏、命令面板、快捷键都读这一份，
@@ -96,3 +97,13 @@ export const SETTINGS_DESTINATION: NavDestination = {
   icon: Settings,
   keywords: ["settings", "preferences", "config", "shezhi", "sz"],
 };
+
+/**
+ * 由地址反查导航目的地。作用域前缀与 query 都忽略，所以
+ * `/s/workbuddy-cn/usage?range=7` 与 `/usage` 得到同一项。
+ * 用途：「返回 XXX」这类需要直接说出目标页面名的文案。
+ */
+export function destinationOf(location: string): NavDestination | null {
+  const path = modulePathOf(location);
+  return NAV_DESTINATIONS.find((item) => item.path === path) ?? null;
+}
