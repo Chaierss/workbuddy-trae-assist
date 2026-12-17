@@ -5,3 +5,4 @@ SEC-11 src/chaierww/domain/trae_oauth.py  # Trae 授权页在厂商域名（未�
 SEC-09 web/src/views/settings/WikiTab.vue  # 输出先经 markdown-it（html:false）渲染，再经 sanitizeHtml 白名单清洗后才交给 v-html
 SEC-09 web/src/components/UpdateDialog.vue  # notesHtml 来自 renderReleaseNotes，内部已过 sanitizeHtml 白名单清洗
 SEC-09 web/src/views/settings/UpdateSection.vue  # notesHtml 来自 renderReleaseNotes，内部已过 sanitizeHtml 白名单清洗
+SEC-16 desktop/main.js  # 目标地址由常量 BACKEND_HOST:BACKEND_PORT 拼出，只带 app://chaierww/api/* 的 pathname 与 search，用户改不了 host / port / 协议，打不到内网或元数据地址；本机后端还要桌面密钥才回数据

@@ -1,6 +1,6 @@
 {
   "name": "chaierww-desktop",
-  "version": "2.15.0",
+  "version": "2.15.1",
   "description": "WorkBuddy / Trae 多账号本地切换工作台（桌面端）",
   "author": "Chaierss",
   "homepage": "https://github.com/Chaierss/workbuddy-trae-assist",
@@ -29,10 +29,15 @@
   "dependencies": {
     "electron-updater": "^6.8.9"
   },
-  "//overrides": "构建期依赖补丁：minimatch 11.0.7 以下仍有正则 DoS/转义缺陷、tar 8.0.1 以下有多条符号链接逃逸，均在 electron-builder 依赖树内；用 overrides 抬到已修复版本（3.x/5.x 不在受影响区间）。",
+  "//overrides": "构建期依赖补丁：minimatch 11.0.7 以下仍有正则 DoS/转义缺陷、tar 8.0.1 以下有多条符号链接逃逸，均在 electron-builder 依赖树内；用 overrides 抬到已修复版本（3.x/5.x 不在受影响区间）。semver 按大版本各自抬到补丁版（5.7.3 / 6.3.2 / 7.8.6），@electron/asar 抬到 4.3.2 以上修复路径穿越。glob 7.x 只经 temp → electron-winstaller（Windows Squirrel 安装器）进入依赖树，本项目只发 NSIS / AppImage / dmg，该分支不执行，故全树抬到 14.0.9 消除 ignore 绕过告警。",
   "overrides": {
     "minimatch@>=7.0.0 <11.0.10": "11.0.10",
-    "tar@<=8.0.1": "8.1.2"
+    "tar@<=8.0.1": "8.1.2",
+    "semver@<=5.7.2": "5.7.3",
+    "semver@>=6.0.0 <6.3.2": "6.3.2",
+    "semver@>=7.0.0 <7.8.6": "7.8.6",
+    "glob@<14.0.6": "14.0.9",
+    "@electron/asar@>=3.2.1 <4.3.2": "4.3.4"
   },
   "build": {
     "appId": "com.chaierss.chaierww",

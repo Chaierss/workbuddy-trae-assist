@@ -6,6 +6,19 @@
 桌面端会在启动时自动检查更新；也可以看
 [Releases](https://github.com/Chaierss/workbuddy-trae-assist/releases) 了解每个版本。
 
+## [2.15.1] - 2026-12-17
+
+### 安全
+
+- **依赖漏洞清零**：桌面端的 `semver`（5 / 6 / 7 三条分支各自抬到 5.7.3、6.3.2、7.8.6）、
+  `@electron/asar`（4.3.4）、`glob`（14.0.9），以及前端构建链的 `minimatch`（11.0.10）
+  都抬到已修复版本，desktop 与 web 的 `npm audit` 均为 0；GitHub 默认分支上的三条
+  Dependabot 告警（semver 正则 DoS、glob ignore 绕过、minimatch 缓存键）随之关闭。
+  改的都是构建期依赖与锁文件，界面与运行行为不变。
+- **上线扫描不再留 SSRF 告警**：`desktop/main.js` 的反向代理目标由常量主机与端口拼出，
+  用户只能影响 path 与 query，改不了协议、主机或端口；在 `.preflightignore` 里写明这条
+  理由后，`preflight-scan --strict` 为 warn 0。
+
 ## [2.15.0] - 2026-12-17
 
 ### 变更
