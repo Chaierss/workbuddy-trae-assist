@@ -59,8 +59,10 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          # electron 40+ 要求 Node ≥ 22.12.0（升级 electron 33→43 时同步上调）
-          node-version: "22"
+          # electron 40+ 要求 Node ≥ 22.12.0；这里取 24 是为了拿到 npm 11：
+          # npm 10 的 `npm ci` 会拿 overrides 之前的原始版本去校验 lock
+          # （报 Missing @electron/asar@3.4.1 / minimatch@3.1.5），装不上。
+          node-version: "24"
 
       - uses: actions/setup-python@v5
         with:
