@@ -403,7 +403,9 @@ class HealthCenterService:
                     actions=self._credential_actions(can_refresh),
                     dedupe_key=f"credential:{account.id}",
                 )
-            elif failures > 0:
+            elif failures >= 2:
+                # 一次失败不报：上游抖动时单次 401/超时很常见，1 次只留明细，
+                # 连续 2 次才值得占用户一条待办。
                 can_refresh = self._can_refresh(account.id)
                 signal = Signal(
                     kind="credential_stalled",

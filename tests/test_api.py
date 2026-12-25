@@ -1301,10 +1301,9 @@ def test_pool_checkup_contract(client, monkeypatch):
         "errors",
     } <= set(report)
     assert [item["accountId"] for item in report["accounts"]] == [account.id]
-    assert {item["kind"] for item in report["issues"]} == {
-        "login_invalid",
-        "credential_failed",
-    }
+    assert {item["kind"] for item in report["issues"]} == {"login_invalid"}
+    # 上游抖动只进「未判定」计数，不生成事项。
+    assert report["credential"]["undetermined"] == 1
     # 显式点「体检并修复」才允许绕过偏好里的关闭态。
     assert called["force"] is True
 

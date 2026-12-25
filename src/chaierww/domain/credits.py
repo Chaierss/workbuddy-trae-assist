@@ -490,8 +490,14 @@ def fetch_workbuddy_credits(
             for group in inner.get("CreditGroups") or []:
                 if not isinstance(group, dict):
                     continue
-                remaining = _first_number(group, ["CycleRemainCapacity"]) or 0.0
+                remaining_raw = _first_number(group, ["CycleRemainCapacity"])
                 total = _first_number(group, ["CycleTotalCapacity"])
+                if remaining_raw is None and total is None:
+                    # 分组里一个余额字段都不认识 = 上游改版。以前会拿 0 顶上，
+                    # 界面上就成了「余额 0」，比读不到更误导；这里明确记为未识别。
+                    last_error = last_error or "积分分组字段不认识（上游可能改版），本次不下结论"
+                    continue
+                remaining = remaining_raw or 0.0
                 if total is not None:
                     total_capacity = (total_capacity or 0.0) + total
                 packages.append(

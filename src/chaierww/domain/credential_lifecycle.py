@@ -785,6 +785,30 @@ class CredentialLifecycleService:
                 logger.info("已用本机设备密钥补齐账号 %s 的续期材料", account.id)
 
         outcome = refresher.refresh(credential)
+        if outcome.status == STATUS_RELOGIN_REQUIRED:
+            # 上游改版时，续期端点往往先被 401 挡掉，而旧令牌其实还能读数据。
+            # 这里先用同一份旧凭据做只读复检：还能用就说明是「续期通道变了」，
+            # 不是号坏了 —— 判死会让整池账号一起变红，还得人工重登。
+            from chaierww.domain.login_health import LOGIN_EXPIRING, LOGIN_VALID
+
+            if self._confirm_login(account, credential) in (LOGIN_VALID, LOGIN_EXPIRING):
+                logger.warning(
+                    "续期被上游拒绝但旧令牌仍有效：%s（%s）", account.id, outcome.detail
+                )
+                self._note_probe(
+                    account.id,
+                    STATUS_UNSUPPORTED,
+                    detail=f"续期通道被上游拒绝，旧令牌仍可用：{outcome.detail}",
+                    error_code=outcome.error_code,
+                    next_retry_at=_iso(now + BLIND_REFRESH_INTERVAL),
+                )
+                return self._result(
+                    account,
+                    RESULT_UNSUPPORTED,
+                    "上游拒绝了续期请求，但旧登录态仍然可用；已按「续期通道变化」保留账号，稍后自动重试",
+                    _iso(expiry),
+                    error_code=outcome.error_code,
+                )
         # transient 也要给出「何时再试」：上游给了 Retry-After 就照它，
         # 否则退回 1 小时，避免下一次巡检立刻再撞同一个错误。
         next_retry_at = None
@@ -899,6 +923,14 @@ class CredentialLifecycleService:
                 return None
             return result
 
+    def _confirm_login(self, account: Account, credential: dict[str, Any]) -> str:
+        """用同一份旧凭据做一次只读复检，只为区分「续期通道变了」和「号真失效」。
+
+        走 `login_health` 的只读探测：网络/5xx/结构变化都返回 ``unknown``，
+        只有 401/403 才 ``invalid``。这里不落库、不改状态。
+        """
+        return _probe_login_state(_platform_of(account.scope), credential)
+
     def _verify(
         self, account: Account, credential: dict[str, Any]
     ) -> tuple[str, str]:
@@ -1008,6 +1040,29 @@ class CredentialLifecycleService:
         except Exception:  # noqa: BLE001 - 熔断计数读不出来就当作没失败
             logger.exception("读取连续失败次数失败：%s", account_id)
             return 0
+
+
+def _probe_login_state(platform: str, credential: dict[str, Any]) -> str:
+    """只读复检一次登录态；复检本身失败一律 ``unknown``（不下结论）。
+
+    抽成模块级函数是为了可替换：测试不必真的打上游。
+    """
+    try:
+        from chaierww.domain.login_health import (
+            LOGIN_UNKNOWN,
+            PROBE_TIMEOUT_SECONDS,
+            probe_trae_login,
+            probe_workbuddy_login,
+        )
+    except Exception:  # noqa: BLE001 - 复检不可用时不下结论
+        return "unknown"
+    try:
+        with httpx.Client(timeout=PROBE_TIMEOUT_SECONDS, trust_env=False) as client:
+            if platform == "trae":
+                return probe_trae_login(client, credential).state
+            return probe_workbuddy_login(client, credential).state
+    except Exception:  # noqa: BLE001 - 复检本身失败不下结论
+        return LOGIN_UNKNOWN
 
 
 def _human_delta(delta: timedelta) -> str:

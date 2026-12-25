@@ -422,9 +422,33 @@ def test_auth_rejection_marks_relogin(repo, monkeypatch):
     monkeypatch.setattr(
         "chaierww.domain.credential_lifecycle.refresher_for", lambda platform: stub
     )
+    # 复检也确认旧令牌读不出来，才允许判死。
+    monkeypatch.setattr(
+        "chaierww.domain.credential_lifecycle._probe_login_state",
+        lambda platform, credential: "invalid",
+    )
     results = _service(repo).sweep([account], mode=MODE_FORCE)
     assert results[0].status == RESULT_RELOGIN_REQUIRED
     assert repo.get(account.id).credential_state is CredentialState.RELOGIN_REQUIRED
+
+
+def test_auth_rejection_is_soft_when_old_token_still_works(repo, monkeypatch):
+    """上游改版把续期端点挡了，但旧令牌还能用：保留账号可用，不判重登。"""
+    account = _oauth_account(repo)
+    repo.set_credential_state(account.id, CredentialState.USABLE)
+    stub = _StubRefresher(RefreshOutcome(status=STATUS_RELOGIN_REQUIRED, detail="401"))
+    monkeypatch.setattr(
+        "chaierww.domain.credential_lifecycle.refresher_for", lambda platform: stub
+    )
+    monkeypatch.setattr(
+        "chaierww.domain.credential_lifecycle._probe_login_state",
+        lambda platform, credential: "valid",
+    )
+    results = _service(repo).sweep([account], mode=MODE_FORCE)
+    assert results[0].status == RESULT_UNSUPPORTED
+    assert repo.get(account.id).credential_state is CredentialState.USABLE
+    # 不计数：上游抖动不该积累成熔断。
+    assert repo.probe_failures([account.id]).get(account.id, 0) == 0
 
 
 def test_transient_failure_keeps_current_state(repo, monkeypatch):

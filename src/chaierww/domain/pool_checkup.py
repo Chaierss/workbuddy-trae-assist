@@ -16,7 +16,6 @@ from typing import Any
 
 from chaierww.domain.credential_lifecycle import (
     MODE_CHECK,
-    RESULT_FAILED,
     RESULT_RELOGIN_REQUIRED,
 )
 from chaierww.domain.login_health import LOGIN_BLOCKED, LOGIN_INVALID
@@ -102,9 +101,12 @@ class PoolCheckupService:
     def _credential(self, accounts: list[Any], errors: dict[str, str]) -> dict[str, Any]:
         try:
             results = self._lifecycle.sweep(accounts, mode=MODE_CHECK)
+            summary = self._lifecycle.summary(results)
             return {
                 "mode": MODE_CHECK,
-                "summary": self._lifecycle.summary(results),
+                "summary": summary,
+                # 未判定 = 上游抖动/超时/结构不认识；只做计数，不当成问题事件。
+                "undetermined": int(summary.get("failed", 0)),
                 "results": [item.payload() for item in results],
             }
         except Exception as exc:  # noqa: BLE001 - 凭据段失败不阻断供给段
@@ -197,16 +199,8 @@ class PoolCheckupService:
                         "next": "relogin",
                     }
                 )
-            elif status == RESULT_FAILED:
-                issues.append(
-                    {
-                        "kind": "credential_failed",
-                        "accountId": item.get("accountId"),
-                        "displayName": item.get("displayName"),
-                        "detail": item.get("detail") or "验活暂时失败",
-                        "next": "diagnose",
-                    }
-                )
+            # ``failed`` = 上游抖动 / 超时 / 结构不认识，属于「本次未判定」。
+            # 单次未判定不是问题，只进汇总计数；连续失败由健康中心按阈值报。
 
         for item in isolation.get("items", []):
             issues.append(

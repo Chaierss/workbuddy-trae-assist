@@ -171,12 +171,13 @@ def test_checkup_aggregates_mechanical_issues_without_fix():
     assert report["errors"] == {}
     assert report["login"]["invalid"] == 1
     assert report["credential"]["summary"]["reloginRequired"] == 1
+    # 上游抖动（transient）只计数，不再生成体检事项。
+    assert report["credential"]["undetermined"] == 1
     assert report["isolation"]["active"] == 1
     assert {issue["kind"] for issue in report["issues"]} == {
         "login_invalid",
         "login_blocked",
         "relogin_required",
-        "credential_failed",
         "isolated",
         "supply_low",
     }
