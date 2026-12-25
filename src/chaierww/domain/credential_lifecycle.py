@@ -712,6 +712,7 @@ class CredentialLifecycleService:
         failures = self._probe_failures(account.id)
         if not force and failures >= AUTH_FAILURE_LIMIT:
             # 熔断：已经确认过 N 次认证失败，自动续期不可能自愈。
+            # 解封由只读巡检（_check）负责，那里不需要打续期端点。
             self._set_state(account.id, CredentialState.RELOGIN_REQUIRED)
             return self._result(
                 account,
@@ -903,6 +904,10 @@ class CredentialLifecycleService:
         cached = self._cached(account.id)
         if cached is not None:
             return cached
+        # 熔断后每次只读巡检都顺手试一次自愈：旧令牌还能用就解封，
+        # 不用一直挂着等人工点「解除熔断」。
+        if self._probe_failures(account.id) >= AUTH_FAILURE_LIMIT:
+            self._recover_from_break(account, credential)
         status, detail = self._verify(account, credential)
         expiry = _iso(token_expiry(kind, credential) or parse_expiry(stored))
         result = self._result(account, status, detail, expiry)
@@ -930,6 +935,22 @@ class CredentialLifecycleService:
         只有 401/403 才 ``invalid``。这里不落库、不改状态。
         """
         return _probe_login_state(_platform_of(account.scope), credential)
+
+    def _recover_from_break(self, account: Account, credential: dict[str, Any]) -> bool:
+        """熔断状态下的只读自愈：旧令牌还能用就清掉失败计数并恢复可用。
+
+        只读探测不打续期端点，成本很低；上游恢复后号能自己站起来，
+        不必等用户手动解除熔断。
+        """
+        from chaierww.domain.login_health import LOGIN_EXPIRING, LOGIN_VALID
+
+        state = _probe_login_state(_platform_of(account.scope), credential)
+        if state not in (LOGIN_VALID, LOGIN_EXPIRING):
+            return False
+        self._repo.clear_probe(account.id)
+        self._set_state(account.id, CredentialState.USABLE)
+        logger.info("只读巡检通过，解除熔断：%s", account.id)
+        return True
 
     def _verify(
         self, account: Account, credential: dict[str, Any]

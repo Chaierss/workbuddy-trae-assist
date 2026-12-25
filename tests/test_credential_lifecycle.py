@@ -601,6 +601,29 @@ def test_consecutive_auth_failures_trip_the_breaker(repo, monkeypatch):
     assert stub.calls == 1
 
 
+def test_read_only_check_lifts_the_breaker(repo, monkeypatch):
+    """熔断后仍做只读巡检：旧令牌还能用就自动解封，不用等人工点「解除熔断」。"""
+    account = _oauth_account(repo)
+    for _ in range(3):
+        repo.record_probe(account.id, STATUS_RELOGIN_REQUIRED, failed=True)
+    repo.set_credential_state(account.id, CredentialState.RELOGIN_REQUIRED)
+    assert repo.probe_failures([account.id])[account.id] == 3
+
+    monkeypatch.setattr(
+        "chaierww.domain.credential_lifecycle._probe_login_state",
+        lambda platform, credential: "valid",
+    )
+    monkeypatch.setattr(
+        CredentialLifecycleService,
+        "_verify",
+        lambda self, account, credential: (RESULT_OK, "有效"),
+    )
+    result = _service(repo).sweep([account], mode=MODE_CHECK)[0]
+    assert result.status == RESULT_OK
+    assert repo.get(account.id).credential_state is CredentialState.USABLE
+    assert repo.probe_failures([account.id]).get(account.id, 0) == 0
+
+
 def test_new_login_resets_probe_failures(repo, monkeypatch):
     account = _oauth_account(repo)
     repo.record_probe(account.id, STATUS_RELOGIN_REQUIRED, failed=True)
