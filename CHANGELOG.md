@@ -6,7 +6,7 @@
 桌面端会在启动时自动检查更新；也可以看
 [Releases](https://github.com/Chaierss/workbuddy-trae-assist/releases) 了解每个版本。
 
-## [2.15.2] - 2026-12-25
+## [2.15.3] - 2026-12-25
 
 ### 修复
 
