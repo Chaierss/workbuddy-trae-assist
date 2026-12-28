@@ -130,18 +130,11 @@ jobs:
           done
       - run: npm audit --omit=dev --audit-level=high
         working-directory: web
-      - name: Install desktop deps
-        working-directory: desktop
-        shell: bash
-        run: |
-          for attempt in 1 2 3; do
-            if npm ci; then break; fi
-            if [ "$attempt" -eq 3 ]; then exit 1; fi
-            echo "desktop npm ci 失败（第 ${attempt}/3 次），30 秒后重试"
-            sleep 30
-          done
       # electron 等打包依赖都在 devDependencies，最终会被打进安装包，不能 omit=dev。
-      - run: npm audit --audit-level=high
+      # 这里只审 lock 不装 node_modules：desktop 的 lock 是在 Windows 上生成的，带平台的
+      # 可选传递依赖，Linux runner 上 `npm ci` 会报「Missing … from lock file」；
+      # 审计只需要依赖树，--package-lock-only 既避开平台差异，也不用等一次完整安装。
+      - run: npm audit --package-lock-only --audit-level=high
         working-directory: desktop
 
   e2e:
