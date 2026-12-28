@@ -23,6 +23,9 @@ export const accountsZh = {
   "accounts.sort.activity": "今日待办优先",
   "accounts.filterAuto": "只看能自动做",
   "accounts.filterAutoHint": "筛出还能自动完成活动的账号，方便一键代做",
+  "accounts.filterAbnormal": "只看异常",
+  "accounts.filterAbnormalHint":
+    "只留现在就该看的号：登录失效 / 设备异常 / 需重登 / 续期熔断 / 凭据异常 / 积分快到期",
   "accounts.groupAll": "全部分组",
   "accounts.groupNone": "未分组",
   "accounts.groupFilter": "按分组筛选",
@@ -430,7 +433,15 @@ export const accountsZh = {
   "accounts.checkup.action": "一键诊断",
   "accounts.checkup.running": "诊断中…",
   "accounts.checkup.hint":
-    "登录复检 + 凭据验活 + 供给/隔离检查；只读诊断，不续期、不补跑、不切号，修复请去健康中心",
+    "登录复检 + 凭据验活 + 供给/隔离检查；只读诊断，不续期、不补跑、不切号，需要动手时用右侧「一键修复」",
+  "accounts.checkup.repair": "一键修复",
+  "accounts.checkup.repairing": "修复中…",
+  "accounts.checkup.repairHint":
+    "只做安全白名单里的两件事：续期快到期的凭据、补跑今天失败的活动；不切号、不删资料",
+  "accounts.checkup.repairDone": "已续期 {refreshed} 个号，补跑 {rerun} 项活动",
+  "accounts.checkup.repairNone": "没有需要自动修复的项",
+  "accounts.checkup.repairDisabled": "自动修复的开关都关着，可在设置 → 自动化里打开",
+  "accounts.checkup.repairReceipt": "已按白名单执行一轮自动处置",
   "accounts.checkup.title": "号池诊断结果",
   "accounts.checkup.subtitle": "{accounts} 个账号 · 用时 {ms} 毫秒",
   "accounts.checkup.login": "登录待处理",
@@ -507,6 +518,9 @@ export const accountsEn = {
   "accounts.sort.activity": "Most to-dos first",
   "accounts.filterAuto": "Automatable only",
   "accounts.filterAutoHint": "Show accounts that still have automatable activities",
+  "accounts.filterAbnormal": "Problems only",
+  "accounts.filterAbnormalHint":
+    "Only accounts worth a look now: invalid login, device issue, re-login needed, refresh paused, credential problem or credits about to expire",
   "accounts.groupAll": "All groups",
   "accounts.groupNone": "Ungrouped",
   "accounts.groupFilter": "Filter by group",
@@ -934,7 +948,15 @@ export const accountsEn = {
   "accounts.checkup.action": "Diagnose",
   "accounts.checkup.running": "Diagnosing…",
   "accounts.checkup.hint":
-    "Login check + credential check + supply/isolation. Read-only diagnosis: no refresh, no rerun, no switching — repairs happen in the Health Center.",
+    "Login probe + credential check + supply/isolation; read-only. Use \"Fix issues\" next to it when something needs action",
+  "accounts.checkup.repair": "Fix issues",
+  "accounts.checkup.repairing": "Fixing…",
+  "accounts.checkup.repairHint":
+    "Only the safe whitelist: refresh expiring credentials and re-run today's failed activities; never switches accounts or deletes data",
+  "accounts.checkup.repairDone": "Refreshed {refreshed} account(s), re-ran {rerun} activity item(s)",
+  "accounts.checkup.repairNone": "Nothing to fix automatically",
+  "accounts.checkup.repairDisabled": "Both auto-fix switches are off; enable them in Settings → Automation",
+  "accounts.checkup.repairReceipt": "Ran one round of whitelisted auto-handling",
   "accounts.checkup.title": "Pool diagnosis",
   "accounts.checkup.subtitle": "{accounts} accounts · {ms} ms",
   "accounts.checkup.login": "Login issues",

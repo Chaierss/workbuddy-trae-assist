@@ -1348,7 +1348,7 @@ def test_schedules_are_the_only_owner_of_keepalive_and_checkin(client):
     """保活 / 签到只归计划任务管；常规设置里不再有第二套镜像开关。
 
     默认值：保活与签到默认开启（原先由常规设置的偏好给出同样的默认值），
-    全部活动是重动作，默认关。
+    全部活动也是默认开启（用户仍可在设置里单独关掉）。
     """
 
     def tasks() -> dict[str, dict]:
@@ -1357,7 +1357,7 @@ def test_schedules_are_the_only_owner_of_keepalive_and_checkin(client):
     initial = tasks()
     assert initial["keepalive"]["enabled"] is True
     assert initial["checkin"]["enabled"] is True
-    assert initial["activity_run"]["enabled"] is False
+    assert initial["activity_run"]["enabled"] is True
 
     client.put("/api/schedules/checkin", json={"enabled": False})
     assert tasks()["checkin"]["enabled"] is False

@@ -176,7 +176,22 @@ class TaskSpec:
             "nextRunAt": next_run_at,
             "retryAt": (self.retry or {}).get("at"),
             "retry": dict(self.retry) if self.retry else None,
+            "autoStartedAt": self.auto_started_at,
         }
+
+    @property
+    def auto_started_at(self) -> str | None:
+        """第一次「按计划自动」跑起来的时刻；只有手动跑过时为 None。
+
+        界面据此给一次「这个任务已经开始自动跑了」的提示 —— 手动执行不算，
+        因为那是用户自己点的，不需要再告诉他一遍。
+        """
+        for entry in self.history:
+            if entry.get("auto") is True:
+                at = entry.get("at")
+                if isinstance(at, str) and at:
+                    return at
+        return None
 
 
 def _parse_hhmm(text: str) -> tuple[int, int]:
@@ -509,7 +524,7 @@ class Scheduler:
         spec = self.get(key)
         # 手动「立即执行」不挂补跑计划：用户在场，失败他自己看得见，
         # 半小时后又自动跑一次只会让人以为任务失控。
-        return self._execute(spec, at=self._now(), allow_retry=False)
+        return self._execute(spec, at=self._now(), allow_retry=False, auto=False)
 
     def _execute(
         self,
@@ -518,6 +533,7 @@ class Scheduler:
         at: datetime,
         retry: dict[str, Any] | None = None,
         allow_retry: bool = True,
+        auto: bool = True,
     ) -> dict[str, Any]:
         plan = dict(retry) if retry else None
         attempt = int((plan or {}).get("attempt") or 0)
@@ -542,7 +558,7 @@ class Scheduler:
             else None
         )
         stamped = self._mark(
-            spec.key, at=at, result=result, meta=meta, retry=next_retry
+            spec.key, at=at, result=result, meta=meta, retry=next_retry, auto=auto
         )
         logger.info("计划任务 %s 执行完成：%s", spec.key, result)
         if next_retry:
@@ -600,11 +616,16 @@ class Scheduler:
         result: str,
         meta: dict[str, Any] | None = None,
         retry: dict[str, Any] | None = None,
+        auto: bool = True,
     ) -> str | None:
         stamp = at.isoformat(timespec="seconds")
         entry: dict[str, Any] = {"at": stamp, "result": result}
         if meta:
             entry["meta"] = dict(meta)
+        # 只有按计划到点跑（含当日补跑）才算「自动」；手动「立即执行」由用户触发，
+        # 不该触发「它已经开始自动跑了」的提示。
+        if auto:
+            entry["auto"] = True
         with self._lock:
             current = self._tasks.get(key)
             if current is None:
@@ -697,6 +718,8 @@ def _read_history(value: Any) -> tuple[dict[str, Any], ...]:
         meta = item.get("meta")
         if isinstance(meta, dict) and meta:
             entry["meta"] = dict(meta)
+        if item.get("auto") is True:
+            entry["auto"] = True
         entries.append(entry)
     return tuple(entries[-HISTORY_KEEP:])
 

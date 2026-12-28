@@ -437,8 +437,50 @@ async function bulk(op: "ack" | "snooze", hours = 24): Promise<void> {
   }
 }
 
-async function toggleAudit(event: HealthEvent): Promise<void> {
-  if (auditOpen.value === event.id) {
+/**
+ * 批量处置：对选中的每条事件执行它登记的第一个「服务端动作」。
+ *
+ * 动作白名单仍由服务端把关（前端不拼接口）：跳转类动作跳过 —— 批量点开会把
+ * 用户甩到某个页面；没有服务端动作的事件计为「跳过」。串行执行，避免同一时刻
+ * 把上游打一串。逐条失败只计数，不中断其余条目。
+ */
+async function bulkAct(): Promise<void> {
+  const ids = [...selected.value];
+  if (!ids.length) return;
+  const events = (snapshot.value?.items ?? []).filter((item) => ids.includes(item.id));
+  const targets: Array<{ event: HealthEvent; action: HealthAction }> = [];
+  for (const event of events) {
+    const action = event.actions.find((item) => item.kind !== "navigate");
+    if (action) targets.push({ event, action });
+  }
+  const skipped = ids.length - targets.length;
+  if (!targets.length) {
+    flash.value = { text: t("health.bulkActNone"), tone: "bad" };
+    return;
+  }
+  busy.value = "bulk";
+  let done = 0;
+  let failed = 0;
+  try {
+    for (const { event, action } of targets) {
+      try {
+        await api.actHealthEvent(event.id, action.id);
+        done += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    flash.value = {
+      text: t("health.bulkActDone", { done, failed, skipped }),
+      tone: failed ? "bad" : "ok",
+    };
+    await Promise.all([refresh(), refreshPool()]);
+  } finally {
+    busy.value = null;
+  }
+}
+
+async function toggleAudit(event: HealthEvent): Promise<void> {  if (auditOpen.value === event.id) {
     auditOpen.value = null;
     return;
   }
@@ -813,6 +855,16 @@ onMounted(() => {
         <span class="text-body-sm text-muted">
           {{ t("health.action.selected", { count: selected.size }) }}
         </span>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-control border border-brand/30 bg-brand-soft px-3 py-2 text-body-sm font-medium text-brand-dark disabled:opacity-60"
+          :disabled="busy === 'bulk'"
+          :title="t('health.action.bulkActHint')"
+          @click="bulkAct"
+        >
+          <Zap :size="14" :stroke-width="1.9" />
+          {{ t("health.action.bulkAct") }}
+        </button>
         <button
           type="button"
           class="inline-flex items-center gap-1.5 rounded-control border border-brand/30 bg-brand-soft px-3 py-2 text-body-sm font-medium text-brand-dark disabled:opacity-60"

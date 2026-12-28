@@ -73,6 +73,9 @@ export const healthZh = {
   "health.action.detail": "处置记录",
   "health.action.bulkAck": "批量确认",
   "health.action.bulkSnooze": "批量稍后提醒",
+  "health.action.bulkAct": "批量处置",
+  "health.action.bulkActHint":
+    "对选中的每条事件执行它登记的第一个处置动作；跳转类动作会跳过",
   "health.action.selectAll": "全选未解决",
   "health.action.selected": "已选 {count} 条",
   "health.action.clear": "清空选择",
@@ -83,6 +86,8 @@ export const healthZh = {
 
   "health.done": "处置完成：{message}",
   "health.bulkDone": "已处理 {done} 条，跳过 {skipped} 条",
+  "health.bulkActNone": "选中的事件没有可自动执行的处置动作",
+  "health.bulkActDone": "已处置 {done} 条，失败 {failed} 条，跳过 {skipped} 条",
   "health.actionError": "处置失败：{error}",
 
   "health.evidence.account": "账号",
@@ -195,6 +200,9 @@ export const healthEn: Record<keyof typeof healthZh, string> = {
   "health.action.detail": "Action log",
   "health.action.bulkAck": "Acknowledge selected",
   "health.action.bulkSnooze": "Snooze selected",
+  "health.action.bulkAct": "Handle selected",
+  "health.action.bulkActHint":
+    "Runs the first registered action of each selected event; navigation-only actions are skipped",
   "health.action.selectAll": "Select all unresolved",
   "health.action.selected": "{count} selected",
   "health.action.clear": "Clear selection",
@@ -205,6 +213,8 @@ export const healthEn: Record<keyof typeof healthZh, string> = {
 
   "health.done": "Done: {message}",
   "health.bulkDone": "Handled {done}, skipped {skipped}",
+  "health.bulkActNone": "The selected events have no auto-runnable action",
+  "health.bulkActDone": "Handled {done}, failed {failed}, skipped {skipped}",
   "health.actionError": "Action failed: {error}",
 
   "health.evidence.account": "Account",

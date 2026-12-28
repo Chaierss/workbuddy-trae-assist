@@ -34,7 +34,9 @@ import { customTitlebar, desktop } from "../lib/desktop";
 import { setMetricsEnabled, track } from "../lib/metrics";
 import { ensureOnboarding } from "../lib/onboarding";
 import { backendOffline, resetHealthWatch } from "../lib/healthWatch";
+import { pushToast } from "../lib/toast";
 import { t } from "../lib/i18n";
+import { api, formatClock } from "../api";
 
 /**
  * 唯一的壳层，承载三种布局形态：
@@ -449,6 +451,41 @@ watch(
   { immediate: true },
 );
 
+const AUTO_ACTIVITY_NOTICE_KEY = "chaierww.auto-activity-notice";
+/** 只对最近 7 天内开始的自动执行提示；更早的说明用户早就知道它在跑。 */
+const AUTO_ACTIVITY_NOTICE_WINDOW_MS = 7 * 24 * 3600 * 1000;
+
+/**
+ * 首次自动跑过「全部活动」后提示一次。
+ *
+ * 活动任务从这一版起默认开启，但老用户并没有亲手点过这个开关；等它**真的
+ * 自动跑过一次**再给回执，比升级弹窗更贴近事实，也顺带说明怎么关。
+ */
+async function noticeFirstAutoActivityRun(): Promise<void> {
+  try {
+    if (localStorage.getItem(AUTO_ACTIVITY_NOTICE_KEY)) return;
+  } catch {
+    return;
+  }
+  try {
+    const { tasks } = await api.schedules();
+    const task = tasks.find((item) => item.key === "activity_run");
+    if (!task?.autoStartedAt) return;
+    // 只提示「最近才开始的自动执行」：早就自己开过这个任务的老用户不该收到这条。
+    const startedAt = Date.parse(task.autoStartedAt);
+    if (Number.isNaN(startedAt)) return;
+    if (Date.now() - startedAt > AUTO_ACTIVITY_NOTICE_WINDOW_MS) {
+      // 已经跑了一阵子了，没什么可提示的；记下标记，避免每次启动都读一遍。
+      localStorage.setItem(AUTO_ACTIVITY_NOTICE_KEY, "1");
+      return;
+    }
+    pushToast(t("settings.autoActivityNotice", { time: formatClock(task.autoStartedAt) }));
+    localStorage.setItem(AUTO_ACTIVITY_NOTICE_KEY, "1");
+  } catch {
+    // 提示是辅助信息：读不到就不提示，下次启动再看。
+  }
+}
+
 /**
  * 桌面端按了 Ctrl+Alt+1..8：走和页面完全相同的预检流程，不另开一条快捷路径。
  * 返回取消订阅函数，组件卸载时注销。
@@ -498,6 +535,7 @@ onMounted(() => {
   // 不能等「进过一次号池」或桌面端后台轮询才加载。
   void loadHealthBadge();
   void loadActivityActionable();
+  void noticeFirstAutoActivityRun();
   // 顶栏高度与页面缩放反向挂钩：先取一次初值，再订阅主进程推送（菜单缩放 + Ctrl 滚轮）。
   if (customTitlebar) {
     const chrome = desktop?.chrome;

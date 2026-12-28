@@ -501,3 +501,24 @@ def test_stale_retry_from_previous_day_is_dropped(tmp_path):
     reloaded.run_due(_at(8, day=21))
     assert reloaded.get("activity_run").retry is None
     assert len(recorder.calls) == 1
+
+
+def test_auto_started_at_ignores_manual_runs(tmp_path):
+    """只有「按计划自动跑」才算 autoStartedAt；手动立即执行不算。"""
+    recorder = _Recorder()
+    scheduler = _build(tmp_path, recorder, now=_at(8))
+    _only(scheduler, "activity_run", ["09:00"])
+
+    scheduler.run_now("activity_run")
+    task = next(item for item in scheduler.payloads() if item["key"] == "activity_run")
+    assert task["autoStartedAt"] is None
+
+    scheduler.run_due(_at(9, 5))
+    task = next(item for item in scheduler.payloads() if item["key"] == "activity_run")
+    assert task["autoStartedAt"]
+
+    # history 里的 auto 标记要能落盘再读回，否则重启后提示会再弹一次。
+    reloaded = _build(tmp_path, recorder)
+    task = next(item for item in reloaded.payloads() if item["key"] == "activity_run")
+    assert task["autoStartedAt"]
+

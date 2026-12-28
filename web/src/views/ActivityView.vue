@@ -49,10 +49,12 @@ import {
   activityCatalogMeta as catalogMeta,
   activityCatalogVersion as catalogVersion,
   activityRuns as runs,
+  activityToday,
   loadAccounts,
   loadActivityCatalog,
   loadActivityCatalogVersion,
   loadActivityRuns,
+  loadActivityToday,
   setActivityActionable,
   accounts as poolAccounts,
 } from "../stores/app";
@@ -590,6 +592,7 @@ async function load(refresh = false): Promise<void> {
     applyLinkedAccount();
     // 手动刷新 / 执行完成后强制回读流水；普通进入则复用 30 秒内的共享结果。
     void loadRuns(refresh);
+    void loadToday(refresh);
     void loadCatalogVersion();
     void loadDeadlines();
   } catch (cause) {
@@ -606,6 +609,21 @@ async function loadRuns(force = false): Promise<void> {
     // 流水只是辅助信息：读不到保留上一次结果，不影响活动页主流程。
   }
 }
+
+/** 今日成效：失败项数是「补跑」按钮上唯一该出现的数字。 */
+async function loadToday(force = false): Promise<void> {
+  try {
+    await loadActivityToday(force);
+  } catch {
+    // 读不到就退回通用文案，不编数字。
+  }
+}
+
+/**
+ * 今日失败项数。null = 还没拿到今日成效：这时按钮保持通用文案，
+ * 不显示 0（0 会被读成「今天一定没失败」）。
+ */
+const failedToday = computed(() => activityToday.value?.failed ?? null);
 
 /** 截止雷达：只读本地快照；读不到就整块不显示，不编造到期信息。 */
 async function loadDeadlines(): Promise<void> {
@@ -640,6 +658,7 @@ async function rerunFailed(): Promise<void> {
       pushToast(t("activity.rerunNone"));
     }
     await load(true);
+    await loadToday(true);
   } catch (cause) {
     toastError((cause as Error).message);
   } finally {
@@ -1025,14 +1044,25 @@ const runReportView = computed(() =>
       <span class="text-caption text-muted">{{ t("activity.cachedSuffix") }}</span>
       <button
         type="button"
-        class="ml-auto inline-flex items-center gap-1.5 rounded-control border border-line bg-surface px-3 py-1.5 text-body-sm text-ink-soft transition-colors hover:border-line-strong hover:text-ink disabled:opacity-60"
+        class="ml-auto inline-flex items-center gap-1.5 rounded-control border px-3 py-1.5 text-body-sm transition-colors disabled:opacity-60"
+        :class="
+          failedToday
+            ? 'border-warn/40 bg-warn-soft text-warn hover:border-warn/60'
+            : 'border-line bg-surface text-ink-soft hover:border-line-strong hover:text-ink'
+        "
         :disabled="rerunBusy || busy || running"
         :title="t('activity.rerunHint')"
         @click="rerunFailed"
       >
         <Loader2 v-if="rerunBusy" :size="13" :stroke-width="1.9" class="animate-spin" />
         <RotateCcw v-else :size="13" :stroke-width="1.9" />
-        {{ rerunBusy ? t("activity.rerunBusy") : t("activity.rerun") }}
+        {{
+          rerunBusy
+            ? t("activity.rerunBusy")
+            : failedToday
+              ? t("activity.rerunCount", { count: failedToday })
+              : t("activity.rerun")
+        }}
       </button>
     </div>
 

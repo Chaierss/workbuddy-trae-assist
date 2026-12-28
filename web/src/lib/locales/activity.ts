@@ -258,6 +258,7 @@ export const activityZh = {
   "activity.catalogChanged":
     "活动目录版本有变化：当前 {current}，上次执行用的是 {lastSeen}。上游可能新增或调整了活动，建议点「重新检测」确认。",
   "activity.rerun": "重跑失败项",
+  "activity.rerunCount": "补跑今日失败 {count} 项",
   "activity.rerunBusy": "重跑中…",
   "activity.rerunHint": "只重跑今天最近一次确实失败的活动，成功的不会重复执行",
   "activity.rerunDone": "已重跑 {count} 个失败项",
@@ -541,6 +542,7 @@ export const activityEn = {
   "activity.catalogChanged":
     "Activity catalog version changed: now {current}, last run used {lastSeen}. Upstream may have added or adjusted activities — run “Detect again” to confirm.",
   "activity.rerun": "Re-run failures",
+  "activity.rerunCount": "Re-run {count} failed item(s)",
   "activity.rerunBusy": "Re-running…",
   "activity.rerunHint": "Only re-runs activities that actually failed in today's latest run",
   "activity.rerunDone": "Re-ran {count} failed items",

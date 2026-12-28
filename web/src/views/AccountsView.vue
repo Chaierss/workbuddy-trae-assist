@@ -25,6 +25,7 @@ import {
   Trash2,
   UserPlus,
   Wallet,
+  Wrench,
   X,
 } from "lucide-vue-next";
 import AccountCard from "../components/AccountCard.vue";
@@ -84,6 +85,7 @@ import { track } from "../lib/metrics";
 import { openSwitch, switchFlow } from "../lib/switchFlow";
 import { localeTag, t, type MessageKey } from "../lib/i18n";
 import { pushToast, toastError, toastSuccess } from "../lib/toast";
+import { rememberCheckup } from "../lib/poolPulse";
 import { runTask } from "../stores/tasks";
 
 const keyword = ref("");
@@ -109,6 +111,12 @@ const riskFilter = ref<RiskKey>("");
 
 /** 只看还能自动做活动的账号：与 KPI 的「今日待做」可叠加，互不替代。 */
 const onlyAuto = ref(false);
+
+/**
+ * 只看异常：把「登录失效 / 设备异常 / 需重登 / 续期熔断 / 凭据异常 / 积分快到期」
+ * 收成一个开关。风险筛选一次只能选一种，这里是「先看有问题的」那一步。
+ */
+const onlyAbnormal = ref(false);
 
 /** 登录态筛选：与凭据风险筛选独立叠加，四态 + 全部。 */
 type LoginFilter = "" | "valid" | "expiring" | "invalid" | "blocked";
@@ -139,6 +147,8 @@ interface PoolViewPrefs {
   risk: RiskKey;
   /** 只看还能自动做活动的账号。 */
   onlyAuto: boolean;
+  /** 只看异常账号（登录 / 凭据 / 续期 / 积分快到期）。 */
+  onlyAbnormal: boolean;
   /** 分组筛选：空串 / GROUP_NONE / 分组名。 */
   group: string;
 }
@@ -154,6 +164,7 @@ function readViewPrefs(): void {
       sortBy.value = data.sortBy as PoolViewPrefs["sortBy"];
     }
     if (typeof data.onlyAuto === "boolean") onlyAuto.value = data.onlyAuto;
+    if (typeof data.onlyAbnormal === "boolean") onlyAbnormal.value = data.onlyAbnormal;
     if (typeof data.group === "string") groupFilter.value = data.group;
     if (["all", "workbuddy", "trae"].includes(data.platform ?? "")) {
       platformFilter.value = data.platform as PoolViewPrefs["platform"];
@@ -187,7 +198,7 @@ if (route.query.risk === "relogin") {
   riskFilter.value = route.query.risk as RiskKey;
 }
 
-watch([keyword, sortBy, platformFilter, riskFilter, onlyAuto, groupFilter], () => {
+watch([keyword, sortBy, platformFilter, riskFilter, onlyAuto, onlyAbnormal, groupFilter], () => {
   pageSize.value = PAGE_SIZE;
   localStorage.setItem(
     VIEW_KEY,
@@ -197,6 +208,7 @@ watch([keyword, sortBy, platformFilter, riskFilter, onlyAuto, groupFilter], () =
       platform: platformFilter.value,
       risk: riskFilter.value,
       onlyAuto: onlyAuto.value,
+      onlyAbnormal: onlyAbnormal.value,
       group: groupFilter.value,
     } satisfies PoolViewPrefs),
   );
@@ -480,12 +492,19 @@ async function runPoolCheckup(): Promise<void> {
   if (checkupBusy.value || !accounts.value.length) return;
   checkupBusy.value = true;
   try {
-    checkup.value = await runTask({
+    const report = await runTask({
       kind: "pool-checkup",
       title: t("tasks.poolCheckup"),
       // 号池只诊断，不在这里续期/补跑：修复入口只有一个，在健康中心。
       run: () => api.poolCheckup({ fix: false }),
       message: t("tasks.receiptPoolCheckup", { count: accounts.value.length }),
+    });
+    checkup.value = report;
+    // 托盘菜单要显示「上次巡检」结论：只留计数与时间，不存明细。
+    rememberCheckup({
+      at: report.finishedAt,
+      accounts: report.accounts.length,
+      issues: report.issues.length,
     });
     checkupOpen.value = true;
     await refreshAll();
@@ -493,6 +512,49 @@ async function runPoolCheckup(): Promise<void> {
     toastError((error as Error).message);
   } finally {
     checkupBusy.value = false;
+  }
+}
+
+/** 一键修复进行中：只锁这颗按钮，巡检与列表操作照常可用。 */
+const repairBusy = ref(false);
+
+/**
+ * 一键修复：只走健康中心的白名单（到期凭据续期 + 今日失败活动补跑），
+ * 不切号、不删资料、不动隔离台账。
+ *
+ * 和巡检分开：巡检只读、几十秒就能跑完；修复会真的打上游，失败也要逐条留痕，
+ * 所以结果直接进任务中心，并在 toast 里给出「续期几个 / 补跑几项」。
+ */
+async function runPoolRepair(): Promise<void> {
+  if (repairBusy.value) return;
+  repairBusy.value = true;
+  try {
+    const result = await runTask({
+      kind: "health-auto",
+      title: t("accounts.checkup.repair"),
+      run: () => api.healthAutoDispose(true),
+      message: t("accounts.checkup.repairReceipt"),
+    });
+    if (!result.enabled) {
+      pushToast(t("accounts.checkup.repairDisabled"));
+    } else if (result.busy) {
+      // 上一轮还没跑完：后端会把排队结论放在 message 里，原样告诉用户。
+      pushToast(result.message || t("accounts.checkup.repairNone"));
+    } else if (!result.refreshed && !result.rerunPairs) {
+      pushToast(t("accounts.checkup.repairNone"));
+    } else {
+      toastSuccess(
+        t("accounts.checkup.repairDone", {
+          refreshed: result.refreshed,
+          rerun: result.rerunPairs,
+        }),
+      );
+    }
+    await refreshAll();
+  } catch (error) {
+    toastError((error as Error).message);
+  } finally {
+    repairBusy.value = false;
   }
 }
 
@@ -780,6 +842,20 @@ const visible = computed(() => {
   if (onlyAuto.value) {
     // 与 KPI「今日待做」口径一致：检测结果没拉到的账号不放行，不冒充「已做完」。
     list = list.filter((item) => (activityBriefs.value[item.id]?.automated ?? 0) > 0);
+  }
+
+  if (onlyAbnormal.value) {
+    // 只挑「现在就该看」的号：登录失效 / 设备异常 / 需重登 / 续期熔断 /
+    // 凭据异常（与概览 KPI 同一份集合）/ 积分即将到期。
+    list = list.filter(
+      (item) =>
+        item.loginState === "invalid" ||
+        item.loginState === "blocked" ||
+        item.credentialState === "relogin_required" ||
+        item.credentialAutoPaused ||
+        credentialIssueAccounts.value.includes(item) ||
+        credits.value[item.id]?.expiringSoon === true,
+    );
   }
 
   if (loginFilter.value) {
@@ -1214,6 +1290,9 @@ const localPortsNote = computed(() => {
 function resetFilters(): void {
   keyword.value = "";
   riskFilter.value = "";
+  // 「只看异常 / 只看能自动做」也会把列表筛空，同样要一起还原。
+  onlyAbnormal.value = false;
+  onlyAuto.value = false;
 }
 
 /** 客户端检测：已登录但不在号池的账号（按平台分别判定，避免同 uid 跨平台误判）。 */
@@ -1922,6 +2001,29 @@ const confirmText = computed(() => {
   <div>
     <PageHeader :title="t('accounts.title')" :subtitle="subtitle">
       <template #actions>
+        <!-- 巡检只读、修复会打上游：两颗按钮放在页面顶部，进页第一眼就能看到 -->
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-control border border-line bg-surface px-3 py-2 text-body-sm text-ink-soft transition-colors hover:border-line-strong hover:text-ink disabled:opacity-60"
+          :disabled="checkupBusy || credentialBusy || !accounts.length"
+          :title="t('accounts.checkup.hint')"
+          @click="runPoolCheckup"
+        >
+          <Loader2 v-if="checkupBusy" :size="14" :stroke-width="1.9" class="animate-spin" />
+          <ShieldCheck v-else :size="14" :stroke-width="1.9" />
+          {{ checkupBusy ? t("accounts.checkup.running") : t("accounts.checkup.action") }}
+        </button>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-control border border-brand/40 bg-surface px-3 py-2 text-body-sm font-medium text-brand-dark transition-colors hover:bg-brand-soft disabled:opacity-60"
+          :disabled="repairBusy || checkupBusy || credentialBusy || !accounts.length"
+          :title="t('accounts.checkup.repairHint')"
+          @click="runPoolRepair"
+        >
+          <Loader2 v-if="repairBusy" :size="14" :stroke-width="1.9" class="animate-spin" />
+          <Wrench v-else :size="14" :stroke-width="1.9" />
+          {{ repairBusy ? t("accounts.checkup.repairing") : t("accounts.checkup.repair") }}
+        </button>
         <button
           type="button"
           class="inline-flex items-center gap-1.5 rounded-control bg-brand px-3.5 py-2 text-body-sm font-medium text-white transition-colors hover:bg-brand-dark"
@@ -2099,20 +2201,6 @@ const confirmText = computed(() => {
     <!-- 号池健康度：只留 4 个资产维度；凭据明细与今日活动的处置各去对应页面，
          号池不再长出第二套事件列表。 -->
     <SectionCard class="mt-4" :title="t('accounts.health.title')" flush>
-      <template #actions>
-        <button
-          type="button"
-          class="inline-flex items-center gap-1.5 rounded-control border border-brand/40 bg-surface px-2.5 py-1.5 text-body-sm font-medium text-brand-dark transition-colors hover:bg-brand-soft disabled:opacity-60"
-          :disabled="checkupBusy || credentialBusy || !accounts.length"
-          :title="t('accounts.checkup.hint')"
-          @click="runPoolCheckup"
-        >
-          <Loader2 v-if="checkupBusy" :size="13" :stroke-width="1.9" class="animate-spin" />
-          <ShieldCheck v-else :size="13" :stroke-width="1.9" />
-          {{ checkupBusy ? t("accounts.checkup.running") : t("accounts.checkup.action") }}
-        </button>
-      </template>
-
       <div class="grid grid-cols-2 gap-px bg-line-soft sm:grid-cols-4">
         <component
           :is="stat.risk || stat.go ? 'button' : 'div'"
@@ -2348,6 +2436,23 @@ const confirmText = computed(() => {
       >
         <Sparkles :size="14" :stroke-width="1.9" />
         {{ t("accounts.filterAuto") }}
+      </button>
+
+      <!-- 只看异常：风险筛选一次只能选一种，这里先把「有问题的」整体筛出来 -->
+      <button
+        type="button"
+        class="inline-flex shrink-0 items-center gap-1.5 rounded-control border px-2.5 py-2 text-body text-ink-soft transition-colors hover:border-line-strong hover:text-ink"
+        :class="
+          onlyAbnormal
+            ? 'border-warn/50 bg-warn-soft text-warn'
+            : 'border-line bg-surface'
+        "
+        :aria-pressed="onlyAbnormal"
+        :title="t('accounts.filterAbnormalHint')"
+        @click="onlyAbnormal = !onlyAbnormal"
+      >
+        <AlertTriangle :size="14" :stroke-width="1.9" />
+        {{ t("accounts.filterAbnormal") }}
       </button>
 
       <!-- 密度切换：紧凑只留身份/积分/今日活动，宽松补回凭据、同步与预检 -->

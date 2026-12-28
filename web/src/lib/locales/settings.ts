@@ -386,6 +386,8 @@ export const settingsZh = {
     "全局任务中心抽屉：跟踪复检 / 续期 / 备份 / 跑活动的回执，失败可重试。",
   "settings.components.summary.stabilityDrawer":
     "号池稳定度抽屉：切换成功率、登录失效、续期失败、网关失败与隔离解除。",
+  "settings.autoActivityNotice":
+    "「全部活动」已按计划自动执行（最近一次 {time}）。不需要的话可在设置 → 自动化 → 计划任务里关掉。",
 };
 
 export const settingsEn = {
@@ -790,4 +792,6 @@ export const settingsEn = {
     "Global task drawer: receipts for checks, refreshes, backups and activity runs, with retry on failure.",
   "settings.components.summary.stabilityDrawer":
     "Pool stability drawer: switch success rate, invalid logins, refresh failures, gateway failures and isolation release.",
+  "settings.autoActivityNotice":
+    "\"All activities\" now run on schedule (last run {time}). Turn it off in Settings → Automation → Scheduled tasks.",
 };

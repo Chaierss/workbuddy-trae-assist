@@ -1373,8 +1373,10 @@ export interface ScheduleSpec {
   lastRunAt: string | null;
   lastResult: string;
   /** 最近若干次执行记录（时间 + 结果摘要），旧的在前，只保留最近 7 条。 */
-  history: { at: string; result: string; meta?: Record<string, number> }[];
+  history: { at: string; result: string; meta?: Record<string, number>; auto?: boolean }[];
   nextRunAt: string | null;
+  /** 第一次「按计划自动」跑起来的时刻；只有手动跑过时为 null。 */
+  autoStartedAt?: string | null;
   /** 失败后计划中的当日补跑时刻；`null` = 没有待补跑。 */
   retryAt?: string | null;
 }
