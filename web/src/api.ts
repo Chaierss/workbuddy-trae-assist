@@ -210,6 +210,41 @@ export interface CredentialProbeEntry {
   nextRetryAt: string | null;
 }
 
+/** 账号时间线里的一条记录：四类来源共用同一份结构。 */
+export type TimelineKind = "probe" | "switch" | "activity" | "health";
+
+export interface TimelineEntry {
+  id: string;
+  kind: TimelineKind;
+  at: string;
+  /** 后端给的中文标题（与健康事件同口径，界面不再翻译一遍）。 */
+  title: string;
+  detail: string;
+  tone: "ok" | "warn" | "bad" | "info";
+  /** 唯一下一步：续期 / 补跑这一项 / 回健康中心；空串表示不需要动作。 */
+  action: "" | "renew" | "rerun" | "openHealth";
+  payload: {
+    key?: string;
+    status?: string;
+    code?: string;
+    severity?: string;
+    state?: string;
+    direction?: "" | "in" | "out";
+    eventId?: string;
+    reward?: number | null;
+    [key: string]: unknown;
+  };
+}
+
+export interface AccountTimeline {
+  accountId: string;
+  items: TimelineEntry[];
+  counts: Record<TimelineKind, number>;
+  limit: number;
+  /** 传回接口即向更早翻页；为空表示到底了。 */
+  nextBefore: string | null;
+}
+
 /** 一键诊断的单步结论。 */
 export interface CredentialDiagnoseStep {
   key: "readable" | "refreshable" | "device" | "expiry" | "backoff" | "verify";
@@ -280,6 +315,42 @@ export interface ActivityToday {
     failed: number;
     done: number;
   }[];
+  /**
+   * 今日可补跑的失败项（后端与 `/activities/rerun` 同一份判定）。
+   * `key` 原样回传给补跑接口即可精确重跑这一项。
+   */
+  failures: ActivityFailure[];
+  /** 失败分类计数：前端按类聚合与「补跑这一类」都读它。 */
+  failureReasons: Record<ActivityFailureReason, number>;
+}
+
+/**
+ * 失败分类：只表示「再跑一次有没有用」，不替代原始错误文案。
+ * - credential：凭据 / 登录失效，要重登
+ * - network：网络、网关、上游边缘节点抖动，值得重试
+ * - upstream：活动下线 / 未开放 / 维护，重试无用
+ * - business：前置条件、次数不足、风控，重试无用
+ * - unknown：没匹配到规则
+ */
+export type ActivityFailureReason =
+  | "credential"
+  | "network"
+  | "upstream"
+  | "business"
+  | "unknown";
+
+/** 一条今日失败：账号 + 具体活动 + 失败原因 + 最近一次失败时间。 */
+export interface ActivityFailure {
+  accountId: string;
+  displayName: string;
+  /** 流水里的原始 key（连签可能拆成礼包 / 补签等子步骤）。 */
+  key: string;
+  /** 归并后的父活动 key：按活动分组展示时用它。 */
+  groupKey: string;
+  title: string;
+  message: string;
+  reason: ActivityFailureReason;
+  at: string;
 }
 
 export interface CredentialHealth {
@@ -519,6 +590,44 @@ export interface ActivityRewards {
   byAccount: ActivityRewardAccount[];
   /** Top 5 活动（收益降序）。 */
   byKey: ActivityRewardKey[];
+}
+
+/** 净收益里的一个账号：收益 − 消耗；算不出来的字段是 null，不是 0。 */
+export interface NetValueRow {
+  accountId: string;
+  displayName: string;
+  platform: string;
+  scope: string;
+  /** 窗口内活动奖励（只含本工具代做并记录的）。 */
+  earned: number;
+  /** 窗口内上游计费积分；Trae 与查不到的号是 null。 */
+  spent: number | null;
+  net: number | null;
+  spentToday: number | null;
+  /** 前 7 天（不含今天）有记录日子的日均消耗。 */
+  baseline: number | null;
+  baselineDays: number;
+  /** true = 当日消耗超过日均 3 倍；null = 样本不足，不下结论。 */
+  spike: boolean | null;
+  /** 算不出来时的原因（样本不足 / 只有累计消耗 / 凭据失效…）。 */
+  note: string;
+}
+
+export interface NetValueReport {
+  since: string;
+  until: string;
+  days: number;
+  ratio: number;
+  minBaselineDays: number;
+  rows: NetValueRow[];
+  totals: {
+    earned: number;
+    spent: number;
+    net: number;
+    counted: number;
+    skipped: number;
+  };
+  spikes: NetValueRow[];
 }
 
 export interface AccountActivities {
@@ -789,7 +898,29 @@ export interface GlobalBackupOverview {
   defaultParts: string[];
   /** 自动备份当前收录的分区（用户勾选含凭据分区确认后随之更新）。 */
   autoParts: string[];
+  /** 常驻备份保留份数（CHAIERWW_SNAPSHOT_KEEP 可调）。 */
+  snapshotKeep?: number;
   snapshots: Snapshot[];
+}
+
+/** 恢复演练的逐项结论：只在临时目录里还原，不改现网任何文件。 */
+export interface RestoreRehearsalItem {
+  name: string;
+  ok: boolean;
+  /** 出问题的阶段：清单 / 校验 / 还原。 */
+  stage: string;
+  detail: string;
+  expected?: string;
+  actual?: string;
+}
+
+export interface RestoreRehearsal {
+  ok: boolean;
+  snapshotId: string;
+  at: string;
+  directory: string;
+  totalBytes: number;
+  items: RestoreRehearsalItem[];
 }
 
 /** 已登记、等待下次启动执行的恢复。 */
@@ -1109,6 +1240,73 @@ export interface PoolHealth {
   checkedAt: string;
 }
 
+/** 计划任务摘要：只留界面要显示的几件事，不搬整份 history。 */
+export interface OpsScheduleBrief {
+  key: string;
+  at: string | null;
+  nextRunAt: string | null;
+  lastRunAt: string | null;
+  lastResult: string;
+}
+
+/**
+ * 运维总览：健康中心顶部「系统状态」的唯一数据来源。
+ *
+ * 任一子块取数失败时该块为 `null`，并出现在 `unavailable` 里；
+ * 界面写「暂不可查」，不把「没读到」显示成 0。
+ */
+export interface OpsSummary {
+  generatedAt: string;
+  schedules: {
+    total: number;
+    enabled: number;
+    next: OpsScheduleBrief | null;
+    last: OpsScheduleBrief | null;
+  } | null;
+  credentials: {
+    total: number;
+    expired: number;
+    in24h: number;
+    in72h: number;
+    in7d: number;
+    later: number;
+    unknown: number;
+  } | null;
+  pool: {
+    accounts: number | null;
+    healthy: number | null;
+    cooling: number | null;
+    excluded: number | null;
+    expiring24h: number | null;
+    creditsDays: number | null;
+    successRate24h: number | null;
+    isolated: number;
+    alerts: Array<{ code: string; severity: "warn" | "high"; message: string }>;
+  } | null;
+  activities: {
+    day: string;
+    ok: number;
+    failed: number;
+    skipped: number;
+    unknown: number;
+    items: number;
+  } | null;
+  gateway: {
+    requests: number;
+    errors: number;
+    successRate: number | null;
+    tokens: number | null;
+    activeKeys: number;
+  } | null;
+  storage: {
+    dbBytes: number | null;
+    logErrors: number | null;
+    logWarnings: number | null;
+    logFile: string;
+  } | null;
+  unavailable: string[];
+}
+
 /** 活动截止雷达的一项：只统计有截止日且仍有账号未完成的周期活动。 */
 export interface ActivityDeadline {
   key: string;
@@ -1224,6 +1422,8 @@ export interface HealthEvent {
   autoAttempts: number;
   /** 下次允许自动补跑的时间；空串表示现在就可以（或还没补跑过）。 */
   autoRetryAt: string;
+  /** true = 自动补跑已经不会再动了（原因重跑无效，或已试满上限），需要人处理。 */
+  autoManual: boolean;
 }
 
 export interface HealthSummary {
@@ -2271,6 +2471,9 @@ export const api = {
   /** 号池供给指标：只读本地聚合，数据不足的指标为 null。 */
   poolHealth: () => request<PoolHealth>("/api/pool/health"),
 
+  /** 运维总览：健康中心系统状态一次取齐，全部只读本机数据。 */
+  opsSummary: () => request<OpsSummary>("/api/ops/summary"),
+
   /** 账号稳定度：切换成功率 / 登录失效 / 续期失败 / 网关失败（7 或 30 天）。 */
   poolStability: (days: 7 | 30 = 7) =>
     request<StabilityReport>(`/api/pool/stability?days=${days}`),
@@ -2365,6 +2568,18 @@ export const api = {
       `/api/accounts/${accountId}/credential-probes?limit=${limit}`,
     ),
 
+  /** 账号时间线：巡检 / 切号 / 活动 / 健康事件合并成一页（只读，不含 token）。 */
+  accountTimeline: (
+    accountId: string,
+    options: { limit?: number; before?: string | null } = {},
+  ) => {
+    const params = new URLSearchParams({ limit: String(options.limit ?? 40) });
+    if (options.before) params.set("before", options.before);
+    return request<AccountTimeline>(
+      `/api/accounts/${accountId}/timeline?${params.toString()}`,
+    );
+  },
+
   /** 手动解除熔断：清掉连续失败计数，恢复自动续期。 */
   clearCredentialFailures: (accountId: string) =>
     request<{ ok: boolean }>(`/api/accounts/${accountId}/credential-failures`, {
@@ -2377,6 +2592,10 @@ export const api = {
       `/api/accounts/${accountId}/credential-diagnose`,
       { method: "POST" },
     ),
+
+  /** 净收益：活动收益 − 积分消耗，附当日消耗异常判定（同平台账本）。 */
+  usageNetValue: (days = 7) =>
+    request<NetValueReport>(`/api/usage/net-value?days=${days}`),
 
   /** 各账号请求与积分消耗的合并视图。refresh=true 绕过缓存。 */
   usage: (refresh = false, accountIds?: string[]) => {
@@ -2549,6 +2768,12 @@ export const api = {
   /** 全局备份：分区清单（含「是否含凭据」）+ 已有备份点。 */
   globalBackups: (limit = 50) =>
     request<GlobalBackupOverview>(`/api/backups/global?limit=${limit}`),
+
+  /** 恢复演练：在临时目录还原一份并逐项校验，绝不覆盖现网数据。 */
+  rehearseBackup: (snapshotId: string) =>
+    request<RestoreRehearsal>(`/api/backups/global/${snapshotId}/rehearse`, {
+      method: "POST",
+    }),
 
   /** 按分区备份本工具自己的数据；勾了含凭据的分区必须传 confirmCredentials=true。 */
   createGlobalBackup: (parts: string[], note = "", confirmCredentials = false) =>

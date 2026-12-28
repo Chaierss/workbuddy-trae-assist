@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chaierww"
-version = "2.15.7"
+version = "2.16.0"
 description = "本地多账号切换工具"
 requires-python = ">=3.11"
 dependencies = [
@@ -24,6 +24,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    # 覆盖率门禁用：CI 里跑 --cov-fail-under，阈值见 .github/workflows/ci.yml。
+    "pytest-cov>=5.0",
     "ruff>=0.5",
 ]
 

@@ -12,6 +12,9 @@ PORT_ENV = "CHAIERWW_PORT"
 #: 用来把本机浏览器挡在桌面壳外面；独立启动不设置，网页版照常可用。
 DESKTOP_TOKEN_ENV = "CHAIERWW_DESKTOP_TOKEN"
 DEFAULT_PORT = 57910
+#: 常驻备份保留份数。环境变量可覆盖（1-90），未设置时用默认 7 份。
+SNAPSHOT_KEEP_ENV = "CHAIERWW_SNAPSHOT_KEEP"
+DEFAULT_SNAPSHOT_KEEP = 7
 
 DB_FILENAME = "chaierww.db"
 
@@ -47,7 +50,7 @@ class Settings:
     # 每个客户端作用域保留的常驻备份份数（按次数滚动，与 domain/backup.py 的
     # KEEP_SNAPSHOTS 一致）。常驻备份 = 每日自动 + 手动；切换前/恢复前的临时
     # 备份在流程成功后即删除，不占用这里的配额。
-    snapshot_keep: int = 7
+    snapshot_keep: int = DEFAULT_SNAPSHOT_KEEP
 
     @property
     def db_path(self) -> Path:
@@ -105,6 +108,24 @@ def port_from_env() -> int:
     return value
 
 
+def snapshot_keep_from_env() -> int:
+    """常驻备份保留份数，可用 ``CHAIERWW_SNAPSHOT_KEEP`` 覆盖。
+
+    非法值直接抛 ``ValueError``（与端口同一个理由）：静默回落会让用户配了个寂寞，
+    而启动失败会写进 startup-error 文件，比「备份莫名其妙全没了」好排查得多。
+    """
+    raw = os.environ.get(SNAPSHOT_KEEP_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_SNAPSHOT_KEEP
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{SNAPSHOT_KEEP_ENV}={raw!r} 不是整数") from exc
+    if not 1 <= value <= 90:
+        raise ValueError(f"{SNAPSHOT_KEEP_ENV}={value} 超出范围 1-90")
+    return value
+
+
 def load_settings(home: Path | str | None = None) -> Settings:
     resolved = Path(home).expanduser() if home is not None else default_home()
     guard = os.environ.get("CHAIERWW_API_GUARD", "1").strip() != "0"
@@ -114,4 +135,5 @@ def load_settings(home: Path | str | None = None) -> Settings:
         port=port_from_env(),
         api_guard=guard,
         desktop_token=desktop_token,
+        snapshot_keep=snapshot_keep_from_env(),
     )

@@ -24,7 +24,14 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from chaierww.domain.accounts.models import CredentialState
-from chaierww.domain.activities import ACTIVITY_CATALOG, RESULT_FAILED, RESULT_OK
+from chaierww.domain.activities import (
+    ACTIVITY_CATALOG,
+    FAILURE_BUSINESS,
+    FAILURE_CREDENTIAL,
+    RESULT_FAILED,
+    RESULT_OK,
+    classify_failure,
+)
 from chaierww.domain.credential_lifecycle import (
     AUTH_FAILURE_LIMIT,
     MODE_FORCE,
@@ -63,6 +70,16 @@ RESOLVED_KEEP_DAYS = 30
 AUTO_REFRESH_LIMIT = 3
 #: 一轮自动补跑最多处理多少个失败组合。
 AUTO_RERUN_LIMIT = 20
+#: 同一失败项自动补跑的最大次数：到这个次数仍不成功就转人工，不再自动打上游。
+AUTO_RERUN_MAX_ATTEMPTS = 3
+#: 这些原因再跑一次也不会好，直接留给人处理（凭据要重登、前置条件要补齐）。
+AUTO_RERUN_SKIP_REASONS = frozenset({FAILURE_CREDENTIAL, FAILURE_BUSINESS})
+
+#: 失败分类 → 下一步该做什么。文案只描述动作，不假装上游已经修好。
+_FAILURE_NEXT_STEPS: dict[str, str] = {
+    FAILURE_CREDENTIAL: "下一步：在号池重新登录该账号后再跑",
+    FAILURE_BUSINESS: "下一步：先补齐活动前置条件，再手动重跑这一项",
+}
 
 #: 事件类别 → 采集失败时不能据此判定「已解决」的 kind 集合。
 _FAMILY_KINDS: dict[str, tuple[str, ...]] = {
@@ -507,6 +524,13 @@ class HealthCenterService:
             title = _ACTIVITY_TITLES.get(key, key)
             name = names.get(account_id) or f"账号 {account_id[-8:]}"
             message = str(item.get("message") or "")
+            # 失败分类决定「还值不值得再自动跑一次」：凭据与前置条件类重跑不会好，
+            # 只会在上游反复失败；网络 / 上游类才交给自动补跑。
+            reason = classify_failure(message)
+            next_step = _FAILURE_NEXT_STEPS.get(
+                reason,
+                "下一步：等待自动补跑（每 24 小时最多一次，3 次仍失败转人工）",
+            )
             signals.append(
                 Signal(
                     kind="activity_failed",
@@ -521,6 +545,8 @@ class HealthCenterService:
                         "title": title,
                         "day": today,
                         "message": message,
+                        "reason": reason,
+                        "nextStep": next_step,
                         "at": str(item.get("at") or ""),
                     },
                     actions=(
@@ -857,6 +883,28 @@ class HealthCenterService:
         items.sort(key=lambda item: SEVERITY_ORDER.get(str(item["severity"]), 3))
         return items
 
+    def account_items(
+        self, account_id: str, *, limit: int = 40, before: str | None = None
+    ) -> list[dict[str, Any]]:
+        """某号名下的健康事件（含已解决），供账号时间线合并展示。
+
+        只读本地表、不触发采集：时间线是「回看」，顺手采一轮信号会把它变成
+        写操作，也容易在打开弹层时打出不必要的时间开销。
+        """
+        size = max(1, min(int(limit), 200))
+        sql = "SELECT * FROM health_events WHERE account_id = ?"
+        params: list[Any] = [account_id]
+        if before:
+            sql += " AND last_seen_at < ?"
+            params.append(before)
+        sql += " ORDER BY last_seen_at DESC LIMIT ?"
+        params.append(size)
+        rows = self._conn.execute(sql, tuple(params)).fetchall()
+        retries = self._retry_map([str(row["id"]) for row in rows])
+        return [
+            self._row_payload(row, retry=retries.get(str(row["id"]), {})) for row in rows
+        ]
+
     def summary(self) -> dict[str, Any]:
         rows = self._conn.execute(
             "SELECT state, severity, COUNT(*) AS count FROM health_events GROUP BY state, severity"
@@ -988,6 +1036,17 @@ class HealthCenterService:
                 )
                 if upcoming > self._now():
                     next_retry_at = upcoming.isoformat()
+        evidence = _json_loads(row["evidence"], {})
+        # 「已转人工」= 自动补跑已经不会再动了：原因本身重跑无效，或已经试满上限。
+        # 前端据此把「下次自动重试」换成「需要你处理」，不让人一直等一个不会发生的重试。
+        auto_manual = False
+        if row["kind"] == "activity_failed":
+            reason = str(
+                evidence.get("reason") or classify_failure(str(evidence.get("message") or ""))
+            )
+            auto_manual = (
+                reason in AUTO_RERUN_SKIP_REASONS or attempts >= AUTO_RERUN_MAX_ATTEMPTS
+            )
         return {
             "id": row["id"],
             "kind": row["kind"],
@@ -997,7 +1056,7 @@ class HealthCenterService:
             "accountId": row["account_id"],
             "title": row["title"],
             "detail": row["detail"],
-            "evidence": _json_loads(row["evidence"], {}),
+            "evidence": evidence,
             "actions": _json_loads(row["actions"], []),
             "firstSeenAt": row["first_seen_at"],
             "lastSeenAt": row["last_seen_at"],
@@ -1008,6 +1067,7 @@ class HealthCenterService:
             # 手动点「重跑这一项」不受这个冷却限制。
             "autoAttempts": attempts,
             "autoRetryAt": next_retry_at,
+            "autoManual": auto_manual,
         }
 
     # ---------- 处置 ----------
@@ -1296,19 +1356,26 @@ class HealthCenterService:
                         ok=False,
                         message=f"{type(exc).__name__}：{exc}",
                     )
-            if (
-                do_rerun
-                and row["kind"] == "activity_failed"
+            if do_rerun and row["kind"] == "activity_failed":
+                evidence = _json_loads(row["evidence"], {})
+                reason = str(
+                    evidence.get("reason")
+                    or classify_failure(str(evidence.get("message") or ""))
+                )
+                attempts = self._auto_attempts(row["id"], "auto:activity_rerun")
+                # 凭据 / 前置条件类失败重跑不会好；同一个失败项试满 3 次也不再来回打上游，
+                # 这两种情况一律留给人处理（事件上会标「需人工」）。
+                if reason in AUTO_RERUN_SKIP_REASONS or attempts >= AUTO_RERUN_MAX_ATTEMPTS:
+                    continue
                 # 补跑失败也算「试过了」：24 小时内不再自动重打，避免失败项每轮
                 # 都被拉出来再失败一次，把上游风控和流水一起放大。
-                and not self._recent_auto_action(
+                if self._recent_auto_action(
                     row["id"],
                     "auto:activity_rerun",
                     hours=AUTO_RERUN_COOLDOWN_HOURS,
                     only_ok=False,
-                )
-            ):
-                evidence = _json_loads(row["evidence"], {})
+                ):
+                    continue
                 pair = (
                     str(evidence.get("accountId") or row["account_id"] or ""),
                     str(evidence.get("key") or ""),

@@ -11,6 +11,8 @@
   { "name": "COMMERCIAL-RISK.md", "title": "商业风险" },
   { "name": "LEGAL-RISK.md", "title": "法律风险" },
   { "name": "DSH-PLUGIN.md", "title": "DSH 插件" },
+  { "name": "ACTIVITY-COVERAGE.md", "title": "活动覆盖与目录外条目" },
+  { "name": "USAGE-NET-VALUE.md", "title": "净收益口径" },
   { "name": "DESIGN-1.7.0.md", "title": "1.7.0 设计" },
   { "name": "DESIGN-1.9.0.md", "title": "1.9.0 设计" },
   { "name": "DESIGN-1.12.0.md", "title": "1.12.0 设计" },

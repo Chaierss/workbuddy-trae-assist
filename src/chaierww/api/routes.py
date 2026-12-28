@@ -22,6 +22,7 @@ from chaierww.domain.accounts.repository import AccountNotFound, AccountNotInTra
 from chaierww.domain.accounts.service import AccountBusyError, AccountInUseError, AccountService
 from chaierww.domain.activities import (
     ACTIVITY_KEYS,
+    FAILURE_REASONS,
     OFFICIAL_CATALOG_UPDATED_AT,
     OFFICIAL_CATALOG_VERSION,
     OFFICIAL_DISCLAIMER,
@@ -32,7 +33,9 @@ from chaierww.domain.activities import (
     activity_run_title,
     available_catalog,
     available_keys,
+    classify_failure,
     classify_skip,
+    coverage_report,
     drop_ended,
     summarize,
     summarize_briefs,
@@ -63,6 +66,15 @@ from chaierww.domain.credential_refresh import trae_device_foreign
 from chaierww.domain.deadlines import deadlines as activity_deadlines
 from chaierww.domain.deadlines import record_snapshots
 from chaierww.domain.health_center import HealthCenterError
+from chaierww.domain.net_value import MAX_WINDOW_DAYS as MAX_NET_WINDOW
+from chaierww.domain.net_value import build_net_value
+from chaierww.domain.ops_summary import (
+    OpsSummary,
+    activity_today_counts,
+    credential_expiry_buckets,
+    database_bytes,
+    log_errors,
+)
 from chaierww.domain.preferences import (
     clean_global_parts,
     clean_onboarding_steps,
@@ -74,6 +86,7 @@ from chaierww.domain.restore import (
     cancel_pending,
     read_pending,
     read_result,
+    rehearse_restore,
     stage_restore,
 )
 from chaierww.domain.rotation import RotationError
@@ -98,6 +111,7 @@ from chaierww.domain.switching import (
     encode_token_payload,
 )
 from chaierww.domain.sync.engine import SyncError
+from chaierww.domain.timeline import MAX_LIMIT, build_timeline
 from chaierww.domain.usage import summarize as summarize_usage
 from chaierww.domain.usage_turns import read_turn, read_turns_brief
 from chaierww.infra.db import now_iso
@@ -775,6 +789,109 @@ def release_isolation(
 
 
 @router.get(
+    "/ops/summary",
+    summary="运维总览：计划任务 / 凭据到期 / 供给 / 活动 / 网关 / 存储",
+    tags=["运维"],
+)
+def ops_summary(request: Request) -> dict[str, Any]:
+    """一次取齐健康中心顶部的「系统状态」。
+
+    全部只读本机数据，不触发上游请求；任一子项失败只把自己的值置为 null，
+    并在 ``unavailable`` 里列出键名 —— 界面据此写「暂不可查」，不冒充 0。
+    """
+    state = request.app.state
+
+    def schedules() -> dict[str, Any]:
+        tasks = state.scheduler.payloads()
+        enabled = [item for item in tasks if item.get("enabled")]
+        upcoming = sorted(
+            (item for item in enabled if item.get("nextRunAt")),
+            key=lambda item: str(item["nextRunAt"]),
+        )
+        finished = sorted(
+            (item for item in tasks if item.get("lastRunAt")),
+            key=lambda item: str(item["lastRunAt"]),
+            reverse=True,
+        )
+        return {
+            "total": len(tasks),
+            "enabled": len(enabled),
+            "next": _schedule_brief(upcoming[0]) if upcoming else None,
+            "last": _schedule_brief(finished[0]) if finished else None,
+        }
+
+    def credentials() -> dict[str, Any]:
+        accounts = _service(request).list_merged(
+            [scope.key for scope in all_scopes() if scope.implemented]
+        )
+        expiries = state.repository.credential_expiries([item.id for item in accounts])
+        return credential_expiry_buckets(list(expiries.values()))
+
+    def pool() -> dict[str, Any]:
+        health = state.pool_health.health()
+        isolated = sum(1 for item in state.isolation.items() if item.get("active"))
+        return {
+            "accounts": health.get("accounts"),
+            "healthy": health.get("healthyAccounts"),
+            "cooling": health.get("cooling"),
+            "excluded": health.get("excluded"),
+            "expiring24h": health.get("expiring24h"),
+            "creditsDays": health.get("creditsDays"),
+            "successRate24h": health.get("successRate24h"),
+            "isolated": isolated,
+            "alerts": list(health.get("alerts") or []),
+        }
+
+    def activities() -> dict[str, Any]:
+        day = datetime.now(UTC).astimezone().date().isoformat()
+        rows = state.repository.activity_runs(day, limit=2000)
+        return {"day": day, **activity_today_counts(rows)}
+
+    def gateway() -> dict[str, Any]:
+        stats = state.gateway.stats()
+        requests = int(stats.get("requests") or 0)
+        errors = int(stats.get("errors") or 0)
+        return {
+            "requests": requests,
+            "errors": errors,
+            # 一次请求都没有时成功率是「未知」，不是 0% 也不是 100%。
+            "successRate": (requests - errors) / requests if requests else None,
+            "tokens": stats.get("totalTokens"),
+            "activeKeys": state.gateway.active_key_count(),
+        }
+
+    def storage() -> dict[str, Any]:
+        settings = state.settings
+        logs = log_errors(getattr(settings, "logs_dir", None))
+        return {
+            "dbBytes": database_bytes(getattr(settings, "db_path", None)),
+            "logErrors": logs["errors"] if logs is not None else None,
+            "logWarnings": logs["warnings"] if logs is not None else None,
+            "logFile": logs["file"] if logs is not None else "",
+        }
+
+    return OpsSummary(
+        schedules=schedules,
+        credentials=credentials,
+        pool=pool,
+        activities=activities,
+        gateway=gateway,
+        storage=storage,
+    ).build()
+
+
+def _schedule_brief(item: dict[str, Any]) -> dict[str, Any]:
+    """计划任务摘要：只留界面要显示的四件事，不搬整份 history。"""
+    return {
+        "key": item.get("key"),
+        "at": item.get("lastRunAt") or item.get("nextRunAt"),
+        "nextRunAt": item.get("nextRunAt"),
+        "lastRunAt": item.get("lastRunAt"),
+        "lastResult": item.get("lastResult") or "",
+    }
+
+
+@router.get(
     "/activities/deadlines",
     summary="活动截止雷达：N 天内截止且仍有账号未完成",
     tags=["活动"],
@@ -1296,6 +1413,40 @@ def credential_probe_history(
     return {"items": items, "total": len(items)}
 
 
+@router.get(
+    "/accounts/{account_id}/timeline",
+    summary="账号时间线：巡检 / 切号 / 活动 / 健康事件",
+    tags=["账号"],
+)
+def account_timeline(
+    request: Request, account_id: str, limit: int = 40, before: str | None = None
+) -> dict[str, Any]:
+    """四类记录按时间合并的一页，只读。
+
+    ``before`` 传上一页返回的 ``nextBefore`` 即向更早翻页；响应里不含凭据原文，
+    明细统一压成一行并抹掉像 token 的片段。
+    """
+    repository = request.app.state.repository
+    try:
+        repository.get(account_id)
+    except AccountNotFound as exc:
+        raise HTTPException(status_code=404, detail="账号不存在") from exc
+    size = max(1, min(int(limit), MAX_LIMIT))
+    payload = build_timeline(
+        probes=repository.probe_log(account_id, limit=size, before=before),
+        switches=repository.switch_jobs_for(account_id, limit=size, before=before),
+        activities=repository.activity_runs_for(account_id, limit=size, before=before),
+        health=request.app.state.health.account_items(
+            account_id, limit=size, before=before
+        ),
+        account_id=account_id,
+        limit=size,
+        before=before,
+    )
+    payload["accountId"] = account_id
+    return payload
+
+
 @router.delete(
     "/accounts/{account_id}/credential-failures",
     summary="清除熔断计数，恢复自动续期",
@@ -1795,6 +1946,24 @@ def list_activity_catalog() -> dict[str, Any]:
     }
 
 
+@router.get(
+    "/activities/coverage",
+    summary="活动覆盖探测（本机单账号，只读）",
+    tags=["活动"],
+)
+def activity_coverage(request: Request, account: str | None = None) -> dict[str, Any]:
+    """用本机一个账号跑一次只读探测，输出「目录外条目清单」。
+
+    只做检测，不代做任何活动、不改凭据状态；报告落地由调用方（设置页脚本）
+    写进 docs，接口本身不碰文件系统。
+    """
+    accounts = _activities_accounts(request, account)
+    if not accounts:
+        raise HTTPException(status_code=400, detail="号池里没有可探测的账号")
+    detected = request.app.state.activities.detect(accounts[:1], force=True)
+    return coverage_report(detected)
+
+
 @router.get("/activities", summary="检测各账号的活动状态", tags=["活动"])
 def list_activities(
     request: Request, refresh: bool = False, accountIds: str | None = None
@@ -2024,12 +2193,42 @@ def activity_today(request: Request) -> dict[str, Any]:
     for account_id, acc in by_account.items():
         acc["reward"] = round(reward_by_account.get(account_id, 0.0), 2)
 
+    # 失败明细：与「补跑」用的是同一份判定（`activity_failures`），
+    # 前端拿 `key` 原样回传就能精确重跑这一项，不必自己再归并流水。
+    try:
+        failure_rows = request.app.state.repository.activity_failures(day)
+    except Exception:  # noqa: BLE001 - 明细读不到只影响清单，汇总照常返回
+        failure_rows = []
+    failures = [
+        {
+            "accountId": str(item.get("accountId") or ""),
+            "displayName": names.get(
+                str(item.get("accountId") or ""), str(item.get("accountId") or "")
+            ),
+            "key": str(item.get("key") or ""),
+            "groupKey": activity_run_group(str(item.get("key") or "")),
+            "title": activity_run_title(str(item.get("key") or "")),
+            "message": str(item.get("message") or ""),
+            "reason": classify_failure(str(item.get("message") or "")),
+            "at": str(item.get("at") or ""),
+        }
+        for item in failure_rows
+        if item.get("accountId") and item.get("key")
+    ]
+    failures.sort(key=lambda item: str(item["at"]), reverse=True)
+    # 分类计数：前端按类聚合与「补跑这一类」都读它，不在前端再判一次。
+    failure_reasons = {reason: 0 for reason in FAILURE_REASONS}
+    for item in failures:
+        failure_reasons[item["reason"]] += 1
+
     return {
         "day": day,
         "total": len(latest),
         **total,
         "reward": round(reward, 2),
         "reasons": reasons,
+        "failures": failures,
+        "failureReasons": failure_reasons,
         "accounts": sorted(
             by_account.values(),
             key=lambda item: (-int(item["ok"]), str(item["displayName"])),
@@ -2204,6 +2403,38 @@ def list_usage(
         "accounts": [item.payload() for item in detected],
         "summary": summarize_usage(detected),
     }
+
+
+@router.get(
+    "/usage/net-value",
+    summary="净收益：活动收益 − 积分消耗（同平台账本）",
+    tags=["用量"],
+)
+def usage_net_value(request: Request, days: int = 7) -> dict[str, Any]:
+    """按账号给出「收益 − 消耗」与当日消耗异常判定。
+
+    口径与 ``domain/net_value.py`` 顶部注释、``docs/USAGE-NET-VALUE.md`` 同源：
+    收益只算本工具代做并记录的奖励；消耗取上游计费积分。Trae 只有累计消耗，
+    算不出窗口内消耗，行里 ``net`` 为 null 并写明原因；读不到的号同样留空，不填 0。
+    """
+    span = max(1, min(int(days), MAX_NET_WINDOW))
+    today = datetime.now(UTC).date()
+    since_day = (today - timedelta(days=span - 1)).isoformat()
+    try:
+        accounts = _activities_accounts(request, None)
+        detected = request.app.state.usage.query_many(accounts)
+        reward_rows = request.app.state.repository.activity_rewards(since_day)
+    except Exception as exc:  # noqa: BLE001
+        raise _handle(exc) from exc
+
+    rewards: dict[str, float] = {}
+    for row in reward_rows:
+        reward = float(row["reward"] or 0)
+        if reward <= 0:
+            continue
+        account_id = str(row["accountId"])
+        rewards[account_id] = rewards.get(account_id, 0.0) + reward
+    return build_net_value(detected, rewards, today=today, days=span)
 
 
 @router.get(
@@ -2885,6 +3116,19 @@ def stage_global_restore(request: Request, snapshot_id: str) -> dict[str, Any]:
     return {"pending": pending, "restartRequired": True}
 
 
+@router.post(
+    "/backups/global/{snapshot_id}/rehearse",
+    summary="恢复演练：临时目录还原 + sha256 校验，不碰现网",
+    tags=["备份"],
+)
+def rehearse_global_restore(request: Request, snapshot_id: str) -> dict[str, Any]:
+    """逐项报告这份备份「还原一遍会不会成」，绝不覆盖任何现有文件。"""
+    try:
+        return rehearse_restore(request.app.state.settings.home, snapshot_id)
+    except (RestoreError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.delete("/restore/pending", summary="取消待执行的恢复", tags=["备份"])
 def cancel_restore(request: Request) -> dict[str, bool]:
     cancel_pending(request.app.state.settings.home)
@@ -2922,6 +3166,8 @@ def list_global_backups(request: Request, limit: int = 50) -> dict[str, Any]:
         "parts": parts,
         "defaultParts": list(DEFAULT_GLOBAL_PARTS),
         "autoParts": list(request.app.state.preferences.load().auto_global_parts),
+        # 常驻备份保留份数（CHAIERWW_SNAPSHOT_KEEP 可调）：界面照实展示，别写死。
+        "snapshotKeep": request.app.state.settings.snapshot_keep,
         "snapshots": [_snapshot_payload(s) for s in items],
     }
 

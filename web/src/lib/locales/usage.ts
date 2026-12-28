@@ -165,6 +165,19 @@ export const usageZh = {
   "overview.rewards.error": "收益读不到：{message}",
   "overview.rewards.accountHint": "查看 {name} 的账号卡片",
 
+  "usage.net.title": "净收益（收益 − 消耗）",
+  "usage.net.hint": "只算本工具代做的活动奖励与上游计费积分；同平台账本，不跨平台相加",
+  "usage.net.net": "净收益",
+  "usage.net.earned": "活动收益",
+  "usage.net.spent": "积分消耗",
+  "usage.net.skipped": "另有 {count} 个号算不出来",
+  "usage.net.empty": "还没有可对比的数据",
+  "usage.net.error": "读取失败：{message}",
+  "usage.net.rowMeta": "收 {earned} · 耗 {spent}",
+  "usage.net.spikeDetail": "当日消耗 {today}，前 7 天日均 {baseline}（{days} 天样本），超过 {ratio} 倍",
+  "usage.net.notEnough": "样本不足：前 7 天只有 {days} 天有记录",
+  "usage.net.caveat": "净收益 = 活动收益 − 积分消耗。收益只含本工具代做并记录的奖励；Trae 只有累计消耗、无法按窗口对齐，未计入合计。",
+
   "overview.supply.alert": "需补给",
   "overview.supply.healthy": "健康 {count}/{total} 个",
   "overview.supply.expiring": "24h 内到期 {count} 个",
@@ -353,6 +366,22 @@ export const usageEn = {
   "overview.rewards.empty": "No recorded runs in the last 7 days",
   "overview.rewards.error": "Could not read rewards: {message}",
   "overview.rewards.accountHint": "Open {name}'s account card",
+
+  "usage.net.title": "Net value (rewards − spend)",
+  "usage.net.hint":
+    "Uses only rewards this tool completed and upstream-billed credits; same ledger, never summed across platforms",
+  "usage.net.net": "Net",
+  "usage.net.earned": "Rewards",
+  "usage.net.spent": "Spend",
+  "usage.net.skipped": "{count} more account(s) cannot be computed",
+  "usage.net.empty": "Nothing to compare yet",
+  "usage.net.error": "Failed to load: {message}",
+  "usage.net.rowMeta": "earned {earned} · spent {spent}",
+  "usage.net.spikeDetail":
+    "Spent {today} today vs {baseline}/day over the past 7 days ({days} samples) — more than {ratio}×",
+  "usage.net.notEnough": "Not enough samples: only {days} day(s) recorded in the past 7 days",
+  "usage.net.caveat":
+    "Net = activity rewards − credit spend. Rewards only include runs this tool performed and recorded; Trae exposes cumulative spend only, so it is excluded from the total.",
 
   "overview.supply.alert": "Restock",
   "overview.supply.healthy": "{count}/{total} healthy",

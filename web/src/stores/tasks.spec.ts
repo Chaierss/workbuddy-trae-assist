@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it } from "vitest";
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearFinished,
   failedCount,
@@ -72,5 +73,54 @@ describe("任务中心", () => {
     ).rejects.toThrow("正在进行中");
     gate.release();
     await first;
+  });
+
+  it("运行中会落「进行中」快照，结束后清掉", async () => {
+    const gate: { release: () => void } = { release: () => undefined };
+    const pending = runTask({
+      kind: "pool-checkup",
+      title: "号池诊断",
+      run: () =>
+        new Promise<void>((resolve) => {
+          gate.release = resolve;
+        }),
+    });
+    expect(localStorage.getItem("chaierww.tasks.inflight")).toContain("pool-checkup");
+    gate.release();
+    await pending;
+    expect(localStorage.getItem("chaierww.tasks.inflight")).toBeNull();
+  });
+
+  it("上次退出时没跑完的动作，下次启动是「已中断」而不是一直转圈", async () => {
+    localStorage.setItem(
+      "chaierww.tasks.inflight",
+      JSON.stringify([
+        { id: "inflight-1", kind: "activity-run", title: "执行活动", startedAt: Date.now() },
+      ]),
+    );
+    vi.resetModules();
+    const fresh = await import("./tasks");
+    const item = fresh.taskItems.value.find((row) => row.id === "inflight-1");
+    expect(item?.status).toBe("interrupted");
+    expect(item?.message).toContain("中断");
+    fresh.clearFinished();
+    expect(localStorage.getItem("chaierww.tasks.inflight")).toBeNull();
+  });
+
+  it("跑太久没有结果也会被标成「已中断」", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = runTask({
+        kind: "backup",
+        title: "创建备份",
+        run: () => new Promise<never>(() => undefined),
+      });
+      pending.catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(8 * 60 * 1000 + 50);
+      const item = taskItems.value.find((row) => row.kind === "backup");
+      expect(item?.status).toBe("interrupted");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

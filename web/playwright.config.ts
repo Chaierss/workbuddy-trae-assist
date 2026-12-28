@@ -21,6 +21,9 @@ export default defineConfig({
   use: {
     baseURL: WEB_URL,
     trace: "retain-on-failure",
+    // 失败截图随 test-results/ 归档：CI 上失败时能直接看到当时界面。
+    screenshot: "only-on-failure",
+    video: "retain-on-failure",
     // 没下载 Playwright 自带 Chromium 时，可用本机 Chrome / Edge 跑：
     // `E2E_CHANNEL=chrome npm run test:e2e`。默认仍用随包 Chromium，CI 行为不变。
     channel: (process.env.E2E_CHANNEL as "chrome" | "msedge" | undefined) || undefined,

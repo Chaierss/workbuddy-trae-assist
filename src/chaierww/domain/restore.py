@@ -14,6 +14,8 @@ import contextlib
 import hashlib
 import json
 import shutil
+import sqlite3
+import tempfile
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -133,6 +135,112 @@ def stage_restore(home: Path, snapshot_id: str) -> dict[str, Any]:
     }
     write_json_atomic(home / PENDING_NAME, pending)
     return pending
+
+
+def rehearse_restore(home: Path, snapshot_id: str) -> dict[str, Any]:
+    """在临时目录里把快照还原一遍并逐项校验，**绝不碰现网文件**。
+
+    和 ``stage_restore`` 的区别：那个是「准备真的恢复、重启后生效」，这里只回答
+    「这份备份还原一遍会不会成」。三件事逐项报告：清单条目合法 → sha256 对得上 →
+    拷进临时目录后重新算哈希一致（``.db`` 再按只读打开做 ``integrity_check``）。
+    临时目录用完即删，报告里只留文件名与结论。
+    """
+    directory = _snapshot_dir(home, snapshot_id)
+    manifest = _load_manifest(directory)
+    items: list[dict[str, Any]] = []
+    total_bytes = 0
+
+    with tempfile.TemporaryDirectory(prefix="chaierww-rehearse-") as temp:
+        stage = Path(temp)
+        for entry in manifest["files"]:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "")
+            if not name or Path(name).name != name:
+                items.append(
+                    {
+                        "name": name or "(空文件名)",
+                        "ok": False,
+                        "stage": "清单",
+                        "detail": "文件名不合法，已跳过",
+                    }
+                )
+                continue
+            source = directory / name
+            if not source.is_file():
+                items.append(
+                    {"name": name, "ok": False, "stage": "清单", "detail": "备份文件缺失"}
+                )
+                continue
+            expected = str(entry.get("sha256") or "")
+            actual = _sha256(source)
+            total_bytes += source.stat().st_size
+            if expected and actual != expected:
+                items.append(
+                    {
+                        "name": name,
+                        "ok": False,
+                        "stage": "校验",
+                        "detail": "sha256 与清单不符",
+                        "expected": expected,
+                        "actual": actual,
+                    }
+                )
+                continue
+            try:
+                shutil.copy2(source, stage / name)
+            except OSError as exc:
+                items.append(
+                    {"name": name, "ok": False, "stage": "还原", "detail": f"复制失败：{exc}"}
+                )
+                continue
+            if _sha256(stage / name) != actual:
+                items.append(
+                    {
+                        "name": name,
+                        "ok": False,
+                        "stage": "还原",
+                        "detail": "临时目录里的副本哈希与原文件不一致",
+                    }
+                )
+                continue
+            detail = "已还原，sha256 复算一致"
+            if name.endswith(".db"):
+                ok, note = _sqlite_integrity(stage / name)
+                if not ok:
+                    items.append(
+                        {"name": name, "ok": False, "stage": "还原", "detail": note}
+                    )
+                    continue
+                detail = f"已还原，sha256 复算一致；{note}"
+            items.append({"name": name, "ok": True, "stage": "还原", "detail": detail})
+
+    return {
+        "ok": bool(items) and all(bool(item["ok"]) for item in items),
+        "snapshotId": snapshot_id,
+        "at": _now(),
+        "directory": str(directory),
+        "totalBytes": total_bytes,
+        "items": items,
+    }
+
+
+def _sqlite_integrity(path: Path) -> tuple[bool, str]:
+    """只读打开还原出来的数据库跑一次 integrity_check。"""
+    try:
+        conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        return False, f"数据库打不开：{exc}"
+    try:
+        row = conn.execute("PRAGMA integrity_check").fetchone()
+    except sqlite3.Error as exc:
+        return False, f"integrity_check 失败：{exc}"
+    finally:
+        conn.close()
+    result = str(row[0]) if row else ""
+    if result == "ok":
+        return True, "integrity_check 通过"
+    return False, f"integrity_check：{result or '无返回'}"
 
 
 def read_pending(home: Path) -> dict[str, Any] | None:

@@ -423,14 +423,39 @@ function consumeStartupError() {
 }
 
 /**
- * 后端意外退出：先解释原因，再给一次「立即重启」的机会。
- * 10 分钟内超过 3 次就不再自动拉起——那多半是环境问题，反复重启只会刷屏。
+ * 后端意外退出：预算内**先自动重启**，恢复后再告诉用户发生了什么；
+ * 10 分钟内超过 3 次（或重启后连不上）才回到「问用户要不要再试」的老路径。
+ *
+ * 重启不会丢数据，但正在跑的动作没有结果 —— 前端把进行中项标成「已中断」，
+ * 回执里能一键重跑，所以这里只需要说明「哪一类动作被打断了」。
  */
 async function handleBackendCrash(code) {
   const detail = consumeStartupError();
   const now = Date.now();
   restartAt = restartAt.filter((at) => now - at <= RESTART_WINDOW_MS);
   const canRestart = restartAt.length < RESTART_LIMIT;
+
+  if (canRestart) {
+    restartAt.push(Date.now());
+    startBackend();
+    if (await waitForBackend()) {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(APP_URL);
+      const options = {
+        type: 'info',
+        title: 'chaierww',
+        message: `后端服务已自动重启（退出码 ${code}）`,
+        detail:
+          detail ||
+          '重启前正在进行的操作已标记为「已中断」，可在任务中心一键重跑。数据未受影响。',
+        buttons: ['知道了'],
+        noLink: true,
+      };
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        await dialog.showMessageBox(mainWindow, options);
+      }
+      return;
+    }
+  }
 
   const options = {
     type: 'error',
@@ -440,7 +465,7 @@ async function handleBackendCrash(code) {
       detail ||
       (canRestart
         ? '可以立即重启后端。若再次失败会继续累计，10 分钟内最多 3 次。'
-        : '10 分钟内已重启 3 次，为避免死循环不再自动重启。请查看日志后重启应用。'),
+        : '10 分钟内已自动重启 3 次仍不可用，或后端启动失败。请查看日志后重启应用。'),
     buttons: canRestart ? ['立即重启', '退出'] : ['退出'],
     defaultId: 0,
     cancelId: canRestart ? 1 : 0,

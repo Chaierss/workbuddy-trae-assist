@@ -11,6 +11,7 @@ import {
   formatTime,
   type GlobalBackupPart,
   type RestorePending,
+  type RestoreRehearsal,
   type RestoreResult,
   type Snapshot,
 } from "../../api";
@@ -56,6 +57,11 @@ async function toggleAuto(): Promise<void> {
 
 const parts = ref<GlobalBackupPart[]>([]);
 const globalSnapshots = ref<Snapshot[]>([]);
+/** 常驻备份保留份数：后端给（CHAIERWW_SNAPSHOT_KEEP 可调），界面不写死。 */
+const snapshotKeep = ref(0);
+/** 最近一次恢复演练的逐项报告；失败不阻断备份 / 恢复等其它功能。 */
+const rehearsal = ref<RestoreRehearsal | null>(null);
+const rehearsalId = ref("");
 const selectedParts = ref<string[]>([]);
 /**
  * 待确认的含凭据分区（可能有多个）：勾它时不立刻生效，先在界面上停一拍。
@@ -145,6 +151,7 @@ async function loadGlobal(): Promise<void> {
     const data = await api.globalBackups();
     parts.value = data.parts;
     globalSnapshots.value = data.snapshots;
+    snapshotKeep.value = data.snapshotKeep ?? 0;
     // 首次进来按后端给的「自动备份范围」勾选：它默认就是不含凭据的 config，
     // 且用户之前确认过的含凭据分区会保留在这里，刷新页面不会丢。
     if (!selectedParts.value.length) selectedParts.value = [...data.autoParts];
@@ -268,6 +275,32 @@ async function verifyGlobal(snapshot: Snapshot): Promise<void> {
       ? t("settings.backup.verifyOk")
       : t("settings.backup.verifyBad");
     await loadGlobal();
+  } catch (error) {
+    globalFailed.value = true;
+    globalMessage.value = (error as Error).message;
+  } finally {
+    busy.value = false;
+  }
+}
+
+/**
+ * 恢复演练：在临时目录还原一份并逐项校验，绝不覆盖现网。
+ * 这里不登记恢复意图、不重启，演练失败也只是这一块报红。
+ */
+async function rehearseGlobal(snapshot: Snapshot): Promise<void> {
+  busy.value = true;
+  globalMessage.value = null;
+  globalFailed.value = false;
+  rehearsal.value = null;
+  try {
+    const report = await api.rehearseBackup(snapshot.id);
+    rehearsal.value = report;
+    rehearsalId.value = snapshot.id;
+    globalFailed.value = !report.ok;
+    const bad = report.items.filter((item) => !item.ok).length;
+    globalMessage.value = report.ok
+      ? t("settings.backup.rehearseOk", { count: report.items.length })
+      : t("settings.backup.rehearseBad", { count: bad });
   } catch (error) {
     globalFailed.value = true;
     globalMessage.value = (error as Error).message;
@@ -448,8 +481,43 @@ onActivated(() => {
           >
             {{ t("settings.backup.verify") }}
           </button>
+          <button
+            type="button"
+            class="rounded-control border border-line px-2.5 py-1 text-caption text-ink-soft transition-colors hover:border-line-strong hover:text-ink disabled:opacity-50"
+            :disabled="busy"
+            :title="t('settings.backup.rehearseHint')"
+            @click="rehearseGlobal(snapshot)"
+          >
+            {{ t("settings.backup.rehearse") }}
+          </button>
         </li>
       </ul>
+
+      <div v-if="rehearsal" class="border-t border-line-soft px-5 py-3">
+        <p class="text-caption text-muted">
+          {{
+            t("settings.backup.rehearseCaption", {
+              id: rehearsalId,
+              size: formatBytes(rehearsal.totalBytes),
+            })
+          }}
+        </p>
+        <ul class="mt-1.5 space-y-1">
+          <li
+            v-for="item in rehearsal.items"
+            :key="item.name"
+            class="flex flex-wrap items-baseline gap-2 text-caption"
+          >
+            <StatusPill :tone="item.ok ? 'brand' : 'danger'">{{ item.stage }}</StatusPill>
+            <span class="text-ink-soft">{{ item.name }}</span>
+            <span :class="item.ok ? 'text-muted' : 'text-danger'">{{ item.detail }}</span>
+          </li>
+        </ul>
+      </div>
+
+      <p v-if="snapshotKeep" class="border-t border-line-soft px-5 py-2 text-caption text-muted">
+        {{ t("settings.backup.keepHint", { count: snapshotKeep }) }}
+      </p>
     </SectionCard>
 
     <SectionCard

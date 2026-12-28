@@ -434,6 +434,105 @@ class AccountRepository:
         ]
 
     @_serialized
+    def probe_log(
+        self, account_id: str, *, limit: int = 40, before: str | None = None
+    ) -> list[dict[str, object]]:
+        """某号的巡检流水（含登录探测），供账号时间线合并展示。
+
+        与 ``probe_history`` 的区别：这里不筛状态、上限放宽到时间线一页的量，
+        因为时间线回答的是「这个号都发生过什么」，不是「为什么续不上」。
+        """
+        size = max(1, min(200, int(limit)))
+        sql = (
+            "SELECT at, status, code, detail, refreshed, next_retry_at "
+            "FROM credential_probe_log WHERE account_id = ?"
+        )
+        params: list[object] = [account_id]
+        if before:
+            sql += " AND at < ?"
+            params.append(before)
+        sql += " ORDER BY seq DESC LIMIT ?"
+        params.append(size)
+        rows = self._conn.execute(sql, tuple(params)).fetchall()
+        return [
+            {
+                "at": str(row["at"] or ""),
+                "status": str(row["status"] or ""),
+                "code": str(row["code"] or ""),
+                "detail": str(row["detail"] or ""),
+                "refreshed": bool(row["refreshed"]),
+                "nextRetryAt": (
+                    str(row["next_retry_at"]) if row["next_retry_at"] else None
+                ),
+            }
+            for row in rows
+        ]
+
+    @_serialized
+    def switch_jobs_for(
+        self, account_id: str, *, limit: int = 40, before: str | None = None
+    ) -> list[dict[str, object]]:
+        """某号参与的切号任务（作为来源或目标都算），新的在前。"""
+        size = max(1, min(200, int(limit)))
+        sql = (
+            "SELECT id, scope, source_account_id, target_account_id, state, failed_step, "
+            "error, started_at, finished_at FROM switch_jobs "
+            "WHERE (source_account_id = ? OR target_account_id = ?)"
+        )
+        params: list[object] = [account_id, account_id]
+        if before:
+            sql += " AND started_at < ?"
+            params.append(before)
+        sql += " ORDER BY started_at DESC LIMIT ?"
+        params.append(size)
+        rows = self._conn.execute(sql, tuple(params)).fetchall()
+        return [
+            {
+                "id": str(row["id"]),
+                "scope": str(row["scope"] or ""),
+                "sourceAccountId": row["source_account_id"],
+                "targetAccountId": row["target_account_id"],
+                "state": str(row["state"] or ""),
+                "failedStep": str(row["failed_step"] or ""),
+                "error": str(row["error"] or ""),
+                "startedAt": str(row["started_at"] or ""),
+                "finishedAt": row["finished_at"],
+            }
+            for row in rows
+        ]
+
+    @_serialized
+    def activity_runs_for(
+        self, account_id: str, *, limit: int = 40, before: str | None = None
+    ) -> list[dict[str, object]]:
+        """某号的活动执行流水（新的在前），供账号时间线合并展示。"""
+        size = max(1, min(200, int(limit)))
+        sql = (
+            "SELECT id, activity_key, day, attempt, status, message, reward, at "
+            "FROM activity_runs WHERE account_id = ?"
+        )
+        params: list[object] = [account_id]
+        if before:
+            sql += " AND at < ?"
+            params.append(before)
+        sql += " ORDER BY at DESC, rowid DESC LIMIT ?"
+        params.append(size)
+        rows = self._conn.execute(sql, tuple(params)).fetchall()
+        return [
+            {
+                "id": str(row["id"]),
+                "key": str(row["activity_key"]),
+                "day": str(row["day"] or ""),
+                "attempt": int(row["attempt"] or 1),
+                "status": str(row["status"] or ""),
+                "message": str(row["message"] or ""),
+                "reward": row["reward"],
+                "at": str(row["at"] or ""),
+            }
+            for row in rows
+        ]
+
+    @_serialized
     def clear_probe(self, account_id: str) -> None:
         """清除汇总探测行（保留历史），用于手动解除熔断。"""
         with transaction(self._conn):

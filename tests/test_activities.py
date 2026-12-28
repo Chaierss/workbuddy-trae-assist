@@ -39,6 +39,97 @@ from chaierww.domain.activities import (
 )
 from chaierww.main import create_app
 
+
+def test_classify_failure_covers_five_kinds():
+    """失败分类只看「重跑有没有用」，五类都要有确定的归口。
+
+    顺序是刻意的：凭据类报错里常带「检测失败 / 响应」，必须先认凭据，
+    否则会被归成网络问题，于是自动补跑一直重打上游却永远好不了。
+    """
+    classify = mod.classify_failure
+    assert classify("凭据不可读，请重新登录") == mod.FAILURE_CREDENTIAL
+    assert classify("检测失败：响应不是 JSON（HTTP 444）") == mod.FAILURE_NETWORK
+    assert classify("上游 502") == mod.FAILURE_NETWORK
+    assert classify("活动已结束，接口不再开放") == mod.FAILURE_UPSTREAM
+    assert classify("没有抽奖次数") == mod.FAILURE_BUSINESS
+    assert classify("") == mod.FAILURE_UNKNOWN
+    assert classify("莫名其妙的一句话") == mod.FAILURE_UNKNOWN
+    assert set(mod.FAILURE_REASONS) == {
+        "credential",
+        "network",
+        "upstream",
+        "business",
+        "unknown",
+    }
+
+
+def test_coverage_report_separates_uncatalogued_and_manual():
+    """覆盖探测要能分清三种情况：目录内命中、目录外新条目、只能手动。
+
+    目录外条目不能被吞掉（否则新活动上线等于消失）；只能手动的要带上游给的
+    深链与手动步骤，界面才有「怎么做」可写。
+    """
+    items = (
+        mod.ActivityItem(
+            key="workbuddy.daily_checkin",
+            platform="workbuddy",
+            group="daily",
+            title="每日签到",
+            automatable=True,
+        ),
+        mod.ActivityItem(
+            key="workbuddy.brand_new",
+            platform="workbuddy",
+            group="seasonal",
+            title="新活动",
+            automatable=False,
+        ),
+        mod.ActivityItem(
+            key="workbuddy.growth_tasks",
+            platform="workbuddy",
+            group="seasonal",
+            title="成长任务",
+            automatable=False,
+            manual_reason="需在客户端操作",
+            jump_url="workbuddy://tasks",
+            manual_tasks=({"title": "专家对话", "jumpUrl": "workbuddy://expert"},),
+        ),
+    )
+    account = mod.AccountActivities(
+        account_id="a1",
+        display_name="账号甲",
+        platform="workbuddy",
+        scope="workbuddy-cn",
+        detectable=True,
+        items=items,
+    )
+    blank = mod.AccountActivities(
+        account_id="a2",
+        display_name="账号乙",
+        platform="workbuddy",
+        scope="workbuddy-cn",
+        detectable=False,
+        error="登录已失效",
+    )
+
+    report = mod.coverage_report([account, blank])
+
+    assert [row["key"] for row in report["uncatalogued"]] == ["workbuddy.brand_new"]
+    assert report["uncatalogued"][0]["accounts"] == 1
+    assert {row["key"] for row in report["manual"]} == {
+        "workbuddy.brand_new",
+        "workbuddy.growth_tasks",
+    }
+    growth = next(row for row in report["manual"] if row["key"] == "workbuddy.growth_tasks")
+    assert growth["jumpUrl"] == "workbuddy://tasks"
+    assert growth["tasks"][0]["title"] == "专家对话"
+    checkin = next(row for row in report["catalog"] if row["key"] == "workbuddy.daily_checkin")
+    assert checkin["detected"] == 1
+    # 不可探测的号不参与命中统计，也不该被算成「没有活动」
+    assert [row["accountId"] for row in report["accounts"]] == ["a1", "a2"]
+    assert report["accounts"][1]["detectable"] is False
+
+
 # ---------- 样例（字段名照抄真实响应） ----------
 
 

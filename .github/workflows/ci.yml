@@ -26,13 +26,16 @@ jobs:
       # 注解走公开 API 就能读，定位 CI-only 失败不用再本地猜。
       # 只挑失败用例/超时/断言，不把整段线程栈塞进去——GitHub 每个步骤
       # 只保留 10 条注解，堆栈会把真正有用的那行挤掉。
+      # 覆盖率门禁：2026-12 实测基线 80%（1005 passed），阈值取 78 留一点余量；
+      # 掉到 78 以下说明新代码没带测试或删了测试，直接失败而不是靠人盯。
       - name: pytest
         shell: pwsh
         run: |
-          pytest -q 2>&1 | Tee-Object -FilePath pytest.log
+          pytest -q --cov=chaierww --cov-report=term --cov-fail-under=78 2>&1 |
+            Tee-Object -FilePath pytest.log
           if ($LASTEXITCODE -ne 0) {
             Get-Content pytest.log |
-              Select-String -Pattern 'short test summary|^(FAILED|ERROR)|Timeout|^E\s{2,}|assert' |
+              Select-String -Pattern 'short test summary|^(FAILED|ERROR)|Timeout|Required test coverage|^E\s{2,}|assert' |
               Select-Object -Last 10 |
               ForEach-Object { "::error::$($_.Line)" }
             exit 1
@@ -52,6 +55,7 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: python scripts/check_activity_catalog.py
       # 与 Windows job 同一套失败注解口径：Actions 日志要登录才能看，注解走公开 API 能读。
+      # 覆盖率门禁只在 Windows job 跑（同一份代码，双平台各跑一遍纯属重复计时）。
       - name: pytest
         shell: bash
         run: |
@@ -85,6 +89,38 @@ jobs:
       - run: npm test
       # 语义色对比度门禁：浅色 / 深色都按 WCAG AA 4.5:1 校验。
       - run: npm run check:contrast
+
+  e2e:
+    name: E2E (Playwright)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    env:
+      # 与本地 .env 无关的固定端口：避免和开发中的实例抢 57910。
+      E2E_API_PORT: "57930"
+      E2E_WEB_PORT: "57931"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".."
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+      # 失败截图 / trace / 视频都归档：CI 上定位问题不必再本地复跑一遍。
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-results
+          path: web/test-results
+          retention-days: 7
 
   keel:
     name: Keel gates (four-pillar + preflight)

@@ -331,6 +331,81 @@ def test_activity_failure_event_and_rerun(tmp_path):
         conn.close()
 
 
+def test_credential_failure_goes_manual_instead_of_auto_rerun(tmp_path):
+    """凭据类失败重跑不会好：事件标「需人工」，自动补跑不再打上游。
+
+    回归点：旧实现只按事件种类判断，凭据失效也会被自动补跑，
+    每 24 小时再失败一次，事件永远挂着「下次自动重试」。
+    """
+    activities = FakeActivities()
+    service, repo, conn = _service(tmp_path, activities=activities)
+    try:
+        account = _account(repo)
+        repo.record_activity_runs(
+            [
+                {
+                    "accountId": account.id,
+                    "key": "workbuddy.sign_in",
+                    "day": "2026-11-16",
+                    "attempt": 1,
+                    "status": RESULT_FAILED,
+                    "message": "凭据不可读，请重新登录",
+                    "at": "2026-11-16T01:00:00+00:00",
+                }
+            ]
+        )
+
+        event = service.snapshot()["items"][0]
+        assert event["evidence"]["reason"] == "credential"
+        assert event["evidence"]["nextStep"]
+        # 自动补跑还没试过，但已经确定「重跑无效」，所以直接标需人工。
+        assert event["autoManual"] is True
+
+        outcome = service.auto_dispose()
+        assert outcome["rerunPairs"] == 0
+        assert activities.pairs == []
+    finally:
+        conn.close()
+
+
+def test_auto_rerun_stops_after_three_attempts(tmp_path):
+    """同一个失败项自动补跑满 3 次仍不成功，就转人工，不再自动打上游。"""
+    activities = FakeActivities(status=RESULT_FAILED, message="网络请求失败：连接被重置")
+    service, repo, conn = _service(tmp_path, activities=activities)
+    try:
+        account = _account(repo)
+        repo.record_activity_runs(
+            [
+                {
+                    "accountId": account.id,
+                    "key": "workbuddy.sign_in",
+                    "day": "2026-11-16",
+                    "attempt": 1,
+                    "status": RESULT_FAILED,
+                    "message": "网络请求失败：连接被重置",
+                    "at": "2026-11-16T01:00:00+00:00",
+                }
+            ]
+        )
+        event = service.snapshot()["items"][0]
+        assert event["autoAttempts"] == 0
+        assert event["autoManual"] is False
+
+        # 模拟已经自动补跑过 3 次（都失败）：到上限后不再自动重打上游。
+        for _ in range(3):
+            service._audit(event["id"], "auto:activity_rerun", ok=False, message="补跑失败")
+
+        after = service.snapshot()["items"][0]
+        assert after["autoAttempts"] == 3
+        assert after["autoManual"] is True
+
+        outcome = service.auto_dispose()
+        assert outcome["rerunPairs"] == 0
+        assert activities.pairs == []
+    finally:
+        conn.close()
+
+
 def test_activity_failure_survives_later_skip(tmp_path):
     """同日失败后再跑一轮被跳过，不能把失败覆盖成「已恢复」。
 

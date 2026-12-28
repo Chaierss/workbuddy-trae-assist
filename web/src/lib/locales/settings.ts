@@ -67,10 +67,16 @@ export const settingsZh = {
   "settings.backup.backupDone": "已备份 {count} 个文件，共 {size}",
   "settings.backup.verifyOk": "备份完整性校验通过",
   "settings.backup.verifyBad": "备份已损坏，请重新备份",
+  "settings.backup.rehearse": "演练",
+  "settings.backup.rehearseHint": "在临时目录还原一份并校验 sha256，不覆盖现网数据",
+  "settings.backup.rehearseOk": "演练通过：{count} 个文件都能还原并校验一致",
+  "settings.backup.rehearseBad": "演练未通过：{count} 项有问题（见下方清单）",
+  "settings.backup.rehearseCaption": "演练报告 · 备份 {id} · {size}（临时目录已清理）",
+  "settings.backup.keepHint": "常驻备份保留最近 {count} 份，可用环境变量 CHAIERWW_SNAPSHOT_KEEP 调整",
   "settings.backup.globalTitle": "全局备份",
   "settings.backup.autoGlobalLabel": "自动备份",
   "settings.backup.autoGlobalHint":
-    "每天自动备份一次下面勾选的分区，滚动保留最近 7 份；默认只有不含凭据的常规偏好与计划任务",
+    "每天自动备份一次下面勾选的分区，滚动保留最近几份（默认 7，可用 CHAIERWW_SNAPSHOT_KEEP 调整）；默认只有不含凭据的常规偏好与计划任务",
   "settings.backup.globalSubtitle":
     "按分区备份本工具自己的数据，已有 {count} 个（用于换机或导出，不支持原地恢复）",
   "settings.backup.credential": "含凭据",
@@ -268,6 +274,7 @@ export const settingsZh = {
   "settings.components.summary.onboardingChecklist": "首次使用清单，按顺序引导完成必要配置",
   "settings.components.summary.credentialDiagnoseDialog": "凭据一键诊断弹窗，六步给出只读结论（可读 / 可续 / 设备 / 到期 / 退避 / 验活）",
   "settings.components.summary.credentialHistoryDialog": "凭据巡检历史时间线，只展示时间、结论与上游原文，不含 token",
+  "settings.components.summary.accountTimelineDialog": "账号时间线：巡检 / 切号 / 活动 / 健康事件合并展示，只读，条目可直达下一步",
 
   "gateway.tab.overview.label": "概览",
   "gateway.tab.overview.hint": "运行状态、用量看板与健康度",
@@ -461,10 +468,19 @@ export const settingsEn = {
   "settings.backup.backupDone": "Backed up {count} files ({size})",
   "settings.backup.verifyOk": "Backup integrity check passed",
   "settings.backup.verifyBad": "The backup is corrupted; back it up again",
+  "settings.backup.rehearse": "Rehearse",
+  "settings.backup.rehearseHint":
+    "Restores a copy into a temp directory and re-checks sha256; never overwrites live data",
+  "settings.backup.rehearseOk": "Rehearsal passed: {count} file(s) restored and verified",
+  "settings.backup.rehearseBad": "Rehearsal failed: {count} item(s) need attention (see below)",
+  "settings.backup.rehearseCaption":
+    "Rehearsal report · snapshot {id} · {size} (temp directory cleaned up)",
+  "settings.backup.keepHint":
+    "Keeps the latest {count} snapshots; override with CHAIERWW_SNAPSHOT_KEEP",
   "settings.backup.globalTitle": "Global backup",
   "settings.backup.autoGlobalLabel": "Auto backup",
   "settings.backup.autoGlobalHint":
-    "Backs up the sections you pick below once a day and keeps the latest 7; by default only preferences and schedules (no credentials)",
+    "Backs up the sections you pick below once a day and keeps the latest few (7 by default; override with CHAIERWW_SNAPSHOT_KEEP); by default only preferences and schedules (no credentials)",
   "settings.backup.globalSubtitle":
     "Back up this tool's own data by section; {count} available (for migration or export, no in-place restore)",
   "settings.backup.credential": "Includes credentials",
@@ -670,6 +686,7 @@ export const settingsEn = {
   "settings.components.summary.onboardingChecklist": "First-run checklist guiding setup in order",
   "settings.components.summary.credentialDiagnoseDialog": "Read-only credential diagnosis dialog: six checks covering readable / renewable / device / expiry / backoff / probe",
   "settings.components.summary.credentialHistoryDialog": "Credential sweep history timeline showing time, verdict and upstream message only — never tokens",
+  "settings.components.summary.accountTimelineDialog": "Account timeline merging checks, switches, activity runs and health events; read-only, each row points to the next step",
 
   "gateway.tab.overview.label": "Overview",
   "gateway.tab.overview.hint": "Run status, usage board and health",

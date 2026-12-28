@@ -1,11 +1,11 @@
 {
   "name": "chaierww-web",
   "private": true,
-  "version": "2.15.7",
+  "version": "2.16.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vue-tsc --noEmit && vite build",
+    "build": "vitest run src/lib/locales.spec.ts && vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",
     "test:e2e": "playwright test",

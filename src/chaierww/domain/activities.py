@@ -231,6 +231,104 @@ def classify_skip(message: str) -> str:
     return REASON_OTHER
 
 
+# ---------- 失败原因分类 ----------
+#
+# 「跳过」回答的是「为什么没做」，这里回答的是「失败了能不能靠再跑一次解决」。
+# 分类只用于聚合与决定自动重试策略，界面上仍然显示原始 message。
+
+FAILURE_CREDENTIAL = "credential"
+FAILURE_NETWORK = "network"
+FAILURE_UPSTREAM = "upstream"
+FAILURE_BUSINESS = "business"
+FAILURE_UNKNOWN = "unknown"
+
+FAILURE_REASONS: tuple[str, ...] = (
+    FAILURE_CREDENTIAL,
+    FAILURE_NETWORK,
+    FAILURE_UPSTREAM,
+    FAILURE_BUSINESS,
+    FAILURE_UNKNOWN,
+)
+
+#: 判定顺序固定：先认「凭据」——凭据不可读时的报错往往也带「检测失败 / 响应」，
+#: 排后面会被误判成网络问题，于是自动补跑一直重打上游却永远好不了。
+_FAILURE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        FAILURE_CREDENTIAL,
+        (
+            "凭据",
+            "登录",
+            "令牌",
+            "token",
+            "未授权",
+            "扫码",
+            "重新登录",
+            "401",
+            "403",
+        ),
+    ),
+    (
+        FAILURE_NETWORK,
+        (
+            "网络",
+            "超时",
+            "连接",
+            "网关",
+            "不是 JSON",
+            "响应",
+            "444",
+            "408",
+            "425",
+            "429",
+            "500",
+            "502",
+            "503",
+            "504",
+        ),
+    ),
+    (
+        FAILURE_UPSTREAM,
+        (
+            "上游",
+            "维护",
+            "未开放",
+            "已结束",
+            "不存在",
+            "不可用",
+            "下线",
+        ),
+    ),
+    (
+        FAILURE_BUSINESS,
+        (
+            "前置",
+            "条件",
+            "不满足",
+            "次数不足",
+            "没有抽奖次数",
+            "风控",
+            "名额",
+            "限制",
+        ),
+    ),
+)
+
+
+def classify_failure(message: str) -> str:
+    """把失败文案归成五类之一；匹配不上回 ``unknown``。
+
+    只做分类、不改文案，也不改写任何状态：分类结果用于界面聚合、
+    健康事件的可读证据，以及「还值不值得再自动补跑」的判断。
+    """
+    text = (message or "").strip()
+    if not text:
+        return FAILURE_UNKNOWN
+    for reason, keywords in _FAILURE_RULES:
+        if any(word in text.lower() for word in keywords):
+            return reason
+    return FAILURE_UNKNOWN
+
+
 #: 同一天同一个号已经成功过的活动，重复执行不再调用上游，只记一条「已完成」。
 #: 计划任务一天要跑好几轮，不降噪的话流水里全是同一项反复成功，看不出真实变化。
 DONE_TODAY_MESSAGE = "今日已完成过，本轮不再重复调用接口"
@@ -2584,3 +2682,90 @@ def _uncatalogued_campaigns(
             }
         )
     return campaigns
+
+
+def coverage_report(accounts: list[AccountActivities]) -> dict[str, Any]:
+    """活动覆盖探测：把「目录内 / 目录外 / 只能手动」摊成一份可保存的报告。
+
+    只读已经拿到的检测结果，不打上游、不改任何账号状态。报告回答两件事：
+    上游还有哪些条目我们没代做（``uncatalogued``），以及哪些条目本来就只能手动
+    （``manual``，带上游规则与客户端深链），避免把「做不了」说成「漏做」。
+
+    ``catalog`` 里每条都标注 ``detected``：0 表示这次探测没看到这项，
+    不能据此断言活动下线 —— 上游对不同账号的返回本来就不一致。
+    """
+    detected_keys: dict[tuple[str, str], dict[str, Any]] = {}
+    seen_by_key: dict[str, int] = {}
+    for account in accounts:
+        if not account.detectable:
+            continue
+        platform = _account_platform(account)
+        for item in account.items:
+            if item.key in ACTIVITY_KEYS:
+                seen_by_key[item.key] = seen_by_key.get(item.key, 0) + 1
+                continue
+            slot = detected_keys.setdefault(
+                (item.key, platform),
+                {
+                    "key": item.key,
+                    "platform": platform,
+                    "title": item.title or item.key,
+                    "group": item.group,
+                    "automatable": bool(item.automatable),
+                    "accounts": 0,
+                },
+            )
+            slot["accounts"] += 1
+
+    catalog = [
+        {
+            "key": entry["key"],
+            "platform": entry["platform"],
+            "group": entry["group"],
+            "title": entry["title"],
+            "automatable": bool(entry["automatable"]),
+            "detected": seen_by_key.get(str(entry["key"]), 0),
+            "rules": list(entry["rules"]),
+        }
+        for entry in ACTIVITY_CATALOG
+    ]
+
+    # 只能手动做的条目：连上游给的 manual_tasks 一起带走，报告里直接写「怎么手动做」。
+    manual: list[dict[str, Any]] = []
+    for account in accounts:
+        for item in account.items:
+            if item.automatable:
+                continue
+            slot = next((row for row in manual if row["key"] == item.key), None)
+            if slot is None:
+                slot = {
+                    "key": item.key,
+                    "platform": _account_platform(account),
+                    "title": item.title or item.key,
+                    "reason": item.manual_reason,
+                    "jumpUrl": item.jump_url,
+                    "tasks": [],
+                }
+                manual.append(slot)
+            for task in item.manual_tasks:
+                if task not in slot["tasks"]:
+                    slot["tasks"].append(dict(task))
+
+    return {
+        "generatedAt": datetime.now(UTC).replace(microsecond=0).isoformat(),
+        "catalogVersion": OFFICIAL_CATALOG_VERSION,
+        "accounts": [
+            {
+                "accountId": account.account_id,
+                "displayName": account.display_name,
+                "platform": _account_platform(account),
+                "detectable": account.detectable,
+                "error": account.error,
+                "items": len(account.items),
+            }
+            for account in accounts
+        ],
+        "catalog": catalog,
+        "uncatalogued": sorted(detected_keys.values(), key=lambda row: str(row["key"])),
+        "manual": manual,
+    }

@@ -17,7 +17,7 @@ const props = defineProps<{
   accountName?: string;
 }>();
 
-const emit = defineEmits<{ close: [] }>();
+const emit = defineEmits<{ close: []; timeline: [] }>();
 
 const loading = ref(false);
 const error = ref("");
@@ -106,7 +106,14 @@ function close(): void {
           </div>
         </div>
 
-        <div class="mt-5 flex justify-end">
+        <div class="mt-5 flex justify-end gap-2">
+          <button
+            type="button"
+            class="rounded-control border border-line px-3 py-1.5 text-body-sm text-ink-soft transition-colors hover:border-line-strong hover:text-ink"
+            @click="emit('timeline')"
+          >
+            {{ t("dialog.diagnose.timeline") }}
+          </button>
           <button
             type="button"
             class="rounded-control border border-line px-3 py-1.5 text-body-sm text-ink-soft transition-colors hover:border-line-strong hover:text-ink"

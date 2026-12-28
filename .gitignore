@@ -6,6 +6,10 @@ build/
 dist/
 .pytest_cache/
 .ruff_cache/
+# 本地覆盖率数据与报告
+.coverage
+.coverage-report.txt
+htmlcov/
 
 # 运行期数据，绝不入库
 *.db
@@ -26,6 +30,10 @@ avatars/
 web/node_modules/
 web/dist/
 web/*.tsbuildinfo
+# E2E：Playwright 的产物与临时数据目录都不入库
+web/test-results/
+web/playwright-report/
+.tmp-e2e/
 
 # 原始截图（含敏感信息，公开仓库只用 docs/images/ 下的打码版）
 docs/_shot-*.png

@@ -47,6 +47,29 @@ export const healthZh = {
   "health.baseline.supply": "号池供给",
   "health.baseline.compat": "上游兼容",
 
+  "health.ops.title": "系统状态",
+  "health.ops.unknown": "暂不可查",
+  "health.ops.generatedAt": "更新于 {at}",
+  "health.ops.schedule": "计划任务",
+  "health.ops.scheduleEnabled": "已启用 {enabled}/{total}",
+  "health.ops.scheduleNext": "下次 {at}",
+  "health.ops.scheduleNone": "暂无待执行",
+  "health.ops.credentials": "凭据到期",
+  "health.ops.credentialBuckets": "24h {in24h} · 72h {in72h} · 7d {in7d}",
+  "health.ops.credentialExpired": "已过期 {expired}",
+  "health.ops.pool": "供给与隔离",
+  "health.ops.poolHealthy": "健康 {healthy}/{accounts}",
+  "health.ops.poolIsolated": "网关隔离 {isolated}",
+  "health.ops.activities": "今日活动",
+  "health.ops.activitiesDone": "完成 {ok} · 失败 {failed}",
+  "health.ops.activitiesSkipped": "跳过 {skipped}",
+  "health.ops.gateway": "网关",
+  "health.ops.gatewayRate": "成功率 {rate}",
+  "health.ops.gatewayRequests": "请求 {requests} · 错误 {errors}",
+  "health.ops.storage": "存储",
+  "health.ops.storageLogs": "日志错误 {errors}",
+  "health.ops.unavailable": "这些子项暂时取不到：{items}",
+
   "health.kind.compat_changed": "上游结构",
   "health.kind.login_invalid": "登录失效",
   "health.kind.login_blocked": "设备绑定",
@@ -76,6 +99,9 @@ export const healthZh = {
   "health.action.bulkAct": "批量处置",
   "health.action.bulkActHint":
     "对选中的每条事件执行它登记的第一个处置动作；跳转类动作会跳过",
+  "health.action.bulkActAll": "处置全部可自动项 {count} 条",
+  "health.action.bulkActAllHint":
+    "不依赖勾选，对所有带自动处置动作的事件逐条执行（续期凭据 / 补跑失败活动），不切号、不删资料",
   "health.action.selectAll": "全选未解决",
   "health.action.selected": "已选 {count} 条",
   "health.action.clear": "清空选择",
@@ -88,6 +114,9 @@ export const healthZh = {
   "health.bulkDone": "已处理 {done} 条，跳过 {skipped} 条",
   "health.bulkActNone": "选中的事件没有可自动执行的处置动作",
   "health.bulkActDone": "已处置 {done} 条，失败 {failed} 条，跳过 {skipped} 条",
+  "health.bulkActShow": "查看明细 {count} 条",
+  "health.bulkActHide": "收起明细",
+  "health.bulkActNoMessage": "（服务端未返回说明）",
   "health.actionError": "处置失败：{error}",
 
   "health.evidence.account": "账号",
@@ -99,12 +128,18 @@ export const healthZh = {
   "health.evidence.activity": "活动",
   "health.evidence.healthy": "健康账号",
   "health.evidence.creditsDays": "库存天数",
+  "health.evidence.failureReason": "失败类型",
+  "health.evidence.nextStep": "下一步",
 
   "health.audit.empty": "还没有处置记录",
   "health.audit.auto": "自动",
 
+  "health.timeline.open": "看这个号的时间线",
+  "health.timeline.hint": "巡检、切号、活动与历史健康事件按时间合并，只读",
+
   "health.retry.waiting": "已自动补跑 {count} 次，{time} 后可再次自动补跑；手动点「重跑这一项」不受这个间隔限制。",
   "health.retry.due": "已自动补跑 {count} 次，下一轮自动处置会再试一次；也可以现在手动重跑。",
+  "health.retry.manual": "需人工处理：自动补跑已停止（凭据 / 前置类重跑无效，或已试满 3 次）。已试 {count} 次。",
 
   "health.empty.active.title": "没有待处理的异常",
   "health.empty.active.desc": "上游结构、登录态、号池供给与活动都正常；有变化会自动出现在这里。",
@@ -174,6 +209,29 @@ export const healthEn: Record<keyof typeof healthZh, string> = {
   "health.baseline.supply": "Pool supply",
   "health.baseline.compat": "Upstream compatibility",
 
+  "health.ops.title": "System status",
+  "health.ops.unknown": "Not available",
+  "health.ops.generatedAt": "Updated {at}",
+  "health.ops.schedule": "Schedules",
+  "health.ops.scheduleEnabled": "{enabled}/{total} enabled",
+  "health.ops.scheduleNext": "Next {at}",
+  "health.ops.scheduleNone": "Nothing queued",
+  "health.ops.credentials": "Credential expiry",
+  "health.ops.credentialBuckets": "24h {in24h} · 72h {in72h} · 7d {in7d}",
+  "health.ops.credentialExpired": "{expired} expired",
+  "health.ops.pool": "Supply & isolation",
+  "health.ops.poolHealthy": "{healthy}/{accounts} healthy",
+  "health.ops.poolIsolated": "{isolated} isolated",
+  "health.ops.activities": "Today's activities",
+  "health.ops.activitiesDone": "{ok} done · {failed} failed",
+  "health.ops.activitiesSkipped": "{skipped} skipped",
+  "health.ops.gateway": "Gateway",
+  "health.ops.gatewayRate": "{rate} success",
+  "health.ops.gatewayRequests": "{requests} requests · {errors} errors",
+  "health.ops.storage": "Storage",
+  "health.ops.storageLogs": "{errors} log errors",
+  "health.ops.unavailable": "Not available right now: {items}",
+
   "health.kind.compat_changed": "Upstream structure",
   "health.kind.login_invalid": "Login invalid",
   "health.kind.login_blocked": "Device binding",
@@ -203,6 +261,9 @@ export const healthEn: Record<keyof typeof healthZh, string> = {
   "health.action.bulkAct": "Handle selected",
   "health.action.bulkActHint":
     "Runs the first registered action of each selected event; navigation-only actions are skipped",
+  "health.action.bulkActAll": "Handle all {count} auto-runnable",
+  "health.action.bulkActAllHint":
+    "Ignores the selection and handles every event with an auto action (refresh credentials / re-run failed activities); never switches or deletes accounts",
   "health.action.selectAll": "Select all unresolved",
   "health.action.selected": "{count} selected",
   "health.action.clear": "Clear selection",
@@ -215,6 +276,9 @@ export const healthEn: Record<keyof typeof healthZh, string> = {
   "health.bulkDone": "Handled {done}, skipped {skipped}",
   "health.bulkActNone": "The selected events have no auto-runnable action",
   "health.bulkActDone": "Handled {done}, failed {failed}, skipped {skipped}",
+  "health.bulkActShow": "Show {count} result(s)",
+  "health.bulkActHide": "Hide results",
+  "health.bulkActNoMessage": "(server returned no message)",
   "health.actionError": "Action failed: {error}",
 
   "health.evidence.account": "Account",
@@ -226,14 +290,21 @@ export const healthEn: Record<keyof typeof healthZh, string> = {
   "health.evidence.activity": "Activity",
   "health.evidence.healthy": "Healthy accounts",
   "health.evidence.creditsDays": "Days of stock",
+  "health.evidence.failureReason": "Failure kind",
+  "health.evidence.nextStep": "Next step",
 
   "health.audit.empty": "No actions yet",
   "health.audit.auto": "Automatic",
+
+  "health.timeline.open": "Timeline for this account",
+  "health.timeline.hint": "Checks, switches, activity runs and past health events merged by time; read-only",
 
   "health.retry.waiting":
     "Auto-retried {count}× · next automatic retry after {time}. Clicking “Retry this item” is not limited by that interval.",
   "health.retry.due":
     "Auto-retried {count}× · the next automatic pass will try again. You can also retry it manually now.",
+  "health.retry.manual":
+    "Needs you: automatic retry stopped (credential / prerequisite failures won't recover, or 3 attempts used). Tried {count}×.",
 
   "health.empty.active.title": "Nothing needs attention",
   "health.empty.active.desc":

@@ -2151,6 +2151,106 @@ def test_account_payload_exposes_audit_and_health_reason(client):
     assert health["accounts"][0]["reason"] == "refreshToken 已被上游吊销，需重新登录"
 
 
+def test_account_timeline_merges_four_kinds_and_masks_secrets(client):
+    """时间线要把四类记录合并成一页，且绝不把 token 原文带出去。"""
+    from chaierww.infra.db import now_iso
+
+    account = _seed(client).account
+    repo = client.app.state.repository
+    repo.record_probe(
+        account.id,
+        "relogin_required",
+        failed=True,
+        detail="refresh_token=super-secret-value 已被上游吊销",
+        error_code="20101",
+    )
+    day = datetime.now(UTC).astimezone().date().isoformat()
+    repo.record_activity_runs(
+        [
+            {
+                "accountId": account.id,
+                "key": "workbuddy.daily_checkin",
+                "day": day,
+                "attempt": 1,
+                "status": "failed",
+                "message": "网关超时",
+                "reward": None,
+            }
+        ]
+    )
+    now = now_iso()
+    client.app.state.conn.execute(
+        """
+        INSERT INTO health_events (
+            id, dedupe_key, kind, severity, scope, account_id, title, detail,
+            evidence, actions, state, first_seen_at, last_seen_at
+        ) VALUES ('ev-1', 'k-1', 'credential', 'warn', ?, ?, '凭据将过期',
+                  '还有 2 小时到期', '{}', '[]', 'open', ?, ?)
+        """,
+        (SCOPE, account.id, now, now),
+    )
+    client.app.state.conn.commit()
+
+    body = client.get(f"/api/accounts/{account.id}/timeline").json()
+    assert body["accountId"] == account.id
+    kinds = {item["kind"] for item in body["items"]}
+    assert kinds == {"probe", "activity", "health"}
+    assert body["counts"]["health"] == 1
+
+    probe = next(item for item in body["items"] if item["kind"] == "probe")
+    assert probe["action"] == "renew"
+    assert "super-secret-value" not in probe["detail"]
+    assert "refresh_token=***" in probe["detail"]
+
+    activity = next(item for item in body["items"] if item["kind"] == "activity")
+    assert activity["action"] == "rerun"
+    assert activity["payload"]["key"] == "workbuddy.daily_checkin"
+
+    event = next(item for item in body["items"] if item["kind"] == "health")
+    assert event["action"] == "openHealth"
+
+    assert client.get("/api/accounts/nope/timeline").status_code == 404
+
+
+def test_usage_net_value_uses_recorded_rewards_minus_upstream_credit(client, monkeypatch):
+    """净收益 = 本工具记录的活动奖励 − 上游计费积分；用量查询换成假数据，不打上游。"""
+    from chaierww.domain.usage import AccountUsage, DailyPoint
+
+    account = _seed(client).account
+    day = datetime.now(UTC).date().isoformat()
+    client.app.state.repository.record_activity_runs(
+        [
+            {
+                "accountId": account.id,
+                "key": "workbuddy.daily_checkin",
+                "day": day,
+                "attempt": 1,
+                "status": "ok",
+                "message": "签到成功",
+                "reward": 30.0,
+            }
+        ]
+    )
+    usage = AccountUsage(
+        account_id=account.id,
+        display_name=account.display_name,
+        platform="workbuddy",
+        scope=SCOPE,
+        detectable=True,
+        daily=(DailyPoint(date=day, requests=1, credit=5.0, models=()),),
+    )
+    monkeypatch.setattr(
+        client.app.state.usage, "query_many", lambda accounts, force=False: [usage]
+    )
+
+    body = client.get("/api/usage/net-value").json()
+    row = body["rows"][0]
+    assert row["earned"] == 30.0
+    assert row["spent"] == 5.0
+    assert row["net"] == 25.0
+    assert body["totals"]["net"] == 25.0
+
+
 def test_merged_pool_carries_same_credential_meta(client):
     expires = "2031-02-03T04:05:06+00:00"
     _seed_oauth(client, expires_at=expires)
@@ -2467,6 +2567,64 @@ def test_activity_today_uses_latest_conclusion_not_every_attempt(client):
     assert all(
         item["accountId"] != first for item in repository.activity_failures(day)
     )
+
+
+def test_activity_today_exposes_failure_list_for_targeted_rerun(client):
+    """今日成效带上失败明细：账号 / 活动 / 原因 / 时间，前端据此逐条补跑。
+
+    回归点：只回一个「失败 1 项」时，用户得自己翻流水猜是哪一项。清单必须与
+    补跑接口用同一份判定（`activity_failures`），勾哪条就能精确跑哪条。
+    """
+    repository = client.app.state.repository
+    failed = repository.upsert(
+        scope=SCOPE,
+        external_id="ext-today-fail",
+        display_name="账号丙",
+        credential={"t": 3},
+    ).account.id
+    done = repository.upsert(
+        scope=SCOPE,
+        external_id="ext-today-ok",
+        display_name="账号丁",
+        credential={"t": 4},
+    ).account.id
+    day = datetime.now(UTC).astimezone().date().isoformat()
+    repository.record_activity_runs(
+        [
+            {
+                "accountId": failed,
+                "key": "trae.daily_checkin",
+                "day": day,
+                "status": "failed",
+                "message": "检测失败：响应不是 JSON（HTTP 444）",
+            },
+            {
+                "accountId": done,
+                "key": "trae.daily_checkin",
+                "day": day,
+                "status": "ok",
+                "message": "签到成功",
+                "reward": 5.0,
+            },
+        ]
+    )
+
+    body = client.get("/api/activities/today").json()
+
+    assert body["failed"] == 1
+    assert len(body["failures"]) == 1
+    item = body["failures"][0]
+    assert item["accountId"] == failed
+    assert item["displayName"] == "账号丙"
+    assert item["key"] == "trae.daily_checkin"
+    assert item["groupKey"] == "trae.daily_checkin"
+    assert item["title"]
+    assert item["reason"] == "network"
+    assert "444" in item["message"]
+    assert item["at"]
+    # 分类计数与清单同源：前端按类聚合、补跑某一类都读它。
+    assert body["failureReasons"]["network"] == 1
+    assert body["failureReasons"]["credential"] == 0
 
 
 def test_quota_state_is_readable_and_evaluable(client):

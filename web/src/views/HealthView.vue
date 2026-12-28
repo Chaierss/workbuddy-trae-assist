@@ -19,6 +19,7 @@ import {
 import PageHeader from "../components/PageHeader.vue";
 import Skeleton from "../components/Skeleton.vue";
 import StatusPill from "../components/StatusPill.vue";
+import AccountTimelineDialog from "../components/AccountTimelineDialog.vue";
 import {
   api,
   formatClock,
@@ -32,6 +33,7 @@ import {
   type HealthEventState,
   type HealthSeverity,
   type HealthSnapshot,
+  type OpsSummary,
   type PoolHealth,
 } from "../api";
 import { healthAutoStats, healthUnhandled, loadActivityActionable, refreshPool } from "../stores/app";
@@ -66,6 +68,125 @@ const flash = ref<{ text: string; tone: "ok" | "bad" } | null>(null);
 const poolHealth = ref<PoolHealth | null>(null);
 const compat = ref<CompatOverview | null>(null);
 const compatBusy = ref(false);
+
+/**
+ * 运维总览：顶部「系统状态」整条只读这一个接口。
+ * 接口整体失败就整条不渲染（不写 0）；单个子块失败由后端标进 unavailable，
+ * 那一格写「暂不可查」，其余照常显示。
+ */
+const ops = ref<OpsSummary | null>(null);
+
+async function loadOps(): Promise<void> {
+  try {
+    ops.value = await api.opsSummary();
+  } catch {
+    ops.value = null;
+  }
+}
+
+const opsUnavailable = computed(() => new Set(ops.value?.unavailable ?? []));
+
+function bytesText(value: number | null | undefined): string {
+  if (value === null || value === undefined) return t("health.ops.unknown");
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${Math.round(value / 1024)} KB`;
+  return `${(value / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function percentText(value: number | null | undefined): string {
+  if (value === null || value === undefined) return t("health.ops.unknown");
+  return `${Math.round(value * 100)}%`;
+}
+
+/** 系统状态的六格：一格一句主结论 + 一句补充，缺数据的那格写「暂不可查」。 */
+interface OpsTile {
+  key: string;
+  labelKey: MessageKey;
+  value: string;
+  hint: string;
+  warn: boolean;
+}
+
+const opsTiles = computed<OpsTile[]>(() => {
+  const data = ops.value;
+  if (!data) return [];
+  const unknown = t("health.ops.unknown");
+  const tiles: OpsTile[] = [];
+
+  const schedules = data.schedules;
+  tiles.push({
+    key: "schedules",
+    labelKey: "health.ops.schedule",
+    value: schedules
+      ? t("health.ops.scheduleEnabled", { enabled: schedules.enabled, total: schedules.total })
+      : unknown,
+    hint: schedules
+      ? schedules.next
+        ? t("health.ops.scheduleNext", { at: formatTime(schedules.next.nextRunAt) })
+        : t("health.ops.scheduleNone")
+      : "",
+    warn: false,
+  });
+
+  const credentials = data.credentials;
+  tiles.push({
+    key: "credentials",
+    labelKey: "health.ops.credentials",
+    value: credentials
+      ? t("health.ops.credentialBuckets", {
+          in24h: credentials.in24h,
+          in72h: credentials.in72h,
+          in7d: credentials.in7d,
+        })
+      : unknown,
+    hint: credentials ? t("health.ops.credentialExpired", { expired: credentials.expired }) : "",
+    warn: (credentials?.expired ?? 0) > 0,
+  });
+
+  const pool = data.pool;
+  tiles.push({
+    key: "pool",
+    labelKey: "health.ops.pool",
+    value: pool
+      ? t("health.ops.poolHealthy", { healthy: pool.healthy ?? 0, accounts: pool.accounts ?? 0 })
+      : unknown,
+    hint: pool ? t("health.ops.poolIsolated", { isolated: pool.isolated }) : "",
+    warn: (pool?.alerts?.length ?? 0) > 0,
+  });
+
+  const activities = data.activities;
+  tiles.push({
+    key: "activities",
+    labelKey: "health.ops.activities",
+    value: activities
+      ? t("health.ops.activitiesDone", { ok: activities.ok, failed: activities.failed })
+      : unknown,
+    hint: activities ? t("health.ops.activitiesSkipped", { skipped: activities.skipped }) : "",
+    warn: (activities?.failed ?? 0) > 0,
+  });
+
+  const gateway = data.gateway;
+  tiles.push({
+    key: "gateway",
+    labelKey: "health.ops.gateway",
+    value: gateway ? t("health.ops.gatewayRate", { rate: percentText(gateway.successRate) }) : unknown,
+    hint: gateway
+      ? t("health.ops.gatewayRequests", { requests: gateway.requests, errors: gateway.errors })
+      : "",
+    warn: (gateway?.errors ?? 0) > 0,
+  });
+
+  const storage = data.storage;
+  tiles.push({
+    key: "storage",
+    labelKey: "health.ops.storage",
+    value: storage ? bytesText(storage.dbBytes) : unknown,
+    hint: storage ? t("health.ops.storageLogs", { errors: storage.logErrors ?? 0 }) : "",
+    warn: (storage?.logErrors ?? 0) > 0,
+  });
+
+  return tiles;
+});
 
 /** 自动处置明细：摘要只给次数，这里回答「具体做了什么、哪条失败」。 */
 const autoActions = ref<HealthAutoAction[]>([]);
@@ -147,6 +268,7 @@ async function refresh(): Promise<void> {
   await Promise.allSettled([
     load(),
     loadBaseline(),
+    loadOps(),
     loadActivityActionable(),
     // 明细只在展开时拉：收起状态下用摘要里的次数就够了，不额外请求。
     autoOpen.value ? loadAutoActions() : Promise.resolve(),
@@ -311,6 +433,23 @@ function clearFilters(): void {
   retryOnly.value = false;
 }
 
+/** 账号时间线弹层：从事件直接看这个号的巡检 / 切号 / 活动 / 历史事件。 */
+const timelineTarget = ref<{ open: boolean; accountId: string; name: string }>({
+  open: false,
+  accountId: "",
+  name: "",
+});
+
+function openTimeline(event: HealthEvent): void {
+  if (!event.accountId) return;
+  const raw = event.evidence.accountName;
+  timelineTarget.value = {
+    open: true,
+    accountId: event.accountId,
+    name: typeof raw === "string" && raw ? raw : event.title,
+  };
+}
+
 const visible = computed(() =>
   items.value.filter(
     (item) =>
@@ -438,42 +577,94 @@ async function bulk(op: "ack" | "snooze", hours = 24): Promise<void> {
 }
 
 /**
- * 批量处置：对选中的每条事件执行它登记的第一个「服务端动作」。
+ * 批量处置：对每条选中事件执行它登记的第一个「服务端动作」。
  *
  * 动作白名单仍由服务端把关（前端不拼接口）：跳转类动作跳过 —— 批量点开会把
- * 用户甩到某个页面；没有服务端动作的事件计为「跳过」。串行执行，避免同一时刻
- * 把上游打一串。逐条失败只计数，不中断其余条目。
+ * 用户甩到某个页面；没有服务端动作的事件计为「跳过」。逐条失败只记录、不中断
+ * 其余条目，并且保留每条的结果 —— 只给「失败 2 条」等于让用户自己再找一遍。
  */
-async function bulkAct(): Promise<void> {
-  const ids = [...selected.value];
+interface BulkOutcome {
+  id: string;
+  title: string;
+  account: string;
+  ok: boolean;
+  message: string;
+}
+
+const bulkOutcomes = ref<BulkOutcome[]>([]);
+const bulkOpen = ref(false);
+
+/** 并发上限：3 条同时处置，既不把上游打成一串，也不至于一条条排到最后。 */
+const BULK_CONCURRENCY = 3;
+
+/** 限并发的顺序执行器：返回顺序与 tasks 一致，单条抛错由任务自己吞掉。 */
+async function runWithLimit(tasks: Array<() => Promise<void>>, limit: number): Promise<void> {
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(limit, tasks.length) }, async () => {
+    while (cursor < tasks.length) {
+      const index = cursor;
+      cursor += 1;
+      await tasks[index]();
+    }
+  });
+  await Promise.all(workers);
+}
+
+function eventAccountName(event: HealthEvent): string {
+  const raw = event.evidence.accountName;
+  return typeof raw === "string" && raw ? raw : "";
+}
+
+/**
+ * @param scope `selected` = 只处置勾选的；`all` = 处置当前所有可自动项
+ *              （不看勾选，给「一键处理完」用）。
+ */
+async function bulkAct(scope: "selected" | "all" = "selected"): Promise<void> {
+  const ids =
+    scope === "selected" ? [...selected.value] : selectable.value.map((item) => item.id);
   if (!ids.length) return;
-  const events = (snapshot.value?.items ?? []).filter((item) => ids.includes(item.id));
+  const wanted = new Set(ids);
+  const events = (snapshot.value?.items ?? []).filter((item) => wanted.has(item.id));
   const targets: Array<{ event: HealthEvent; action: HealthAction }> = [];
   for (const event of events) {
     const action = event.actions.find((item) => item.kind !== "navigate");
     if (action) targets.push({ event, action });
   }
-  const skipped = ids.length - targets.length;
+  const skipped = events.length - targets.length;
   if (!targets.length) {
     flash.value = { text: t("health.bulkActNone"), tone: "bad" };
     return;
   }
   busy.value = "bulk";
-  let done = 0;
-  let failed = 0;
+  bulkOpen.value = false;
+  bulkOutcomes.value = [];
+  const outcomes: BulkOutcome[] = [];
   try {
-    for (const { event, action } of targets) {
-      try {
-        await api.actHealthEvent(event.id, action.id);
-        done += 1;
-      } catch {
-        failed += 1;
-      }
-    }
+    await runWithLimit(
+      targets.map(({ event, action }) => async () => {
+        const base = {
+          id: event.id,
+          title: event.title,
+          account: eventAccountName(event),
+        };
+        try {
+          const result = await api.actHealthEvent(event.id, action.id);
+          outcomes.push({ ...base, ok: true, message: result.message });
+        } catch (exc) {
+          outcomes.push({ ...base, ok: false, message: (exc as Error).message });
+        }
+      }),
+      BULK_CONCURRENCY,
+    );
+    const done = outcomes.filter((item) => item.ok).length;
+    const failed = outcomes.length - done;
+    // 按失败优先排序：展开时先看到需要人接手的那几条。
+    bulkOutcomes.value = [...outcomes].sort((a, b) => Number(a.ok) - Number(b.ok));
     flash.value = {
       text: t("health.bulkActDone", { done, failed, skipped }),
       tone: failed ? "bad" : "ok",
     };
+    if (!failed) bulkOpen.value = false;
     await Promise.all([refresh(), refreshPool()]);
   } finally {
     busy.value = null;
@@ -508,14 +699,30 @@ const EVIDENCE_FIELDS: Array<{ key: string; labelKey: MessageKey }> = [
   { key: "title", labelKey: "health.evidence.activity" },
   { key: "healthyAccounts", labelKey: "health.evidence.healthy" },
   { key: "creditsDays", labelKey: "health.evidence.creditsDays" },
+  { key: "reason", labelKey: "health.evidence.failureReason" },
+  { key: "nextStep", labelKey: "health.evidence.nextStep" },
 ];
+
+/** 失败分类码 → 人话：证据里存的是码，展示时不能直接把 credential 甩给用户。 */
+const FAILURE_REASON_TEXT: Record<string, MessageKey> = {
+  credential: "activity.failureReason.credential",
+  network: "activity.failureReason.network",
+  upstream: "activity.failureReason.upstream",
+  business: "activity.failureReason.business",
+  unknown: "activity.failureReason.unknown",
+};
 
 function evidenceRows(event: HealthEvent): Array<{ label: string; value: string }> {
   const rows: Array<{ label: string; value: string }> = [];
   for (const field of EVIDENCE_FIELDS) {
     const raw = event.evidence[field.key];
     if (raw === null || raw === undefined || raw === "") continue;
-    const value = field.key === "expiresAt" ? formatTime(String(raw)) : String(raw);
+    let value = String(raw);
+    if (field.key === "expiresAt") value = formatTime(value);
+    if (field.key === "reason") {
+      const key = FAILURE_REASON_TEXT[value];
+      value = key ? t(key) : value;
+    }
     rows.push({ label: t(field.labelKey), value });
   }
   return rows;
@@ -557,8 +764,37 @@ onMounted(() => {
     >
       <CheckCircle2 v-if="flash.tone === 'ok'" :size="15" :stroke-width="2" />
       <AlertTriangle v-else :size="15" :stroke-width="2" />
-      {{ flash.text }}
+      <span class="min-w-0 flex-1">{{ flash.text }}</span>
+      <button
+        v-if="bulkOutcomes.length"
+        type="button"
+        class="shrink-0 rounded-control px-1.5 py-0.5 text-caption underline-offset-2 hover:underline"
+        :aria-expanded="bulkOpen"
+        @click="bulkOpen = !bulkOpen"
+      >
+        {{ bulkOpen ? t("health.bulkActHide") : t("health.bulkActShow", { count: bulkOutcomes.length }) }}
+      </button>
     </p>
+
+    <!-- 批量处置逐条结果：失败的那几条先列出来，并写清服务端返回的原因。 -->
+    <ul
+      v-if="bulkOutcomes.length && bulkOpen"
+      class="divide-y divide-line-soft overflow-hidden rounded-control border border-line bg-surface text-body-sm"
+    >
+      <li v-for="item in bulkOutcomes" :key="item.id" class="flex items-start gap-2 px-3.5 py-2">
+        <CheckCircle2 v-if="item.ok" :size="14" :stroke-width="2" class="mt-0.5 shrink-0 text-brand" />
+        <X v-else :size="14" :stroke-width="2.2" class="mt-0.5 shrink-0 text-danger" />
+        <div class="min-w-0 flex-1">
+          <div class="flex flex-wrap items-baseline gap-x-2">
+            <span class="font-medium text-ink">{{ item.title }}</span>
+            <span v-if="item.account" class="text-caption text-muted">{{ item.account }}</span>
+          </div>
+          <p class="mt-0.5 break-words text-caption" :class="item.ok ? 'text-muted' : 'text-danger'">
+            {{ item.message || t("health.bulkActNoMessage") }}
+          </p>
+        </div>
+      </li>
+    </ul>
 
     <!-- 四格摘要：数字只来自后端同一份聚合，不在前端再算一遍。 -->
     <div v-if="summary" class="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -663,6 +899,32 @@ onMounted(() => {
           </span>
         </li>
       </ul>
+    </div>
+
+    <!-- 系统状态：六格全部来自 /api/ops/summary；取不到的那格写「暂不可查」，不写 0 -->
+    <div v-if="ops" class="rounded-card border border-line bg-surface shadow-card">
+      <div class="flex flex-wrap items-center gap-2 border-b border-line-soft px-4 py-2.5">
+        <Clock3 :size="15" :stroke-width="1.9" class="text-brand" />
+        <span class="text-body-sm font-medium text-ink">{{ t("health.ops.title") }}</span>
+        <span class="ml-auto text-caption text-muted">
+          {{ t("health.ops.generatedAt", { at: formatTime(ops.generatedAt) }) }}
+        </span>
+      </div>
+      <div class="grid grid-cols-2 divide-line-soft sm:grid-cols-3 lg:grid-cols-6 lg:divide-x">
+        <div v-for="tile in opsTiles" :key="tile.key" class="px-4 py-3">
+          <div class="text-caption text-muted">{{ t(tile.labelKey) }}</div>
+          <p class="mt-1 text-body-sm" :class="tile.warn ? 'text-warn' : 'text-ink'">
+            {{ tile.value }}
+          </p>
+          <p v-if="tile.hint" class="text-caption text-muted">{{ tile.hint }}</p>
+        </div>
+      </div>
+      <p
+        v-if="ops.unavailable.length"
+        class="border-t border-line-soft px-4 py-2 text-caption text-muted"
+      >
+        {{ t("health.ops.unavailable", { items: ops.unavailable.join(" / ") }) }}
+      </p>
     </div>
 
     <!-- 系统基线：号池供给与上游结构各占一半；两块都没数据时整条不渲染 -->
@@ -851,6 +1113,19 @@ onMounted(() => {
         {{ allSelected ? t("health.action.clear") : t("health.action.selectAll") }}
       </button>
 
+      <!-- 一键处置全部可自动项：不依赖勾选，省掉「先全选再点批量」那一步 -->
+      <button
+        v-if="autoCount"
+        type="button"
+        class="inline-flex items-center gap-1.5 rounded-control border border-brand/30 bg-brand-soft px-3 py-2 text-body-sm font-medium text-brand-dark disabled:opacity-60"
+        :disabled="busy === 'bulk'"
+        :title="t('health.action.bulkActAllHint')"
+        @click="() => bulkAct('all')"
+      >
+        <Zap :size="14" :stroke-width="1.9" />
+        {{ t("health.action.bulkActAll", { count: autoCount }) }}
+      </button>
+
       <div v-if="anySelected" class="ml-auto flex flex-wrap items-center gap-2">
         <span class="text-body-sm text-muted">
           {{ t("health.action.selected", { count: selected.size }) }}
@@ -860,7 +1135,7 @@ onMounted(() => {
           class="inline-flex items-center gap-1.5 rounded-control border border-brand/30 bg-brand-soft px-3 py-2 text-body-sm font-medium text-brand-dark disabled:opacity-60"
           :disabled="busy === 'bulk'"
           :title="t('health.action.bulkActHint')"
-          @click="bulkAct"
+          @click="() => bulkAct()"
         >
           <Zap :size="14" :stroke-width="1.9" />
           {{ t("health.action.bulkAct") }}
@@ -950,14 +1225,20 @@ onMounted(() => {
                 </div>
                 <h3 class="mt-1.5 text-body font-semibold text-ink">{{ event.title }}</h3>
                 <p class="mt-1 text-body-sm leading-relaxed text-ink-soft">{{ event.detail }}</p>
-                <p v-if="event.autoAttempts" class="mt-1 text-caption leading-relaxed text-muted">
+                <p
+                  v-if="event.autoManual || event.autoAttempts"
+                  class="mt-1 text-caption leading-relaxed"
+                  :class="event.autoManual ? 'text-warn' : 'text-muted'"
+                >
                   {{
-                    event.autoRetryAt
-                      ? t("health.retry.waiting", {
-                          count: event.autoAttempts,
-                          time: formatClock(event.autoRetryAt),
-                        })
-                      : t("health.retry.due", { count: event.autoAttempts })
+                    event.autoManual
+                      ? t("health.retry.manual", { count: event.autoAttempts })
+                      : event.autoRetryAt
+                        ? t("health.retry.waiting", {
+                            count: event.autoAttempts,
+                            time: formatClock(event.autoRetryAt),
+                          })
+                        : t("health.retry.due", { count: event.autoAttempts })
                   }}
                 </p>
               </div>
@@ -994,6 +1275,17 @@ onMounted(() => {
                   class="animate-spin"
                 />
                 {{ action.label }}
+              </button>
+
+              <button
+                v-if="event.accountId"
+                type="button"
+                class="inline-flex items-center gap-1.5 rounded-control border border-line px-3 py-1.5 text-body-sm text-ink-soft transition-colors hover:border-line-strong hover:text-ink"
+                :title="t('health.timeline.hint')"
+                @click="openTimeline(event)"
+              >
+                <History :size="13" :stroke-width="1.8" />
+                {{ t("health.timeline.open") }}
               </button>
 
               <button
@@ -1063,5 +1355,12 @@ onMounted(() => {
         </div>
       </article>
     </div>
+
+    <AccountTimelineDialog
+      :open="timelineTarget.open"
+      :account-id="timelineTarget.accountId || null"
+      :account-name="timelineTarget.name"
+      @close="timelineTarget.open = false"
+    />
   </div>
 </template>

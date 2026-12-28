@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { CheckCircle2, CircleAlert, Loader2, RotateCcw, X } from "lucide-vue-next";
+import { CheckCircle2, CircleAlert, Loader2, PauseCircle, RotateCcw, X } from "lucide-vue-next";
 import { t } from "../lib/i18n";
 import { api } from "../api";
 import {
@@ -32,7 +32,8 @@ const rows = computed(() =>
       running: 0,
       queued: 1,
       failed: 2,
-      ok: 3,
+      interrupted: 3,
+      ok: 4,
     };
     const byStatus = rank[a.status] - rank[b.status];
     if (byStatus) return byStatus;
@@ -52,6 +53,7 @@ const STATUS_KEY = {
   running: "tasks.statusRunning",
   ok: "tasks.statusOk",
   failed: "tasks.statusFailed",
+  interrupted: "tasks.statusInterrupted",
 } as const;
 
 const TABS = computed(() => [
@@ -195,6 +197,11 @@ watch(taskDrawerTab, (tab) => {
                   :size="13"
                   class="shrink-0 text-danger"
                 />
+                <PauseCircle
+                  v-else-if="item.status === 'interrupted'"
+                  :size="13"
+                  class="shrink-0 text-warn"
+                />
                 <CheckCircle2 v-else :size="13" class="shrink-0 text-brand" />
                 <span class="min-w-0 flex-1 truncate text-body-sm text-ink">{{ item.title }}</span>
                 <span class="shrink-0 text-micro tabular-nums text-muted">
@@ -207,9 +214,11 @@ watch(taskDrawerTab, (tab) => {
                   :class="
                     item.status === 'failed'
                       ? 'text-danger'
-                      : item.status === 'ok'
-                        ? 'text-brand-dark'
-                        : 'text-muted'
+                      : item.status === 'interrupted'
+                        ? 'text-warn'
+                        : item.status === 'ok'
+                          ? 'text-brand-dark'
+                          : 'text-muted'
                   "
                 >
                   {{ t(STATUS_KEY[item.status]) }}
@@ -222,7 +231,11 @@ watch(taskDrawerTab, (tab) => {
                   {{ item.message }}
                 </span>
                 <button
-                  v-if="item.status === 'failed' && 'retry' in item && item.retry"
+                  v-if="
+                    (item.status === 'failed' || item.status === 'interrupted') &&
+                    'retry' in item &&
+                    item.retry
+                  "
                   type="button"
                   class="ml-auto inline-flex shrink-0 items-center gap-1 rounded-badge border border-line px-1.5 py-0.5 text-micro text-ink-soft transition-colors hover:border-line-strong hover:text-ink"
                   @click="retryTask(item.id)"

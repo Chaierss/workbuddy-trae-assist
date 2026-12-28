@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 
 from chaierww.domain.restore import (
     PENDING_NAME,
     RESULT_NAME,
+    RestoreError,
     apply_pending_restore,
     cancel_pending,
     read_pending,
+    rehearse_restore,
     stage_restore,
 )
 
@@ -85,3 +88,58 @@ def test_cancel_pending(tmp_path):
     cancel_pending(tmp_path)
     assert read_pending(tmp_path) is None
     assert apply_pending_restore(tmp_path) is None
+
+
+def test_rehearse_restores_into_temp_and_leaves_live_files_alone(tmp_path):
+    (tmp_path / "preferences.json").write_bytes(b"current")
+    _snapshot(tmp_path, payload=b"from-backup")
+
+    report = rehearse_restore(tmp_path, "snap-1")
+    assert report["ok"] is True
+    assert report["snapshotId"] == "snap-1"
+    assert [item["name"] for item in report["items"]] == ["preferences.json"]
+    assert report["items"][0]["ok"] is True
+    # 演练绝不碰现网：文件原样、没有登记恢复意图。
+    assert (tmp_path / "preferences.json").read_bytes() == b"current"
+    assert not (tmp_path / PENDING_NAME).exists()
+    assert not (tmp_path / RESULT_NAME).exists()
+
+
+def test_rehearse_reports_hash_mismatch_per_item(tmp_path):
+    _snapshot(tmp_path, break_hash=True)
+
+    report = rehearse_restore(tmp_path, "snap-1")
+    assert report["ok"] is False
+    item = report["items"][0]
+    assert item["ok"] is False
+    assert item["stage"] == "校验"
+    assert "sha256" in item["detail"]
+
+
+def test_rehearse_runs_sqlite_integrity_check(tmp_path):
+    directory = tmp_path / "backups" / "global" / "snap-db"
+    directory.mkdir(parents=True)
+    db = directory / "chaierww.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE t (x INTEGER)")
+    conn.execute("INSERT INTO t VALUES (1)")
+    conn.commit()
+    conn.close()
+    manifest = {
+        "scope": "global",
+        "files": [{"name": "chaierww.db", "sha256": _digest(db.read_bytes())}],
+    }
+    (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    report = rehearse_restore(tmp_path, "snap-db")
+    assert report["ok"] is True
+    assert "integrity_check 通过" in report["items"][0]["detail"]
+
+
+def test_rehearse_rejects_unknown_snapshot(tmp_path):
+    try:
+        rehearse_restore(tmp_path, "nope")
+    except RestoreError as exc:
+        assert "不存在" in str(exc)
+    else:  # pragma: no cover - 失败信息更直观
+        raise AssertionError("不存在的备份不该演练出报告")

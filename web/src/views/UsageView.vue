@@ -47,6 +47,8 @@ import {
   type ActivityRewards,
   type ConversationMessage,
   type ConversationUsage,
+  type NetValueReport,
+  type NetValueRow,
   type RequestRow,
   type UsageSummary,
   type UsageTurnBrief,
@@ -1078,6 +1080,48 @@ function rewardDayLabel(day: string, reward: number): string {
   return `${day} · ${formatAmount(reward)}`;
 }
 
+// ---------- 净收益（活动收益 − 积分消耗） ----------
+/** 算不出来的行留 null 并给原因；界面显示「—」与原因，绝不写 0。 */
+const netValue = ref<NetValueReport | null>(null);
+const netValueLoading = ref(true);
+const netValueError = ref("");
+
+async function loadNetValue(): Promise<void> {
+  netValueLoading.value = true;
+  netValueError.value = "";
+  try {
+    netValue.value = await api.usageNetValue(7);
+  } catch (cause) {
+    netValueError.value = (cause as Error).message;
+  } finally {
+    netValueLoading.value = false;
+  }
+}
+
+/** 排行只铺前 5 个号；其余用 totals 里的一句话带过。 */
+const netTop = computed(() => (netValue.value?.rows ?? []).slice(0, 5));
+
+/** 行内说明：异常给依据，样本不足给天数，其它原因照后端原文。 */
+function netRowNote(row: NetValueRow): string {
+  if (row.spike) {
+    return t("usage.net.spikeDetail", {
+      today: formatAmount(row.spentToday ?? 0),
+      baseline: formatAmount(row.baseline ?? 0),
+      days: row.baselineDays,
+      ratio: netValue.value?.ratio ?? 3,
+    });
+  }
+  if (row.note === "样本不足") {
+    return t("usage.net.notEnough", { days: row.baselineDays });
+  }
+  return row.note;
+}
+
+function reload(): void {
+  void load(true);
+  void loadNetValue();
+}
+
 // ---------- 加载 ----------
 
 async function load(refresh = false): Promise<void> {
@@ -1097,6 +1141,7 @@ async function load(refresh = false): Promise<void> {
 onMounted(() => {
   void load();
   void loadRewards();
+  void loadNetValue();
 });
 </script>
 
@@ -1117,7 +1162,7 @@ onMounted(() => {
           type="button"
           class="inline-flex items-center gap-1.5 rounded-control border border-line bg-surface px-3 py-2 text-body-sm text-ink-soft transition-colors hover:border-line-strong hover:text-ink disabled:opacity-60"
           :disabled="busy"
-          @click="load(true)"
+          @click="reload"
         >
           <RefreshCw :size="14" :stroke-width="1.9" :class="busy ? 'animate-spin' : ''" />
           {{ t("common.refresh") }}
@@ -1231,6 +1276,111 @@ onMounted(() => {
           <span class="shrink-0 font-medium tabular-nums">{{ formatAmount(row.reward) }}</span>
         </RouterLink>
       </div>
+    </SectionCard>
+
+    <!-- 净收益：收益减消耗，两端同平台账本；算不出来的号给原因，不给 0。 -->
+    <SectionCard
+      v-if="view === 'overview'"
+      class="mt-4"
+      :title="t('usage.net.title')"
+      :subtitle="t('usage.net.hint')"
+    >
+      <div v-if="netValueLoading" class="space-y-1">
+        <Skeleton variant="row" :lines="2" />
+      </div>
+      <div
+        v-else-if="netValueError"
+        class="flex flex-wrap items-center gap-2 text-body-sm text-danger"
+      >
+        <span class="min-w-0 flex-1">{{ t("usage.net.error", { message: netValueError }) }}</span>
+        <button
+          type="button"
+          class="inline-flex shrink-0 items-center rounded-badge border border-line px-2 py-1 text-caption text-ink-soft transition-colors hover:border-line-strong hover:text-ink"
+          @click="loadNetValue"
+        >
+          {{ t("common.retry") }}
+        </button>
+      </div>
+      <div v-else-if="!netValue || !netValue.rows.length" class="text-body-sm text-muted">
+        {{ t("usage.net.empty") }}
+      </div>
+      <template v-else>
+        <div class="flex flex-wrap items-end gap-x-6 gap-y-3">
+          <div>
+            <div class="text-caption text-muted">{{ t("usage.net.net") }}</div>
+            <div
+              class="mt-0.5 font-ledger text-metric font-semibold leading-none"
+              :class="netValue.totals.net < 0 ? 'text-danger' : 'text-ink'"
+            >
+              {{ formatAmount(netValue.totals.net) }}
+            </div>
+          </div>
+          <div>
+            <div class="text-caption text-muted">{{ t("usage.net.earned") }}</div>
+            <div class="mt-0.5 text-title font-semibold leading-none text-ink">
+              {{ formatAmount(netValue.totals.earned) }}
+            </div>
+          </div>
+          <div>
+            <div class="text-caption text-muted">{{ t("usage.net.spent") }}</div>
+            <div class="mt-0.5 text-title font-semibold leading-none text-ink">
+              {{ formatAmount(netValue.totals.spent) }}
+            </div>
+          </div>
+          <div v-if="netValue.totals.skipped" class="text-caption text-muted">
+            {{ t("usage.net.skipped", { count: netValue.totals.skipped }) }}
+          </div>
+        </div>
+
+        <ul class="mt-3 divide-y divide-line-soft">
+          <li
+            v-for="row in netTop"
+            :key="row.accountId"
+            class="flex flex-wrap items-baseline gap-x-2 gap-y-1 py-1.5 text-body-sm"
+          >
+            <RouterLink
+              :to="`${scopedPath('/accounts')}?account=${row.accountId}`"
+              class="max-w-[12rem] truncate font-medium text-ink transition-colors hover:text-brand-dark"
+            >
+              {{ row.displayName }}
+            </RouterLink>
+            <span class="text-caption text-muted">
+              {{ PLATFORM_LABEL[row.platform] ?? row.platform }}
+            </span>
+            <span
+              class="font-ledger tabular-nums"
+              :class="
+                row.net === null
+                  ? 'text-muted'
+                  : row.net < 0
+                    ? 'text-danger'
+                    : 'text-brand-dark'
+              "
+            >
+              {{ row.net === null ? "—" : formatAmount(row.net) }}
+            </span>
+            <span class="text-caption text-muted">
+              {{
+                t("usage.net.rowMeta", {
+                  earned: formatAmount(row.earned),
+                  spent: row.spent === null ? "—" : formatAmount(row.spent),
+                })
+              }}
+            </span>
+            <span
+              v-if="netRowNote(row)"
+              class="text-caption"
+              :class="row.spike ? 'text-warn' : 'text-muted'"
+            >
+              {{ netRowNote(row) }}
+            </span>
+          </li>
+        </ul>
+
+        <p class="mt-2 text-caption leading-relaxed text-muted">
+          {{ t("usage.net.caveat") }}
+        </p>
+      </template>
     </SectionCard>
 
     <div

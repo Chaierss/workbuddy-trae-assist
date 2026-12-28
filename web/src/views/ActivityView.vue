@@ -62,10 +62,13 @@ import { t, type MessageKey } from "../lib/i18n";
 import { refreshOnboardingSignals } from "../lib/onboarding";
 import {
   api,
+  formatTime,
   type AccountActivities,
   type ActivityCampaign,
   type ActivityCatalogEntry,
   type ActivityDeadline,
+  type ActivityFailure,
+  type ActivityFailureReason,
   type ActivityItem,
   type ActivityRunReport,
   type ActivityState,
@@ -625,6 +628,94 @@ async function loadToday(force = false): Promise<void> {
  */
 const failedToday = computed(() => activityToday.value?.failed ?? null);
 
+/**
+ * 今日失败清单：把「失败 N 项」摊开成一条条可勾选的明细。
+ * 明细来自后端 `activityToday.failures`，与补跑接口是同一份判定，
+ * 所以这里回传的就是后端认的组合，不会出现「勾了却被告知不可重跑」。
+ */
+const failures = computed(() => activityToday.value?.failures ?? []);
+const failOpen = ref(false);
+const failedSelected = ref<Set<string>>(new Set());
+
+/** 失败分类 → 标签；顺序固定（先凭据、再网络，最后未知），计数为 0 的类不占位。 */
+const FAILURE_REASON_ORDER: ActivityFailureReason[] = [
+  "credential",
+  "network",
+  "upstream",
+  "business",
+  "unknown",
+];
+const FAILURE_REASON_LABEL: Record<ActivityFailureReason, MessageKey> = {
+  credential: "activity.failureReason.credential",
+  network: "activity.failureReason.network",
+  upstream: "activity.failureReason.upstream",
+  business: "activity.failureReason.business",
+  unknown: "activity.failureReason.unknown",
+};
+
+/** 分类旁的下一步提示：先告诉用户「这一类重跑有没有用」，再让他点按钮。 */
+const FAILURE_REASON_HINT: Record<ActivityFailureReason | "all", MessageKey> = {
+  all: "activity.failureHint.all",
+  credential: "activity.failureHint.credential",
+  network: "activity.failureHint.network",
+  upstream: "activity.failureHint.upstream",
+  business: "activity.failureHint.business",
+  unknown: "activity.failureHint.unknown",
+};
+
+/** 当前按哪一类看：all = 全部。点某一类就只看该类，并只补跑该类。 */
+const failureReasonFilter = ref<ActivityFailureReason | "all">("all");
+
+/** 分类计数直接用后端给的，前端不再判一次，避免两处口径不一致。 */
+const failureReasonChips = computed(() =>
+  FAILURE_REASON_ORDER.map((reason) => ({
+    reason,
+    count: activityToday.value?.failureReasons?.[reason] ?? 0,
+  })).filter((item) => item.count > 0),
+);
+
+/** 当前分类下的条目：列表、勾选全选与「补跑这一类」都基于它。 */
+const shownFailures = computed(() =>
+  failureReasonFilter.value === "all"
+    ? failures.value
+    : failures.value.filter((item) => item.reason === failureReasonFilter.value),
+);
+
+function failureId(item: ActivityFailure): string {
+  return `${item.accountId}|${item.key}`;
+}
+
+function toggleFailure(item: ActivityFailure): void {
+  const next = new Set(failedSelected.value);
+  const id = failureId(item);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  failedSelected.value = next;
+}
+
+function toggleAllFailures(): void {
+  const shown = new Set(shownFailures.value.map(failureId));
+  const allPicked = shownFailures.value.every((item) => failedSelected.value.has(failureId(item)));
+  failedSelected.value = allPicked ? new Set() : shown;
+}
+
+/** 失败清单变了（补跑后刷新、切日）就把已经不存在的勾选剪掉。 */
+watch(failures, (list) => {
+  if (!failedSelected.value.size) return;
+  const alive = new Set(list.map(failureId));
+  failedSelected.value = new Set(
+    [...failedSelected.value].filter((id) => alive.has(id)),
+  );
+});
+
+/** 当前分类下已经没有条目时退回「全部」，避免停在一个永远筛空的分类上。 */
+watch(failureReasonChips, (chips) => {
+  if (failureReasonFilter.value === "all") return;
+  if (!chips.some((item) => item.reason === failureReasonFilter.value)) {
+    failureReasonFilter.value = "all";
+  }
+});
+
 /** 截止雷达：只读本地快照；读不到就整块不显示，不编造到期信息。 */
 async function loadDeadlines(): Promise<void> {
   try {
@@ -643,17 +734,20 @@ async function loadCatalogVersion(): Promise<void> {
   }
 }
 
-/** 失败重跑：只跑今天最近一次确实失败的项，后端会过滤掉不合法组合。 */
+/** 失败重跑：省略 items = 今天全部失败项；给 items 时只跑勾选的组合。 */
 const rerunBusy = ref(false);
 
-async function rerunFailed(): Promise<void> {
-  if (rerunBusy.value || busy.value) return;
+async function rerunPicked(items?: Array<{ accountId: string; key: string }>): Promise<void> {
+  if (rerunBusy.value || busy.value || running.value) return;
   rerunBusy.value = true;
   try {
-    const report = await api.rerunActivities();
+    const report = await api.rerunActivities(items);
     runReport.value = report;
     if (report.rerun) {
       toastSuccess(t("activity.rerunDone", { count: report.rerun }));
+      failedSelected.value = new Set();
+    } else if (report.ignored) {
+      pushToast(t("activity.rerunIgnored", { count: report.ignored }));
     } else {
       pushToast(t("activity.rerunNone"));
     }
@@ -664,6 +758,27 @@ async function rerunFailed(): Promise<void> {
   } finally {
     rerunBusy.value = false;
   }
+}
+
+function rerunFailed(): void {
+  void rerunPicked();
+}
+
+/** 勾选了就跑勾选的；没勾就补当前分类（分类为「全部」时即全部）。 */
+function rerunSelected(): void {
+  const chosen = shownFailures.value.filter((item) =>
+    failedSelected.value.has(failureId(item)),
+  );
+  const targets = chosen.length ? chosen : shownFailures.value;
+  void rerunPicked(
+    targets.length
+      ? targets.map((item) => ({ accountId: item.accountId, key: item.key }))
+      : undefined,
+  );
+}
+
+function rerunOne(item: ActivityFailure): void {
+  void rerunPicked([{ accountId: item.accountId, key: item.key }]);
 }
 
 /** 手动项做完后回查：重新检测全部账号，成功才提示「已重新检测」。 */
@@ -1064,6 +1179,143 @@ const runReportView = computed(() =>
               : t("activity.rerun")
         }}
       </button>
+    </div>
+
+    <!--
+      今日失败清单：只把「失败 N 项」摊开成可勾选的明细。
+      明细与补跑接口同一份判定，勾哪条就只跑哪条；不打上游的项不会出现在这里。
+    -->
+    <div
+      v-if="failures.length"
+      class="mt-3 overflow-hidden rounded-card border border-warn/30 bg-surface shadow-card"
+    >
+      <div class="flex flex-wrap items-center gap-2 px-4 py-2.5">
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 text-body-sm font-medium text-ink"
+          :aria-expanded="failOpen"
+          @click="failOpen = !failOpen"
+        >
+          <ChevronDown
+            :size="14"
+            :stroke-width="2"
+            class="text-muted transition-transform"
+            :class="failOpen ? '' : '-rotate-90'"
+          />
+          {{ t("activity.failures.title", { count: failures.length }) }}
+        </button>
+        <span class="hidden text-caption text-muted sm:inline">
+          {{ t("activity.failures.hint") }}
+        </span>
+        <div class="ml-auto flex items-center gap-2.5">
+          <button
+            v-if="failOpen"
+            type="button"
+            class="text-caption text-muted transition-colors hover:text-ink"
+            @click="toggleAllFailures"
+          >
+            {{
+              shownFailures.every((item) => failedSelected.has(failureId(item)))
+                ? t("activity.failures.clear")
+                : t("activity.failures.selectAll")
+            }}
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-control border border-warn/40 bg-warn-soft px-3 py-1.5 text-caption font-medium text-warn transition-colors hover:border-warn/60 disabled:opacity-60"
+            :disabled="rerunBusy || busy || running"
+            @click="rerunSelected"
+          >
+            <Loader2 v-if="rerunBusy" :size="12" class="animate-spin" />
+            <RotateCcw v-else :size="12" :stroke-width="1.9" />
+            {{
+              failedSelected.size
+                ? t("activity.failures.rerunSelected", { count: failedSelected.size })
+                : failureReasonFilter === "all"
+                  ? t("activity.failures.rerunAll")
+                  : t("activity.failures.rerunGroup", { count: shownFailures.length })
+            }}
+          </button>
+        </div>
+      </div>
+
+      <!-- 按失败类型聚合：凭据类重跑不会好，先重登；网络类才值得再试一次 -->
+      <div
+        v-if="failOpen && failureReasonChips.length > 1"
+        class="flex flex-wrap items-center gap-1.5 border-t border-line-soft px-4 py-2"
+      >
+        <button
+          type="button"
+          class="rounded-full border px-2.5 py-0.5 text-caption transition-colors"
+          :class="
+            failureReasonFilter === 'all'
+              ? 'border-warn/40 bg-warn-soft text-warn'
+              : 'border-line bg-surface text-muted hover:text-ink'
+          "
+          @click="failureReasonFilter = 'all'"
+        >
+          {{ t("activity.failures.allReasons", { count: failures.length }) }}
+        </button>
+        <button
+          v-for="chip in failureReasonChips"
+          :key="chip.reason"
+          type="button"
+          class="rounded-full border px-2.5 py-0.5 text-caption transition-colors"
+          :class="
+            failureReasonFilter === chip.reason
+              ? 'border-warn/40 bg-warn-soft text-warn'
+              : 'border-line bg-surface text-muted hover:text-ink'
+          "
+          @click="failureReasonFilter = chip.reason"
+        >
+          {{ t(FAILURE_REASON_LABEL[chip.reason]) }} {{ chip.count }}
+        </button>
+        <span class="ml-auto text-caption text-muted">
+          {{ t(FAILURE_REASON_HINT[failureReasonFilter]) }}
+        </span>
+      </div>
+
+      <ul
+        v-if="failOpen"
+        class="max-h-[300px] divide-y divide-line-soft overflow-y-auto border-t border-line-soft"
+      >
+        <li
+          v-for="item in shownFailures"
+          :key="failureId(item)"
+          class="flex items-start gap-2 px-4 py-2 text-body-sm"
+        >
+          <input
+            type="checkbox"
+            class="mt-1 size-3.5 shrink-0 accent-brand"
+            :checked="failedSelected.has(failureId(item))"
+            :aria-label="t('activity.failures.pick', { title: item.title, name: item.displayName })"
+            @change="toggleFailure(item)"
+          />
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span class="font-medium text-ink">{{ item.title }}</span>
+              <span class="text-caption text-muted">{{ item.displayName }}</span>
+              <span
+                class="rounded-full border border-line px-1.5 py-px text-micro text-muted"
+              >
+                {{ t(FAILURE_REASON_LABEL[item.reason]) }}
+              </span>
+              <span v-if="item.at" class="text-caption text-muted">{{ formatTime(item.at) }}</span>
+            </div>
+            <p class="mt-0.5 break-words text-caption text-danger">
+              {{ item.message || t("activity.failures.unknownReason") }}
+            </p>
+          </div>
+          <button
+            type="button"
+            class="shrink-0 rounded-control px-1.5 py-0.5 text-caption text-muted transition-colors hover:bg-warn-soft hover:text-warn disabled:opacity-50"
+            :disabled="rerunBusy || busy || running"
+            @click="rerunOne(item)"
+          >
+            {{ t("activity.failures.rerunOne") }}
+          </button>
+        </li>
+      </ul>
     </div>
 
     <!-- 只有一张卡不等于加载失败：Trae 侧目前确实只有签到可自动化 -->

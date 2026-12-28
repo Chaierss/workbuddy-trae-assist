@@ -33,6 +33,7 @@ import AnimatedNumber from "../components/AnimatedNumber.vue";
 import ConfirmDialog from "../components/ConfirmDialog.vue";
 import CredentialDiagnoseDialog from "../components/CredentialDiagnoseDialog.vue";
 import CredentialHistoryDialog from "../components/CredentialHistoryDialog.vue";
+import AccountTimelineDialog from "../components/AccountTimelineDialog.vue";
 import StabilityDrawer from "../components/stability/StabilityDrawer.vue";
 import EmptyState from "../components/EmptyState.vue";
 import NoteDialog from "../components/NoteDialog.vue";
@@ -84,6 +85,18 @@ import {
 import { track } from "../lib/metrics";
 import { openSwitch, switchFlow } from "../lib/switchFlow";
 import { localeTag, t, type MessageKey } from "../lib/i18n";
+import {
+  ABNORMAL_ORDER,
+  GROUP_NONE,
+  LOW_CREDITS,
+  abnormalKinds,
+  buildIndex,
+  filterAccounts,
+  platformLabel,
+  type AbnormalKind as AccountAbnormalKind,
+  type AccountFilterState,
+  type FilterContext,
+} from "../lib/accountFilter";
 import { pushToast, toastError, toastSuccess } from "../lib/toast";
 import { rememberCheckup } from "../lib/poolPulse";
 import { runTask } from "../stores/tasks";
@@ -92,7 +105,6 @@ const keyword = ref("");
 const sortBy = ref<"recent" | "name" | "credits" | "expiry" | "activity">("recent");
 const platformFilter = ref<"all" | "workbuddy" | "trae">("all");
 /** 分组筛选：空串 = 全部分组，GROUP_NONE = 未分组，其余是分组名本身。 */
-const GROUP_NONE = "__none__";
 const groupFilter = ref("");
 const importing = ref(false);
 const exporting = ref(false);
@@ -118,6 +130,13 @@ const onlyAuto = ref(false);
  */
 const onlyAbnormal = ref(false);
 
+/**
+ * 异常分型：把「只看异常」拆成 5 类，点某一类就只看这一类。
+ * 判定字段与「只看异常」、健康中心、凭据体检完全同源，不另算一套口径。
+ */
+type AbnormalKind = AccountAbnormalKind;
+const abnormalKind = ref<AbnormalKind | "">("");
+
 /** 登录态筛选：与凭据风险筛选独立叠加，四态 + 全部。 */
 type LoginFilter = "" | "valid" | "expiring" | "invalid" | "blocked";
 const loginFilter = ref<LoginFilter>("");
@@ -131,7 +150,6 @@ const loginOptions = computed<Array<{ value: LoginFilter; label: string }>>(() =
 ]);
 
 /** 低积分阈值：低于它算「快用完了」，只做提醒不做判断依据。 */
-const LOW_CREDITS = 100;
 
 /** 列表分页：账号多时不再一次渲染全部卡片。 */
 const PAGE_SIZE = 24;
@@ -149,6 +167,8 @@ interface PoolViewPrefs {
   onlyAuto: boolean;
   /** 只看异常账号（登录 / 凭据 / 续期 / 积分快到期）。 */
   onlyAbnormal: boolean;
+  /** 异常分型：空串 = 不分型，其余只筛这一类。 */
+  abnormalKind: AbnormalKind | "";
   /** 分组筛选：空串 / GROUP_NONE / 分组名。 */
   group: string;
 }
@@ -165,6 +185,9 @@ function readViewPrefs(): void {
     }
     if (typeof data.onlyAuto === "boolean") onlyAuto.value = data.onlyAuto;
     if (typeof data.onlyAbnormal === "boolean") onlyAbnormal.value = data.onlyAbnormal;
+    if ((ABNORMAL_ORDER as string[]).includes(data.abnormalKind ?? "")) {
+      abnormalKind.value = data.abnormalKind as AbnormalKind;
+    }
     if (typeof data.group === "string") groupFilter.value = data.group;
     if (["all", "workbuddy", "trae"].includes(data.platform ?? "")) {
       platformFilter.value = data.platform as PoolViewPrefs["platform"];
@@ -198,21 +221,25 @@ if (route.query.risk === "relogin") {
   riskFilter.value = route.query.risk as RiskKey;
 }
 
-watch([keyword, sortBy, platformFilter, riskFilter, onlyAuto, onlyAbnormal, groupFilter], () => {
-  pageSize.value = PAGE_SIZE;
-  localStorage.setItem(
-    VIEW_KEY,
-    JSON.stringify({
-      keyword: keyword.value,
-      sortBy: sortBy.value,
-      platform: platformFilter.value,
-      risk: riskFilter.value,
-      onlyAuto: onlyAuto.value,
-      onlyAbnormal: onlyAbnormal.value,
-      group: groupFilter.value,
-    } satisfies PoolViewPrefs),
-  );
-});
+watch(
+  [keyword, sortBy, platformFilter, riskFilter, onlyAuto, onlyAbnormal, abnormalKind, groupFilter],
+  () => {
+    pageSize.value = PAGE_SIZE;
+    localStorage.setItem(
+      VIEW_KEY,
+      JSON.stringify({
+        keyword: keyword.value,
+        sortBy: sortBy.value,
+        platform: platformFilter.value,
+        risk: riskFilter.value,
+        onlyAuto: onlyAuto.value,
+        onlyAbnormal: onlyAbnormal.value,
+        abnormalKind: abnormalKind.value,
+        group: groupFilter.value,
+      } satisfies PoolViewPrefs),
+    );
+  },
+);
 
 // 分组被清空或改名后，遗留的筛选值会让列表恒为空：发现筛选值已不存在就退回全部。
 watch(accounts, (list) => {
@@ -271,6 +298,23 @@ const historyDialog = ref<{ open: boolean; account: Account | null }>({
   open: false,
   account: null,
 });
+
+/** 账号时间线弹层：诊断 / 巡检历史里都可跳进来，看这个号都发生过什么。 */
+const timelineDialog = ref<{ open: boolean; account: Account | null }>({
+  open: false,
+  account: null,
+});
+
+function openTimeline(account: Account): void {
+  timelineDialog.value = { open: true, account };
+}
+
+/** 从诊断弹层跳时间线：先收起诊断，避免两层弹层叠在一起。 */
+function openTimelineFromDiagnose(): void {
+  const account = diagnoseDialog.value.account;
+  diagnoseDialog.value.open = false;
+  if (account) openTimeline(account);
+}
 
 function openDiagnose(account: Account): void {
   diagnoseDialog.value = { open: true, account };
@@ -403,6 +447,55 @@ async function runCredentialRenew(accountIds?: string[]): Promise<void> {
   }
 }
 
+/* ---------- 异常分型的批量动作（全部走既有只读 / 白名单接口） ---------- */
+
+const probeBusy = ref(false);
+
+/** 批量续期：只作用于当前这一类的号，与卡片单个续期同一条接口。 */
+async function renewAbnormal(): Promise<void> {
+  const ids = abnormalTargets.value.map((item) => item.id);
+  await runCredentialRenew(ids);
+}
+
+/** 批量只读复检登录态：不续期、不切号，只刷新卡片上的登录结论。 */
+async function probeAbnormal(): Promise<void> {
+  const ids = abnormalTargets.value.map((item) => item.id);
+  if (!ids.length || probeBusy.value) return;
+  probeBusy.value = true;
+  try {
+    const report = await runTask({
+      kind: "login-probe",
+      title: t("tasks.loginProbe"),
+      run: () => api.probeLogin(ids),
+      message: t("tasks.receiptLoginProbe", { count: ids.length }),
+    });
+    pushToast(
+      t("accounts.abnormal.probeDone", {
+        total: report.total,
+        valid: report.valid,
+        invalid: report.invalid,
+        blocked: report.blocked,
+      }),
+    );
+    await refreshAll();
+  } catch (error) {
+    toastError((error as Error).message);
+  } finally {
+    probeBusy.value = false;
+  }
+}
+
+/** 打开诊断：单号进只读诊断弹层，多个号打开号池体检逐条看。 */
+function diagnoseAbnormal(): void {
+  const targets = abnormalTargets.value;
+  if (!targets.length) return;
+  if (targets.length === 1) {
+    openDiagnose(targets[0]);
+    return;
+  }
+  void runPoolCheckup();
+}
+
 /**
  * 解除续期熔断：连续认证失败达到上限后自动续期会暂停，
  * 这里清掉失败计数、把状态退回「未验证」，下一轮巡检即可恢复。
@@ -514,6 +607,26 @@ async function runPoolCheckup(): Promise<void> {
     checkupBusy.value = false;
   }
 }
+
+/**
+ * 侧栏「上次巡检」摘要点进来会带 `?checkup=1`：落到本页后自动跑一轮
+ * 只读巡检并打开结论弹层，省掉「进来再点一次」。
+ *
+ * 消费后立刻清掉 query —— 巡检会真的打上游，刷新页面不能又跑一遍。
+ */
+let checkupDeepLinkDone = false;
+watch(
+  () => [route.query.checkup, accounts.value.length] as const,
+  ([flag, count]) => {
+    if (flag !== "1" || checkupDeepLinkDone || !count) return;
+    checkupDeepLinkDone = true;
+    const query = { ...route.query };
+    delete query.checkup;
+    void router.replace({ query });
+    void runPoolCheckup();
+  },
+  { immediate: true },
+);
 
 /** 一键修复进行中：只锁这颗按钮，巡检与列表操作照常可用。 */
 const repairBusy = ref(false);
@@ -825,142 +938,105 @@ const selectedGapCount = computed(() => {
   return gapAccounts.value.filter((item) => selectedIds.value.has(item.accountId)).length;
 });
 
-const visible = computed(() => {
-  const key = keyword.value.trim().toLowerCase();
-  let list = accounts.value;
+/**
+ * 凭据问题号的 id 集合：筛选循环里用它做 O(1) 判断。
+ * 直接用 `credentialIssueAccounts.includes(item)` 是 O(账号数²) ——
+ * 号池上千条时，每次筛选都会把整个列表扫一遍又一遍。
+ */
+const credentialIssueIds = computed(
+  () => new Set(credentialIssueAccounts.value.map((item) => item.id)),
+);
 
-  if (platformFilter.value !== "all") {
-    list = list.filter((item) => item.platform === platformFilter.value);
-  }
+/* ---------- 异常分型（五类计数 + 按类筛选 + 按类批量动作） ---------- */
 
-  if (groupFilter.value === GROUP_NONE) {
-    list = list.filter((item) => !item.groupName);
-  } else if (groupFilter.value) {
-    list = list.filter((item) => item.groupName === groupFilter.value);
-  }
-
-  if (onlyAuto.value) {
-    // 与 KPI「今日待做」口径一致：检测结果没拉到的账号不放行，不冒充「已做完」。
-    list = list.filter((item) => (activityBriefs.value[item.id]?.automated ?? 0) > 0);
-  }
-
-  if (onlyAbnormal.value) {
-    // 只挑「现在就该看」的号：登录失效 / 设备异常 / 需重登 / 续期熔断 /
-    // 凭据异常（与概览 KPI 同一份集合）/ 积分即将到期。
-    list = list.filter(
-      (item) =>
-        item.loginState === "invalid" ||
-        item.loginState === "blocked" ||
-        item.credentialState === "relogin_required" ||
-        item.credentialAutoPaused ||
-        credentialIssueAccounts.value.includes(item) ||
-        credits.value[item.id]?.expiringSoon === true,
-    );
-  }
-
-  if (loginFilter.value) {
-    list = list.filter((item) => {
-      if (loginFilter.value === "blocked") return item.loginState === "blocked";
-      if (loginFilter.value === "expiring") return item.loginState === "expiring";
-      if (loginFilter.value === "invalid") return item.loginState === "invalid";
-      // 「登录正常」包含 24h 内到期：它们仍然可用，只是需要留意。
-      return item.loginState === "valid" || item.loginState === "expiring";
-    });
-  }
-
-  if (riskFilter.value === "credential") {
-    // 概览 KPI、号池健康卡、这里三处共用同一份集合，数字必须一致。
-    list = list.filter((item) => credentialIssueAccounts.value.includes(item));
-  } else if (riskFilter.value === "usable") {
-    list = list.filter((item) => item.credentialState === "usable");
-  } else if (riskFilter.value === "relogin") {
-    list = list.filter((item) => item.credentialState === "relogin_required");
-  } else if (riskFilter.value === "renew") {
-    const limit = 6 * 3600 * 1000;
-    list = list.filter((item) => {
-      if (!item.credentialRefreshable || !item.credentialExpiresAt) return false;
-      const at = Date.parse(item.credentialExpiresAt);
-      if (Number.isNaN(at)) return false;
-      const left = at - Date.now();
-      return left > 0 && left <= limit;
-    });
-  } else if (riskFilter.value === "expiring") {
-    list = list.filter((item) => credits.value[item.id]?.expiringSoon === true);
-  } else if (riskFilter.value === "low") {
-    list = list.filter((item) => {
-      const info = credits.value[item.id];
-      if (!info?.available || info.error || info.credits === null) return false;
-      return info.credits < LOW_CREDITS;
-    });
-  } else if (riskFilter.value === "today") {
-    // 「今日待做」= 还有可自动 / 需手动做的活动。检测结果没拉到（activityBriefs 空）
-    // 时这条筛选等于空集，而不是把所有账号都放出来 —— 宁可显示空态也不误导。
-    list = list.filter((item) => {
-      const brief = activityBriefs.value[item.id];
-      if (!brief) return false;
-      return brief.automated > 0 || brief.manual > 0;
-    });
-  }
-
-  if (key) {
-    list = list.filter(
-      (item) =>
-        item.displayName.toLowerCase().includes(key) ||
-        item.note.toLowerCase().includes(key) ||
-        item.groupName.toLowerCase().includes(key) ||
-        item.externalId.toLowerCase().includes(key) ||
-        item.platform.toLowerCase().includes(key) ||
-        platformLabel(item.platform).toLowerCase().includes(key),
-    );
-  }
-
-  const creditOf = (id: string) => credits.value[id];
-
-  return [...list].sort((a, b) => {
-    if (sortBy.value === "name") return a.displayName.localeCompare(b.displayName, localeTag());
-
-    if (sortBy.value === "activity") {
-      // 待办多的排前面；未检测到活动的账号沉底，与 credits 的「查不到沉底」一致。
-      const todoOf = (id: string) => {
-        const brief = activityBriefs.value[id];
-        return brief ? brief.automated + brief.manual : -1;
-      };
-      const lv = todoOf(a.id);
-      const rv = todoOf(b.id);
-      if (rv !== lv) return rv - lv;
-      return a.displayName.localeCompare(b.displayName, localeTag());
-    }
-
-    if (sortBy.value === "credits") {
-      // 能查到积分的排前面（降序）；查不到的（null/不可用）沉底。
-      const left = creditOf(a.id);
-      const right = creditOf(b.id);
-      const lv = left?.available && left.credits !== null ? left.credits : -1;
-      const rv = right?.available && right.credits !== null ? right.credits : -1;
-      return rv - lv;
-    }
-
-    if (sortBy.value === "expiry") {
-      // 到期最近的排前面；无到期日的沉底。
-      const left = creditOf(a.id);
-      const right = creditOf(b.id);
-      const lv = left?.available && left.expiresAt ? left.expiresAt : Number.MAX_SAFE_INTEGER;
-      const rv = right?.available && right.expiresAt ? right.expiresAt : Number.MAX_SAFE_INTEGER;
-      return lv - rv;
-    }
-
-    const left = a.lastUsedAt ? Date.parse(a.lastUsedAt) : 0;
-    const right = b.lastUsedAt ? Date.parse(b.lastUsedAt) : 0;
-    return right - left;
-  });
-});
-
-function platformLabel(platform: string): string {
-  if (platform === "trae") return "Trae";
-  if (platform === "workbuddy") return "WorkBuddy";
-  return platform;
+/** 一个号可能同时落进多类（例如设备异常且续期熔断），计数按类分别累加。 */
+function abnormalKindsOf(item: Account): AbnormalKind[] {
+  return abnormalKinds(item, credits.value[item.id]?.expiringSoon === true);
 }
 
+/** 五类计数：基数取号池全部账号，不受搜索 / 平台 / 分组影响，与顶部健康卡同一习惯。 */
+const abnormalCounts = computed(() => {
+  const counts: Record<AbnormalKind, number> = {
+    loginInvalid: 0,
+    loginBlocked: 0,
+    relogin: 0,
+    paused: 0,
+    lowCredits: 0,
+  };
+  for (const item of accounts.value) {
+    for (const kind of abnormalKindsOf(item)) counts[kind] += 1;
+  }
+  return counts;
+});
+
+/** 有异常的号数（按号去重）：为 0 时整条分型条不占位置。 */
+const abnormalTotal = computed(
+  () =>
+    accounts.value.filter(
+      (item) => abnormalKindsOf(item).length > 0 || credentialIssueIds.value.has(item.id),
+    ).length,
+);
+
+/**
+ * 批量动作的作用域：选中某一类就只作用于这一类；只开了「只看异常」时
+ * 作用于五类全集与凭据问题号的并集 —— 和用户眼前看到的列表保持同一口径。
+ */
+const abnormalTargets = computed(() =>
+  accounts.value.filter((item) =>
+    abnormalKind.value
+      ? abnormalKindsOf(item).includes(abnormalKind.value)
+      : abnormalKindsOf(item).length > 0 || credentialIssueIds.value.has(item.id),
+  ),
+);
+
+const ABNORMAL_LABEL: Record<AbnormalKind, MessageKey> = {
+  loginInvalid: "accounts.abnormal.loginInvalid",
+  loginBlocked: "accounts.abnormal.loginBlocked",
+  relogin: "accounts.abnormal.relogin",
+  paused: "accounts.abnormal.paused",
+  lowCredits: "accounts.abnormal.lowCredits",
+};
+
+function abnormalLabel(kind: AbnormalKind): string {
+  return t(ABNORMAL_LABEL[kind]);
+}
+
+/** 点某一类：再点一次取消。分型与「只看异常」互相独立，可叠加。 */
+function toggleAbnormal(kind: AbnormalKind): void {
+  abnormalKind.value = abnormalKind.value === kind ? "" : kind;
+}
+
+/**
+ * 筛选 / 排序走纯函数索引（`lib/accountFilter.ts`）：检索串、异常分型与平台 /
+ * 分组 / 登录态分桶只随账号与积分重建一次；关键字与筛选开关变化时只重跑谓词。
+ */
+function filterContext(): FilterContext {
+  return {
+    credits: credits.value,
+    briefs: activityBriefs.value,
+    credentialIssueIds: credentialIssueIds.value,
+    now: Date.now(),
+    locale: localeTag(),
+  };
+}
+
+const accountIndex = computed(() => buildIndex(accounts.value, filterContext()));
+
+const filterState = computed<AccountFilterState>(() => ({
+  keyword: keyword.value,
+  platform: platformFilter.value,
+  group: groupFilter.value,
+  onlyAuto: onlyAuto.value,
+  onlyAbnormal: onlyAbnormal.value,
+  abnormalKind: abnormalKind.value,
+  login: loginFilter.value,
+  risk: riskFilter.value,
+  sortBy: sortBy.value,
+}));
+
+const visible = computed(() =>
+  filterAccounts(accountIndex.value, filterState.value, filterContext()),
+);
 /** 分页后的卡片：筛选/排序变化时回到第一页。 */
 const shown = computed(() => visible.value.slice(0, pageSize.value));
 const hasMore = computed(() => visible.value.length > pageSize.value);
@@ -1293,6 +1369,7 @@ function resetFilters(): void {
   // 「只看异常 / 只看能自动做」也会把列表筛空，同样要一起还原。
   onlyAbnormal.value = false;
   onlyAuto.value = false;
+  abnormalKind.value = "";
 }
 
 /** 客户端检测：已登录但不在号池的账号（按平台分别判定，避免同 uid 跨平台误判）。 */
@@ -1600,6 +1677,14 @@ onMounted(() => {
   void loadStability();
   void loadDuplicates();
   scrollToFocused();
+  // 侧栏「上次巡检」带着 ?checkup=1 进来：自动跑一轮只读巡检（不续期、不补跑），
+  // 跑完把参数清掉，刷新页面不会重复触发。
+  if (route.query.checkup === "1") {
+    const rest = { ...route.query };
+    delete rest.checkup;
+    void router.replace({ path: route.path, query: rest });
+    void runPoolCheckup();
+  }
 });
 onBeforeUnmount(() => {
   stopRefreshTimer();
@@ -2503,6 +2588,68 @@ const confirmText = computed(() => {
 
     </div>
 
+    <!-- 异常分型：五类计数各点即筛；右侧批量动作只作用于当前这一类，全部走既有接口 -->
+    <div v-if="abnormalTotal" class="mt-3 flex flex-wrap items-center gap-2 text-body-sm">
+      <span class="text-ink-soft">{{ t("accounts.abnormal.label") }}</span>
+      <button
+        v-for="kind in ABNORMAL_ORDER"
+        v-show="abnormalCounts[kind] > 0 || abnormalKind === kind"
+        :key="kind"
+        type="button"
+        class="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 transition-colors"
+        :class="
+          abnormalKind === kind
+            ? 'border-warn/60 bg-warn-soft text-warn'
+            : 'border-line bg-surface text-ink-soft hover:border-warn/40 hover:text-warn'
+        "
+        :aria-pressed="abnormalKind === kind"
+        :title="t('accounts.abnormal.hint')"
+        @click="toggleAbnormal(kind)"
+      >
+        {{ abnormalLabel(kind) }}
+        <span class="tabular-nums">{{ abnormalCounts[kind] }}</span>
+      </button>
+
+      <div
+        v-if="abnormalKind || onlyAbnormal"
+        class="ml-auto flex flex-wrap items-center gap-2"
+      >
+        <span class="text-caption text-muted">
+          {{ t("accounts.abnormal.scope", { count: abnormalTargets.length }) }}
+        </span>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 rounded-control border border-line bg-surface px-2.5 py-1 text-caption text-ink-soft transition-colors hover:border-line-strong hover:text-ink disabled:opacity-60"
+          :disabled="credentialBusy || !abnormalTargets.length"
+          :title="t('accounts.abnormal.renew')"
+          @click="renewAbnormal"
+        >
+          <RefreshCw :size="12" :stroke-width="2" :class="credentialBusy ? 'animate-spin' : ''" />
+          {{ t("accounts.abnormal.renew") }}
+        </button>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 rounded-control border border-line bg-surface px-2.5 py-1 text-caption text-ink-soft transition-colors hover:border-line-strong hover:text-ink disabled:opacity-60"
+          :disabled="probeBusy || !abnormalTargets.length"
+          :title="t('accounts.abnormal.probe')"
+          @click="probeAbnormal"
+        >
+          <ShieldCheck :size="12" :stroke-width="2" :class="probeBusy ? 'animate-pulse' : ''" />
+          {{ t("accounts.abnormal.probe") }}
+        </button>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 rounded-control border border-line bg-surface px-2.5 py-1 text-caption text-ink-soft transition-colors hover:border-line-strong hover:text-ink disabled:opacity-60"
+          :disabled="!abnormalTargets.length"
+          :title="t('accounts.abnormal.diagnose')"
+          @click="diagnoseAbnormal"
+        >
+          <Wrench :size="12" :stroke-width="2" />
+          {{ t("accounts.abnormal.diagnose") }}
+        </button>
+      </div>
+    </div>
+
     <div v-if="riskFilter" class="mt-3 flex items-center gap-2 text-body-sm text-ink-soft">
       <span>{{ t("accounts.health.filterActive") }}</span>
       <button
@@ -2673,6 +2820,14 @@ const confirmText = computed(() => {
       :account-id="diagnoseDialog.account?.id ?? null"
       :account-name="diagnoseDialog.account?.displayName"
       @close="diagnoseDialog.open = false"
+      @timeline="openTimelineFromDiagnose"
+    />
+
+    <AccountTimelineDialog
+      :open="timelineDialog.open"
+      :account-id="timelineDialog.account?.id ?? null"
+      :account-name="timelineDialog.account?.displayName"
+      @close="timelineDialog.open = false"
     />
 
     <CredentialHistoryDialog
