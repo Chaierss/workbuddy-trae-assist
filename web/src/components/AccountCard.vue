@@ -169,6 +169,13 @@ const creditState = computed(() => {
 
 const creditText = computed(() => {
   const info = props.credit;
+  // 凭据已判失效时，积分拉不到就是它的果，别再重复报「查询失败」误导成接口坏了。
+  if (
+    props.account.loginState === "invalid"
+    || props.account.credentialState === "relogin_required"
+  ) {
+    return t("accounts.login.invalid");
+  }
   if (!info) return t("accounts.credit.loading");
   if (!info.available) return t("accounts.credit.unavailable");
   if (info.error) return t("accounts.credit.error");

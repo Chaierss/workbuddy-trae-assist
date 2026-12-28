@@ -107,6 +107,7 @@ def test_disabled_task_never_runs(tmp_path):
     scheduler = _build(tmp_path, recorder)
     scheduler.update("keepalive", enabled=False)
     scheduler.update("checkin", enabled=False, times=["09:00"], jitter_minutes=0)
+    scheduler.update("activity_run", enabled=False)
     scheduler.update("credential_refresh", enabled=False)
     scheduler.update("session_sync", enabled=False)
     scheduler.update("upstream_watch", enabled=False)
@@ -118,12 +119,25 @@ def test_disabled_task_never_runs(tmp_path):
     assert scheduler.due_occurrence(scheduler.get("checkin"), _at(12, 0)) is None
 
 
+def test_rev2_defaults_turn_on_activity_for_existing_install(tmp_path):
+    """老存档里活动是关的：升级后按新默认补开一次；用户之后手动关掉则尊重。"""
+    path = tmp_path / "schedules.json"
+    path.write_text(
+        json.dumps({"tasks": {"activity_run": {"enabled": False}}}), encoding="utf-8"
+    )
+    assert Scheduler(tmp_path, executor=_Recorder()).get("activity_run").enabled is True
+
+    Scheduler(tmp_path, executor=_Recorder()).update("activity_run", enabled=False)
+    assert Scheduler(tmp_path, executor=_Recorder()).get("activity_run").enabled is False
+
+
 def test_multi_times_backfills_only_the_latest_missed(tmp_path):
     """一天多个时点都错过时，只补跑最近一个，不堆积补全部。"""
     recorder = _Recorder()
     scheduler = _build(tmp_path, recorder)
     scheduler.update("keepalive", enabled=True, times=["06:00", "12:00", "18:00"], jitter_minutes=0)
     scheduler.update("checkin", enabled=False)
+    scheduler.update("activity_run", enabled=False)
     scheduler.update("credential_refresh", enabled=False)
     scheduler.update("session_sync", enabled=False)
     scheduler.update("upstream_watch", enabled=False)
@@ -313,11 +327,11 @@ def test_account_scope_is_passed_to_executor(tmp_path):
 
 
 def test_keepalive_and_checkin_are_enabled_by_default(tmp_path):
-    """保活 / 签到默认就开（原先由常规设置的偏好给出同样的默认值），全部活动默认关。"""
+    """保活 / 签到 / 全部活动默认就开。"""
     scheduler = _build(tmp_path)
     assert scheduler.get("keepalive").enabled is True
     assert scheduler.get("checkin").enabled is True
-    assert scheduler.get("activity_run").enabled is False
+    assert scheduler.get("activity_run").enabled is True
 
 
 def test_travel_tasks_are_split_and_default_to_off(tmp_path):
@@ -344,6 +358,7 @@ def test_travel_tasks_run_independently_at_their_own_times(tmp_path):
     scheduler = _build(tmp_path, recorder, now=_at(9, 30))
     scheduler.update("keepalive", enabled=False)
     scheduler.update("checkin", enabled=False)
+    scheduler.update("activity_run", enabled=False)
     scheduler.update("credential_refresh", enabled=False)
     scheduler.update("session_sync", enabled=False)
     scheduler.update("upstream_watch", enabled=False)

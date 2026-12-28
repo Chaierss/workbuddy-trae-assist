@@ -71,7 +71,7 @@ def write_schedules(path: Path, payload: dict[str, Any]) -> None:
 #: session_sync = 会话镜像的只读采集（不写客户端）；
 #: upstream_watch = 上游客户端版本与登录态结构指纹探测（只读，每日一次）；
 #: pool_supply = 号池供给指标聚合（只读，定期检查健康数与库存天数）；
-#: health_auto = 健康中心的自动处置（续期 / 补跑，两个开关都在常规设置里，默认关）。
+#: health_auto = 健康中心的自动处置（续期 / 补跑；两个动作在常规设置里默认开，可单独关）。
 #: 拆成两个旅行任务是因为派出后猫要在路上待一段时间，同一次执行里做不完两件事。
 TASK_KEYS: tuple[str, ...] = (
     "keepalive",
@@ -203,20 +203,28 @@ def _jitter_offset(day: datetime, key: str, time_text: str, jitter: int) -> int:
     return int.from_bytes(digest[:4], "big") % (2 * jitter + 1) - jitter
 
 
-#: 默认开启的任务。保活 / 签到是「默认就该在跑」的日常动作（原先由常规设置里的
-#: 同名偏好开关给出同样的默认值），所以这里也默认开；全部活动是重动作，默认关。
+#: 默认开启的任务。保活 / 签到 / 全部活动都是「默认就该在跑」的日常动作，
+#: 所以这里默认开（活动属于重动作，但失败项只在可重试时补跑一次，不会反复打上游）。
 #: 凭据续期默认开：它只在到期前 30 分钟才发请求，日常轮次基本是空跑。
 #: 上游雷达与供给聚合都是只读本地动作，默认开；前者每天一次，后者每 30 分钟一次。
-#: 健康中心自动处置默认开「任务」但默认关「动作」：执行体先读偏好，两个开关都没开就空跑。
+#: 健康中心自动处置的任务与「续期 / 补跑」两个动作默认都开，执行体仍先读偏好，
+#: 用户在常规设置里关掉任一动作就只跑另一个。
 _DEFAULT_ENABLED: tuple[str, ...] = (
     "keepalive",
     "checkin",
+    "activity_run",
     "credential_refresh",
     "session_sync",
     "upstream_watch",
     "pool_supply",
     "health_auto",
 )
+
+#: 默认值版本。老存档里 `enabled` 是逐任务落盘的，改 `_DEFAULT_ENABLED` 对
+#: 已安装用户不生效；这里用一次性的版本号把「后来才决定默认开」的任务补开。
+#: rev 2：活动从「默认关」改为「默认开」（用户仍可手动关）。
+DEFAULTS_REV = 2
+_REV2_ENABLED: tuple[str, ...] = ("activity_run",)
 
 
 def _default_tasks() -> dict[str, TaskSpec]:
@@ -302,6 +310,15 @@ class Scheduler:
             # 时点里若有非法项，读盘时直接丢弃，避免一条坏数据让整个调度器停摆。
             safe_times = _safe_times(tasks[key].times)
             tasks[key] = replace(tasks[key], times=safe_times or _DEFAULT_TIMES[key])
+        # 一次性把 rev2 起才默认开的任务补开；已经存在但用户自己关掉的任务不动。
+        try:
+            rev = int(raw.get("defaultsRev") or 1)
+        except (TypeError, ValueError):
+            rev = 1
+        if rev < DEFAULTS_REV:
+            for key in _REV2_ENABLED:
+                if key in tasks:
+                    tasks[key] = replace(tasks[key], enabled=True)
         return tasks
 
     def _write(self) -> None:
@@ -311,6 +328,7 @@ class Scheduler:
             payload["tasks"] = {
                 key: spec.payload() for key, spec in self._tasks.items()
             }
+            payload["defaultsRev"] = DEFAULTS_REV
             write_schedules(self._file, payload)
 
     # ---------- 查询 ----------
