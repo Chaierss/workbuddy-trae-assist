@@ -90,38 +90,6 @@ jobs:
       # 语义色对比度门禁：浅色 / 深色都按 WCAG AA 4.5:1 校验。
       - run: npm run check:contrast
 
-  e2e:
-    name: E2E (Playwright)
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: web
-    env:
-      # 与本地 .env 无关的固定端口：避免和开发中的实例抢 57910。
-      E2E_API_PORT: "57930"
-      E2E_WEB_PORT: "57931"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install -e ".."
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - run: npm ci
-      - run: npx playwright install --with-deps chromium
-      - run: npm run test:e2e
-      # 失败截图 / trace / 视频都归档：CI 上定位问题不必再本地复跑一遍。
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: playwright-results
-          path: web/test-results
-          retention-days: 7
-
   keel:
     name: Keel gates (four-pillar + preflight)
     runs-on: ubuntu-latest
@@ -185,6 +153,10 @@ jobs:
     defaults:
       run:
         working-directory: web
+    env:
+      # 固定端口：runner 上没有 57910 的实例，但显式指定免得和 runner 预装服务撞端口。
+      E2E_API_PORT: "57930"
+      E2E_WEB_PORT: "57931"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -201,3 +173,10 @@ jobs:
       # 无头模式跑的是独立的 headless shell，必须显式装；只装 chromium 会缺可执行文件。
       - run: npx playwright install chromium chromium-headless-shell
       - run: npm run test:e2e
+      # 失败截图 / trace / 视频都归档：CI 上定位问题不必再本地复跑一遍。
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-results
+          path: web/test-results
+          retention-days: 7
