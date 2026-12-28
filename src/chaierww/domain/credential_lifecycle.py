@@ -690,6 +690,10 @@ class CredentialLifecycleService:
         platform = _platform_of(account.scope)
         expiry = token_expiry(kind, credential) or parse_expiry(stored)
         now = self._now()
+        if not force and account.credential_state is CredentialState.RELOGIN_REQUIRED:
+            # 被判「需重新登录」的号也要定期只读复检：上游风控解除或改版修好后，
+            # 旧令牌往往还能用。不这样做，这类号会永远停在红卡上等人工扫码。
+            self._lift_if_token_still_valid(account, credential)
         if not refreshable(kind, credential):
             detail = (
                 "凭据里没有 refreshToken，无法自动续期"
@@ -907,7 +911,7 @@ class CredentialLifecycleService:
         # 熔断后每次只读巡检都顺手试一次自愈：旧令牌还能用就解封，
         # 不用一直挂着等人工点「解除熔断」。
         if self._probe_failures(account.id) >= AUTH_FAILURE_LIMIT:
-            self._recover_from_break(account, credential)
+            self._lift_if_token_still_valid(account, credential)
         status, detail = self._verify(account, credential)
         expiry = _iso(token_expiry(kind, credential) or parse_expiry(stored))
         result = self._result(account, status, detail, expiry)
@@ -936,11 +940,13 @@ class CredentialLifecycleService:
         """
         return _probe_login_state(_platform_of(account.scope), credential)
 
-    def _recover_from_break(self, account: Account, credential: dict[str, Any]) -> bool:
-        """熔断状态下的只读自愈：旧令牌还能用就清掉失败计数并恢复可用。
+    def _lift_if_token_still_valid(
+        self, account: Account, credential: dict[str, Any]
+    ) -> bool:
+        """只读复检：旧令牌还能用就清掉失败计数并恢复可用。
 
-        只读探测不打续期端点，成本很低；上游恢复后号能自己站起来，
-        不必等用户手动解除熔断。
+        两个入口用它：熔断后的只读巡检（``_check``），以及被判定「需重新登录」
+        的号在定时续期轮次里的复检。上游恢复后号能自己站起来，不必等人工操作。
         """
         from chaierww.domain.login_health import LOGIN_EXPIRING, LOGIN_VALID
 
@@ -949,7 +955,7 @@ class CredentialLifecycleService:
             return False
         self._repo.clear_probe(account.id)
         self._set_state(account.id, CredentialState.USABLE)
-        logger.info("只读巡检通过，解除熔断：%s", account.id)
+        logger.info("只读复检通过，恢复可用：%s", account.id)
         return True
 
     def _verify(

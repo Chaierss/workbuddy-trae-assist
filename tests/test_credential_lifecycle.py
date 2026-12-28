@@ -624,6 +624,23 @@ def test_read_only_check_lifts_the_breaker(repo, monkeypatch):
     assert repo.probe_failures([account.id]).get(account.id, 0) == 0
 
 
+def test_relogin_account_recovers_on_next_due_sweep(repo, monkeypatch):
+    """被判「需重新登录」的号，下游恢复后不必等人工扫码：定时轮次里只读复检即自愈。"""
+    account = _oauth_account(repo)
+    repo.set_credential_state(account.id, CredentialState.RELOGIN_REQUIRED)
+    account = repo.get(account.id)
+    stub = _StubRefresher(RefreshOutcome(status="transient", detail="上游抖动"))
+    monkeypatch.setattr(
+        "chaierww.domain.credential_lifecycle.refresher_for", lambda platform: stub
+    )
+    monkeypatch.setattr(
+        "chaierww.domain.credential_lifecycle._probe_login_state",
+        lambda platform, credential: "valid",
+    )
+    _service(repo).sweep([account], mode=MODE_DUE)
+    assert repo.get(account.id).credential_state is CredentialState.USABLE
+
+
 def test_new_login_resets_probe_failures(repo, monkeypatch):
     account = _oauth_account(repo)
     repo.record_probe(account.id, STATUS_RELOGIN_REQUIRED, failed=True)
