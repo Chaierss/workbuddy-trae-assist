@@ -985,7 +985,11 @@ onMounted(() => {
                 {{ t(COMPAT_LABEL[item.state]) }}
               </StatusPill>
               <span class="text-caption text-muted">
-                {{ item.current?.clientVersion || t("overview.compat.noVersion") }}
+                {{
+                  item.current?.clientVersion ||
+                  item.latest?.clientVersion ||
+                  t("overview.compat.noVersion")
+                }}
               </span>
             </li>
           </ul>

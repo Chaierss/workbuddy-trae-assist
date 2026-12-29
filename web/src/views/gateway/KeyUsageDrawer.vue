@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted } from "vue";
+import { computed, ref } from "vue";
 import { formatTime } from "../../api";
 import { t } from "../../lib/i18n";
+import { useOverlayDismiss } from "../../lib/overlay";
 import { compact, useGateway } from "./useGateway";
 
 /**
@@ -38,14 +39,12 @@ const stats = computed(() => {
   ];
 });
 
-/** Esc 关闭抽屉；确认弹窗等子层已处理的事件不重复消费。 */
-function onKeydown(event: KeyboardEvent): void {
-  if (event.defaultPrevented) return;
-  if (event.key === "Escape" && usage.value) store.closeKeyUsage();
-}
-
-onMounted(() => window.addEventListener("keydown", onKeydown));
-onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
+const panel = ref<HTMLElement | null>(null);
+useOverlayDismiss({
+  isOpen: () => Boolean(usage.value),
+  onClose: () => store.closeKeyUsage(),
+  panel,
+});
 
 /** 柱高按窗口内峰值归一，至少留 6% 让「有 1 次」也能看见。 */
 function barHeight(requests: number): number {
@@ -59,14 +58,16 @@ function barHeight(requests: number): number {
   <Teleport to="body">
     <div
       v-if="usage"
-      class="fixed inset-0 z-[var(--z-modal)] flex justify-end bg-black/25"
+      class="fixed inset-0 z-[var(--z-drawer)] flex justify-end"
       @click.self="store.closeKeyUsage"
     >
       <aside
+        ref="panel"
         role="dialog"
         aria-modal="true"
+        tabindex="-1"
         :aria-label="t('gateway.keyUsage.title', { label: usage.key.label })"
-        class="relative flex h-full w-full max-w-[620px] flex-col overflow-y-auto border-l border-line bg-surface p-5"
+        class="relative flex h-full w-full max-w-[620px] flex-col overflow-y-auto border-l border-line bg-surface p-5 shadow-2xl"
       >
         <div class="flex items-start justify-between gap-3">
           <div class="min-w-0">

@@ -8,6 +8,7 @@ import {
   type ActivityCatalog,
   type ActivityCatalogEntry,
   type ActivityCatalogVersion,
+  type ActivityPulse,
   type ActivityRun,
   type ActivityToday,
   type ClientDetection,
@@ -17,6 +18,8 @@ import {
   type Detection,
   type HealthInfo,
   type OverviewPulse,
+  type PoolInsight,
+  type PoolInsightAccount,
   type Preferences,
   type PreferencesPatch,
   type ScopeInfo,
@@ -136,6 +139,18 @@ export function loadHealthBadge(): Promise<void> {
  */
 export function setActivityActionable(campaigns: ActivityCampaign[]): void {
   activityActionable.value = campaigns.filter((item) => item.actionable > 0).length;
+}
+
+/**
+ * 用活动页刚拿到的检测结果回写速览。
+ *
+ * 之所以要回写：侧栏「今日活动 19/43 · 待做 6」读的是 `activityPulse`，
+ * 以前活动页执行完只更新了页面内的数字，侧栏会一直停在执行前的值，看起来
+ * 像「执行了还有待做」。这里只覆盖活动相关的六个字段，积分 / 网关等保持不变。
+ */
+export function applyActivityPulse(pulse: ActivityPulse | null | undefined): void {
+  if (!pulse || !activityPulse.value) return;
+  activityPulse.value = { ...activityPulse.value, ...pulse };
 }
 
 /**
@@ -405,8 +420,49 @@ export function loadCredentialHealth(): Promise<void> {
   });
 }
 
-/** 积分与到期时间。单独加载：它要发网络请求，失败不应拖垮号池列表。 */
-export async function loadCredits(refresh = false): Promise<boolean> {
+// ---------- 号池洞察 ----------
+//
+// 可调度分 / 额度衰竭预测 / 补号计划 / 到期日历都由后端一次算好：判定与网关选号
+// 共用同一套四态，前端不重新算「能不能用」。写操作（改分组 / 合并 / 体检 / 续期 /
+// 回滚 / 策略执行）之后统一走 `refreshAll()`，卡片、统计与侧栏角标因此同源刷新，
+// 不允许出现「卡片说主力、面板说冷却」这种两套口径。
+
+export const poolInsight = ref<PoolInsight | null>(null);
+export const poolInsightStrategy = ref<PoolInsight["strategy"]>("balanced");
+export const poolInsightDays = ref<7 | 30 | 90>(30);
+export const poolInsightLoading = ref(false);
+/** 取不到时的说明；空串表示正常。界面写「暂不可查」，不把失败显示成 0。 */
+export const poolInsightError = ref("");
+
+/** 洞察结论按账号索引：卡片分档徽标、按分排序、分档筛选都读这一份。 */
+export const poolInsightById = computed<Record<string, PoolInsightAccount>>(() => {
+  const map: Record<string, PoolInsightAccount> = {};
+  for (const row of poolInsight.value?.accounts ?? []) map[row.accountId] = row;
+  return map;
+});
+
+/** 拉一次洞察；策略或窗口变化时换 key，避免旧响应盖住新口径。 */
+export function loadPoolInsight(): Promise<void> {
+  const strategy = poolInsightStrategy.value;
+  const days = poolInsightDays.value;
+  return once(`poolInsight:${strategy}:${days}`, async () => {
+    poolInsightLoading.value = true;
+    try {
+      const data = await api.poolInsight(strategy, days);
+      // 请求期间用户又换了策略：这份结果已经不是当前口径，丢掉。
+      if (data.strategy !== poolInsightStrategy.value || days !== poolInsightDays.value) return;
+      poolInsight.value = data;
+      poolInsightError.value = "";
+    } catch (error) {
+      // 洞察是辅助视图：失败保留上一份，只标记失败，不清空成「0 个可用」。
+      poolInsightError.value = (error as Error).message;
+    } finally {
+      poolInsightLoading.value = false;
+    }
+  });
+}
+
+/** 积分与到期时间。单独加载：它要发网络请求，失败不应拖垮号池列表。 */export async function loadCredits(refresh = false): Promise<boolean> {
   if (!accounts.value.length) {
     credits.value = {};
     return true;
@@ -435,6 +491,7 @@ export function refreshPool(): Promise<void> {
     loadCredentialHealth,
     loadHealthBadge,
     loadActivityActionable,
+    loadPoolInsight,
   ]);
 }
 
@@ -464,7 +521,12 @@ export async function refreshPoolLive(force = false): Promise<void> {
     poolRefreshedAt.value = Date.now();
     syncError.value = false;
     await loadCredits();
-    await settleLoaders([loadCredentialHealth, loadHealthBadge, loadActivityActionable]);
+    await settleLoaders([
+      loadCredentialHealth,
+      loadHealthBadge,
+      loadActivityActionable,
+      loadPoolInsight,
+    ]);
   } catch {
     // 失败时保留现有列表与旧时间戳：界面显示「上次更新于 …」，不谎报刚更新过。
     syncError.value = true;
@@ -487,6 +549,7 @@ export async function refreshAll(): Promise<void> {
       loadCredentialHealth,
       loadActivityActionable,
       loadHealthBadge,
+      loadPoolInsight,
     ]);
     // 账号列表就绪后再查积分（需要账号 ID 集合）。
     await loadCredits();

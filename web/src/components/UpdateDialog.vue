@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { t } from "../lib/i18n";
+import { useOverlayDismiss } from "../lib/overlay";
 import { renderReleaseNotes } from "../lib/releaseNotes";
 import { formatBytes } from "../api";
 import {
@@ -31,6 +32,14 @@ import {
  */
 
 const state = computed(() => updateState.value);
+
+// 下载中按 Esc 只收起弹窗（后台继续下），与点「稍后」同一个动作。
+const panel = ref<HTMLElement | null>(null);
+useOverlayDismiss({
+  isOpen: () => Boolean(updateDialog.value),
+  onClose: closeUpdateDialog,
+  panel,
+});
 
 /**
  * 更新说明的 HTML。
@@ -108,13 +117,17 @@ function viewRelease(): void {
   <Teleport to="body">
     <div
       v-if="updateDialog"
-      class="fixed inset-0 z-[var(--z-modal)] grid place-items-center bg-black/25 p-4"
+      class="fixed inset-0 z-[var(--z-modal)] grid place-items-center p-4 sm:p-6"
       @click.self="closeUpdateDialog"
     >
       <!-- 与其它弹窗共用 --z-modal 层级：低于侧栏（z-200）会让遮罩和面板被侧栏盖住。
            小窗口下把高度收到视口内，内容自己滚动，避免底部的操作按钮出屏。 -->
       <div
-        class="max-h-[calc(100vh-2rem)] w-full max-w-[min(520px,calc(100vw-2rem))] overflow-y-auto rounded-card border border-line bg-surface p-5 sm:p-6"
+        ref="panel"
+        role="dialog"
+        aria-modal="true"
+        tabindex="-1"
+        class="max-h-[calc(100vh-2rem)] w-full max-w-[min(520px,calc(100vw-2rem))] overflow-y-auto rounded-card border border-line bg-surface p-5 shadow-float sm:p-6"
       >
         <div class="flex items-start gap-3">
           <img

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { t } from "../lib/i18n";
+import { useOverlayDismiss } from "../lib/overlay";
 
 /** 单个账号的短文本编辑：备注（默认）与分组共用同一个弹窗。 */
 const props = defineProps<{
@@ -30,17 +31,24 @@ watch(
 function save(): void {
   emit("save", value.value.trim());
 }
+
+const panel = ref<HTMLElement | null>(null);
+useOverlayDismiss({ isOpen: () => props.open, onClose: () => emit("close"), panel });
 </script>
 
 <template>
   <Teleport to="body">
     <div
       v-if="open"
-      class="fixed inset-0 z-[var(--z-modal)] grid place-items-center bg-black/25 p-4"
+      class="fixed inset-0 z-[var(--z-modal)] grid place-items-center p-4 sm:p-6"
       @click.self="emit('close')"
     >
       <div
-        class="max-h-[calc(100vh-2rem)] w-full max-w-[min(420px,calc(100vw-2rem))] overflow-y-auto rounded-card border border-line bg-surface p-5"
+        ref="panel"
+        role="dialog"
+        aria-modal="true"
+        tabindex="-1"
+        class="max-h-[calc(100vh-2rem)] w-full max-w-[min(420px,calc(100vw-2rem))] overflow-y-auto rounded-card border border-line bg-surface p-5 shadow-float"
       >
         <h3 class="text-title font-semibold text-ink">{{ title ?? t("dialog.note.title") }}</h3>
         <p class="mt-1 text-body-sm text-muted">

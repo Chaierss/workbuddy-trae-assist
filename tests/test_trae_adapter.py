@@ -127,6 +127,51 @@ def test_client_probe_fingerprint_sees_inside_auth_envelope(adapter):
     assert after and after != before
 
 
+def test_client_probe_fingerprint_ignores_ide_settings(adapter):
+    """storage.json 里的窗口 / 活动弹窗 / 工作区设置不属于登录态结构。
+
+    实测 2.3.60198：多开一个窗口、多看一次活动弹窗就多出几条键路径，
+    若算进指纹，「结构未变」会天天被刷成「待确认兼容」。
+    """
+    adapter._paths.storage_file.write_bytes(storage(UID_A))
+    before = adapter.probe_client()
+    assert before.fingerprint
+    assert not any("windowsState" in path or "theme" in path for path in before.paths)
+
+    data = json.loads(adapter._paths.storage_file.read_text(encoding="utf-8"))
+    data["theme"] = "light"
+    data["windowsState"] = {"x": 1, "y": 2}
+    data["profileAssociations"] = {"emptyWindows": {"1798506880735": "x"}}
+    data["backupWorkspaces"] = {"emptyWindows": [{"backupFolder": "d"}]}
+    data["icube_gtm"] = {
+        "commercialFrequency": {
+            "commercial:gtm.dialog:campaign.annualReport2026.ideGtmDialog"
+            ":user:3629937819650969": {"count": 1}
+        }
+    }
+    adapter._paths.storage_file.write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    after = adapter.probe_client()
+    assert after.fingerprint == before.fingerprint
+    assert after.state_paths_ok
+
+
+def test_client_probe_fingerprint_ignores_device_id(adapter):
+    """设备身份 key 的编号属于值：换机 / 重装不该要求再确认一次结构。"""
+    adapter._paths.storage_file.write_bytes(storage(UID_A))
+    before = adapter.probe_client().fingerprint
+
+    data = json.loads(adapter._paths.storage_file.read_text(encoding="utf-8"))
+    data[f"{DC_PREFIX}7777000055554444"] = data.pop(f"{DC_PREFIX}{DEVICE_ID}")
+    adapter._paths.storage_file.write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    assert adapter.probe_client().fingerprint == before
+
+
 def test_sync_oauth_credential_accepts_fused_uid(adapter):
     """客户端信封换成新 uid 后，老号池记录仍能收回最新会话。"""
     fusion = {

@@ -11,6 +11,7 @@ import {
   loadActivityToday,
 } from "../stores/app";
 import SegmentedControl from "./SegmentedControl.vue";
+import { useOverlayDismiss } from "../lib/overlay";
 import ActivityRunsPanel from "./activity/ActivityRunsPanel.vue";
 import {
   clearFinished,
@@ -74,19 +75,18 @@ function onDocumentClick(event: MouseEvent): void {
   taskDrawerOpen.value = false;
 }
 
-/** Esc 关闭抽屉；已被确认框等子层消费的事件不再重复处理。 */
-function onKeydown(event: KeyboardEvent): void {
-  if (event.defaultPrevented) return;
-  if (event.key === "Escape" && taskDrawerOpen.value) taskDrawerOpen.value = false;
-}
+/** Esc / 背景滚动锁 / Tab 圈禁统一交给浮层行为：只关最上层那个。 */
+useOverlayDismiss({
+  isOpen: () => taskDrawerOpen.value,
+  onClose: () => (taskDrawerOpen.value = false),
+  panel,
+});
 
 onMounted(() => {
   window.addEventListener("click", onDocumentClick, true);
-  window.addEventListener("keydown", onKeydown);
 });
 onBeforeUnmount(() => {
   window.removeEventListener("click", onDocumentClick, true);
-  window.removeEventListener("keydown", onKeydown);
 });
 
 const historyBusy = ref(false);
@@ -140,7 +140,7 @@ watch(taskDrawerTab, (tab) => {
 <template>
   <Teleport to="body">
     <div
-      class="fixed inset-0 z-[60] bg-ink/20"
+      class="fixed inset-0 z-[var(--z-drawer)]"
       @click.self="taskDrawerOpen = false"
     >
       <aside

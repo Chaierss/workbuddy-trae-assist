@@ -1376,7 +1376,12 @@ ipcMain.handle('app:menu-action', async (_event, action) => {
     const { response } = win && !win.isDestroyed()
       ? await dialog.showMessageBox(win, options)
       : await dialog.showMessageBox(options);
-    if (response === 0) await shell.openExternal(PERSONAL_SITE);
+    if (response === 0) {
+      // 个人主站也放应用内小窗，不把用户甩到浏览器。
+      if (!openInAppWindow(PERSONAL_SITE, { title: '个人主站', size: 'page' })) {
+        await shell.openExternal(PERSONAL_SITE);
+      }
+    }
     return true;
   }
   if (!win || win.isDestroyed()) return false;
@@ -1455,20 +1460,41 @@ ipcMain.handle('update:unskip', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 内嵌登录窗口
+// 应用内小窗（扫码登录 / 官网 / 活动页）
 // ---------------------------------------------------------------------------
-// 只允许打开 WorkBuddy / CodeBuddy 的登录页。这个窗口不挂 preload、不开
-// nodeIntegration，只用来承载官方登录页；登录结果仍由后端 OAuth 轮询领取，
-// 渲染层拿不到任何凭据。
-const WEB_LOGIN_HOSTS = ['codebuddy.cn', 'workbuddy.cn'];
+// 外部网页一律放进我们自己的窗口，用户不跳出应用：WorkBuddy 与 Trae 的扫码
+// 登录、官方活动页、个人主站都走这里。这个窗口不挂 preload、不开
+// nodeIntegration；登录结果仍由后端 OAuth 轮询领取，渲染层拿不到任何凭据。
+//
+// 白名单是唯一的准入点：加一个平台就是加一个域名，页面里不写分支。
+// `127.0.0.1:17388` 是 Trae 的 OAuth 回调，必须是明文 http（本机回环）。
+const IN_APP_HOSTS = [
+  'codebuddy.cn',
+  'workbuddy.cn',
+  'trae.cn',
+  'trae.com',
+  'trae.com.cn',
+  'trae.ai',
+  'chaierss.fun',
+];
+const IN_APP_LOCAL_CALLBACK = /^http:\/\/127\.0\.0\.1:17388(\/|$)/i;
 const WEB_APP_URL = 'https://www.workbuddy.cn/app';
 
-function isWebLoginUrl(raw) {
+// 三种尺寸：登录页窄、官网/活动页宽、网页版最宽。
+const IN_APP_SIZES = {
+  login: { width: 460, height: 720, minWidth: 380, minHeight: 560 },
+  page: { width: 980, height: 780, minWidth: 720, minHeight: 560 },
+  app: { width: 1180, height: 820, minWidth: 900, minHeight: 640 },
+};
+
+function isInAppUrl(raw) {
+  const text = String(raw);
+  if (IN_APP_LOCAL_CALLBACK.test(text)) return true;
   try {
-    const url = new URL(String(raw));
+    const url = new URL(text);
     if (url.protocol !== 'https:') return false;
     const host = url.hostname.toLowerCase();
-    return WEB_LOGIN_HOSTS.some((base) => host === base || host.endsWith(`.${base}`));
+    return IN_APP_HOSTS.some((base) => host === base || host.endsWith(`.${base}`));
   } catch {
     return false;
   }
@@ -1481,27 +1507,24 @@ function closeWebLoginWindow() {
   if (!win.isDestroyed()) win.close();
 }
 
-ipcMain.handle('web-login:open', (event, rawUrl) => {
-  if (!mainWindow || event.sender !== mainWindow.webContents) {
-    return { ok: false, error: 'unexpected-sender' };
-  }
-  if (!isWebLoginUrl(rawUrl)) {
-    return { ok: false, error: 'untrusted-url' };
-  }
+/**
+ * 用共享的单例窗口打开一个白名单内的地址；不在白名单返回 null。
+ * `partition` 不传则每次新建内存分区，避免上一次登录的 Cookie 影响换号；
+ * 需要保留登录态的场景（如网页版）显式传 `persist:*`。
+ */
+function openInAppWindow(rawUrl, options = {}) {
+  if (!isInAppUrl(rawUrl)) return null;
 
   closeWebLoginWindow();
 
+  const size = IN_APP_SIZES[options.size] ?? IN_APP_SIZES.login;
   const win = new BrowserWindow({
-    width: 460,
-    height: 720,
-    minWidth: 380,
-    minHeight: 560,
-    title: '登录 WorkBuddy',
+    ...size,
+    title: options.title || 'chaierww',
     autoHideMenuBar: true,
     backgroundColor: '#ffffff',
     webPreferences: {
-      // 每次打开都用新的内存分区：避免上一次登录的 Cookie 影响到换号。
-      partition: `chaierww-web-login-${Date.now()}`,
+      partition: options.partition || `chaierww-web-login-${Date.now()}`,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -1510,21 +1533,53 @@ ipcMain.handle('web-login:open', (event, rawUrl) => {
   });
   webLoginWindow = win;
   win.setMenuBarVisibility(false);
-  // 登录页会检查 UA，去掉 Electron 标识避免被当成不支持的浏览器。
+  // 授权页会检查 UA，去掉 Electron 标识避免被当成不支持的浏览器。
   win.webContents.setUserAgent(win.webContents.getUserAgent().replace(/\sElectron\/[\d.]+/i, ''));
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (isWebLoginUrl(url)) {
+    let target = null;
+    try {
+      target = new URL(String(url));
+    } catch {
+      return { action: 'deny' };
+    }
+    if (target.protocol !== 'https:' && target.protocol !== 'http:') return { action: 'deny' };
+    // 白名单内的跳转留在小窗里（登录流程常常中途换域），其余交给系统浏览器。
+    if (isInAppUrl(url)) {
       void win.loadURL(url);
+    } else {
+      void shell.openExternal(url);
     }
     return { action: 'deny' };
   });
   win.on('closed', () => {
     if (webLoginWindow === win) webLoginWindow = null;
   });
+  // 小窗没有菜单栏，补回浏览器的关闭习惯：Ctrl/Cmd + W 关窗。
+  // 不接管 Esc —— 登录页自己的弹层用它，抢过来会误关整扇窗。
+  win.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown') return;
+    if (!(input.control || input.meta) || input.key.toLowerCase() !== 'w') return;
+    event.preventDefault();
+    win.close();
+  });
   win.loadURL(String(rawUrl)).catch(() => {
     if (!win.isDestroyed()) win.close();
   });
-  return { ok: true };
+  return win;
+}
+
+ipcMain.handle('web-login:open', (event, rawUrl, options) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    return { ok: false, error: 'unexpected-sender' };
+  }
+  if (!isInAppUrl(rawUrl)) {
+    return { ok: false, error: 'untrusted-url' };
+  }
+  const win = openInAppWindow(rawUrl, {
+    title: typeof options?.title === 'string' ? options.title : '登录',
+    size: options?.size === 'page' ? 'page' : 'login',
+  });
+  return win ? { ok: true } : { ok: false, error: 'untrusted-url' };
 });
 
 ipcMain.handle('web-login:close', (event) => {
@@ -1542,49 +1597,13 @@ ipcMain.handle('web-login:open-app', (event) => {
     return { ok: false, error: 'unexpected-sender' };
   }
 
-  closeWebLoginWindow();
-
-  const win = new BrowserWindow({
-    width: 1180,
-    height: 820,
-    minWidth: 900,
-    minHeight: 640,
+  const win = openInAppWindow(WEB_APP_URL, {
     title: 'WorkBuddy 网页版',
-    autoHideMenuBar: true,
-    backgroundColor: '#ffffff',
-    webPreferences: {
-      partition: 'persist:chaierww-web-app',
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      spellcheck: false,
-    },
+    size: 'app',
+    // 网页版要保留登录态，所以用固定分区。
+    partition: 'persist:chaierww-web-app',
   });
-  webLoginWindow = win;
-  win.setMenuBarVisibility(false);
-  win.webContents.setUserAgent(win.webContents.getUserAgent().replace(/\sElectron\/[\d.]+/i, ''));
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    let target = null;
-    try {
-      target = new URL(String(url));
-    } catch {
-      return { action: 'deny' };
-    }
-    if (target.protocol !== 'https:' && target.protocol !== 'http:') return { action: 'deny' };
-    if (isWebLoginUrl(url)) {
-      void win.loadURL(url);
-    } else {
-      void shell.openExternal(url);
-    }
-    return { action: 'deny' };
-  });
-  win.on('closed', () => {
-    if (webLoginWindow === win) webLoginWindow = null;
-  });
-  win.loadURL(WEB_APP_URL).catch(() => {
-    if (!win.isDestroyed()) win.close();
-  });
-  return { ok: true };
+  return win ? { ok: true } : { ok: false, error: 'untrusted-url' };
 });
 
 // ---------------------------------------------------------------------------

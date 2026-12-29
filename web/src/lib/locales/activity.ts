@@ -16,6 +16,7 @@ export const activityZh = {
   "activity.runNoneHint": "今天没有可自动执行的项",
   "activity.statAccounts": "账号",
   "activity.statActionable": "可自动执行",
+  "activity.statActionableHint": "这 {count} 项是哪些账号的哪一步：切到「账号任务」并展开明细",
   "activity.stateDone": "已完成",
   "activity.statManual": "需手动",
   "activity.detectFailed": "检测失败：{message}",
@@ -96,6 +97,7 @@ export const activityZh = {
   "activity.officialTrendEmpty": "最近 {days} 天还没有执行记录",
   "activity.officialProgress": "已完成 {done}/{total} 个账号",
   "activity.officialActionable": "{count} 个可执行",
+  "activity.officialInProgressCount": "{count} 个进行中",
   "activity.officialManualCount": "{count} 个需手动",
   "activity.officialUnavailableCount": "{count} 个不可查",
   "activity.officialNotDetectedCount": "{count} 个未检测",
@@ -292,6 +294,26 @@ export const activityZh = {
   "activity.statCompletion": "完成进度",
   "activity.deadlineStale": "待检测",
   "activity.deadlineDays": "剩 {days} 天 · {count} 个号未完成",
+  // 2.16.x：成长任务明细 + 官方上新 + 自动执行
+  "activity.officialTasksTitle": "任务明细",
+  "activity.officialTasksCount": "共 {tasks} 项 · 已完成 {done}/{total} 个账号任务",
+  "activity.officialTaskDone": "{done}/{total} 个账号已完成",
+  "activity.officialTaskReward": "奖励 {reward} 积分",
+  "activity.officialTaskAuto": "可自动",
+  "activity.officialTaskManual": "需手动",
+  "activity.officialTaskUnlinked": "待接入",
+  "activity.officialTaskUnlinkedHint":
+    "官方新增或本工具尚未接入的任务，需要在客户端里手动完成",
+  "activity.officialNewTitle": "检测到 {count} 个官方新活动",
+  "activity.officialNewBody":
+    "这些活动不在本工具的目录里，已按上游原始信息展示：{titles}。自动协议需要后续接入。",
+  "activity.autoTitle": "自动执行",
+  "activity.autoOnHint": "已开启 · 每天 {times} 由后台自动代做，下次 {next}",
+  "activity.autoOffHint": "已关闭 · 打开后每天 {times} 自动代做全部可自动项，不用每次手动点",
+  "activity.autoLastRun": "上次 {time}（±{jitter} 分钟抖动）",
+  "activity.autoSettings": "计划任务设置",
+  "activity.autoEnabledToast": "已开启自动执行，之后每天按计划时点代做活动",
+  "activity.autoDisabledToast": "已关闭自动执行，之后只在你点「一键执行」时运行",
 };
 
 export const activityEn = {
@@ -307,6 +329,8 @@ export const activityEn = {
   "activity.runNoneHint": "Nothing can be automated today",
   "activity.statAccounts": "Accounts",
   "activity.statActionable": "Automatable",
+  "activity.statActionableHint":
+    "See which accounts and which step these {count} items are: switch to Account tasks with details expanded",
   "activity.stateDone": "Completed",
   "activity.statManual": "Manual",
   "activity.detectFailed": "Detection failed: {message}",
@@ -391,6 +415,7 @@ export const activityEn = {
   "activity.officialTrendEmpty": "No runs in the last {days} days",
   "activity.officialProgress": "{done}/{total} accounts done",
   "activity.officialActionable": "{count} runnable",
+  "activity.officialInProgressCount": "{count} in progress",
   "activity.officialManualCount": "{count} manual",
   "activity.officialUnavailableCount": "{count} unavailable",
   "activity.officialNotDetectedCount": "{count} not checked",
@@ -599,4 +624,25 @@ export const activityEn = {
   "activity.statCompletion": "Completion",
   "activity.deadlineStale": "Check needed",
   "activity.deadlineDays": "{days} days left · {count} accounts unfinished",
+  "activity.officialTasksTitle": "Task details",
+  "activity.officialTasksCount":
+    "{tasks} tasks · {done}/{total} account-task pairs done",
+  "activity.officialTaskDone": "{done}/{total} accounts done",
+  "activity.officialTaskReward": "Reward {reward} credits",
+  "activity.officialTaskAuto": "Automatable",
+  "activity.officialTaskManual": "Manual",
+  "activity.officialTaskUnlinked": "Not wired",
+  "activity.officialTaskUnlinkedHint":
+    "New official task or one this tool hasn't wired yet; finish it in the client",
+  "activity.officialNewTitle": "{count} new official activities detected",
+  "activity.officialNewBody":
+    "These are not in this tool's catalog yet, so upstream details are shown as-is: {titles}. Automation needs to be wired later.",
+  "activity.autoTitle": "Auto run",
+  "activity.autoOnHint": "On · runs daily at {times} in the background, next {next}",
+  "activity.autoOffHint":
+    "Off · turn it on to automate everything runnable daily at {times}",
+  "activity.autoLastRun": "Last {time} (±{jitter} min jitter)",
+  "activity.autoSettings": "Schedule settings",
+  "activity.autoEnabledToast": "Auto run enabled; activities are now handled on schedule",
+  "activity.autoDisabledToast": "Auto run disabled; only “Run all” triggers it now",
 };

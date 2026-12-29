@@ -197,6 +197,25 @@ def test_runner_returns_error_when_list_fails(monkeypatch):
     runner.close()
 
 
+def test_runner_only_runs_requested_codes(monkeypatch):
+    """单任务卡执行：只跑点中的那一项，其余任务连 accept 都不发。"""
+    runner = GrowthTaskRunner()
+    proto = _FakeProto()
+    action = _FakeAction()
+    proto.listed = [
+        _task("template_5", status="not_accepted", current=0, target=5),
+        _task("playbook_prompt", status="not_accepted", current=0, target=1),
+    ]
+    monkeypatch.setattr(mod, "_Proto", lambda *a, **k: proto)
+    monkeypatch.setitem(mod.ACTIONS, "template_5", ("使用 5 个模板", action))
+    monkeypatch.setitem(mod.ACTIONS, "playbook_prompt", ("探索灵感", action))
+
+    report = runner.run_all(_credential(), codes={"playbook_prompt"})
+    assert action.called == ["playbook_prompt"]
+    assert [item["code"] for item in report["outcomes"]] == ["playbook_prompt"]
+    runner.close()
+
+
 def test_summarize_outcomes_counts_statuses():
     outcomes = [
         {"status": "ok"},

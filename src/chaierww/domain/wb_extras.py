@@ -221,11 +221,20 @@ def _streak_payload(call: Call, origin: str, headers: dict[str, str]) -> dict[st
     return _data(body) if _ok(body, status_code) else {}
 
 
-def _eligible_tier(
+#: 上游档位状态里表示「领不了」的三种：没到、已领过、已完成。
+TIER_CLOSED_STATUSES = ("locked", "claimed", "done")
+
+
+def eligible_tiers(
     days: int, redemption: dict[str, Any], tiers: list[Any]
-) -> tuple[str, float | None] | None:
-    """挑「天数够、还没领」里最高的一档；返回 ``(tier, credit)``。"""
-    best: tuple[int, str, float | None] | None = None
+) -> list[tuple[str, float | None]]:
+    """天数够、且上游没标 locked/claimed/done 的档位，按所需天数从低到高。
+
+    **检测与执行共用这一份判据。** 以前检测只读状态、执行还要求天数够，
+    于是「状态写着可领、天数其实不够」的档位会永远显示待办，
+    每轮执行只得到一句「没有可兑换的档位」—— 这就是「一直有 N 项待做」的来源。
+    """
+    found: list[tuple[int, str, float | None]] = []
     for tier in tiers:
         if not isinstance(tier, dict):
             continue
@@ -238,12 +247,19 @@ def _eligible_tier(
             need = int(digits) if digits else None
         if need is None or days < need:
             continue
-        if _text(redemption.get(f"tier_{name}_status")) in ("claimed", "done"):
+        if _text(redemption.get(f"tier_{name}_status")) in TIER_CLOSED_STATUSES:
             continue
-        candidate = (need, name, _num(tier.get("credit")))
-        if best is None or candidate[0] > best[0]:
-            best = candidate
-    return (best[1], best[2]) if best is not None else None
+        found.append((need, name, _num(tier.get("credit"))))
+    found.sort(key=lambda row: row[0])
+    return [(name, credit) for _need, name, credit in found]
+
+
+def _eligible_tier(
+    days: int, redemption: dict[str, Any], tiers: list[Any]
+) -> tuple[str, float | None] | None:
+    """挑「天数够、还没领」里最高的一档；返回 ``(tier, credit)``。"""
+    candidates = eligible_tiers(days, redemption, tiers)
+    return candidates[-1] if candidates else None
 
 
 def heatmap_day_score(
@@ -433,6 +449,9 @@ def detect_travel(
     if state == "traveling":
         return ExtraActivity(
             state="in_progress",
+            # 在路上仍然是「本工具能代做」的：到点会自动回领。
+            # 以前漏了这个标记，汇总时会被归进「需手动」，卡片上看起来像要人去操作。
+            automatable=True,
             note=f"正在前往{place}的路上" if place else "猫猫正在旅行中",
         )
     if state == "idle" and bool(status.get("daily_limit_reached")):
@@ -596,11 +615,18 @@ def in_night_window() -> bool:
     return hour >= 23 or hour < 8
 
 
-def detect_black_cat(tasks: list[Any]) -> ExtraActivity | None:
-    """夜猫子任务：不在任务列表里返回 ``None``（不占位）。"""
+def detect_black_cat(tasks: list[Any]) -> ExtraActivity:
+    """夜猫子任务。
+
+    上游任务列表里没有这一项时返回「未开放」而不是 ``None``：夜猫子在活动目录里
+    是固定的一项，静默不占位会让卡片显示成「未检测」，看起来像本工具没查。
+    """
     task = _find_task(tasks, "black_cat")
     if task is None:
-        return None
+        return ExtraActivity(
+            state="not_started",
+            note="上游任务列表里没有夜猫子任务（当前未开放）",
+        )
     status = _text(task.get("accept_status")).lower()
     current, target = _task_progress(task, CAT_TARGET)
     if status == "claimed":

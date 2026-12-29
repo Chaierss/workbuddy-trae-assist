@@ -112,11 +112,12 @@ contextBridge.exposeInMainWorld('chaierwwDesktop', {
   },
 
   /**
-   * 内嵌登录窗口：把官方授权页放进我们自己的窗口里，用户不离开应用就能登录。
-   * 只接受 WorkBuddy / CodeBuddy 的登录地址，主进程会再校验一次。
+   * 应用内小窗：把外部页面放进我们自己的窗口，用户不离开应用就能登录/看活动。
+   * options: { title, size: 'login' | 'page' }；只接受白名单域名与本机回调，
+   * 主进程会再校验一次，不在名单内直接拒绝。
    */
   webLogin: {
-    open: (url) => ipcRenderer.invoke('web-login:open', url),
+    open: (url, options) => ipcRenderer.invoke('web-login:open', url, options || {}),
     close: () => ipcRenderer.invoke('web-login:close'),
     /** 打开内置 WorkBuddy 网页版，登录态独立保存，可手动做活动。 */
     openApp: () => ipcRenderer.invoke('web-login:open-app'),

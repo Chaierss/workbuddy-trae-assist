@@ -34,6 +34,7 @@ import {
   sortCampaigns,
 } from "../../lib/activity";
 import { t } from "../../lib/i18n";
+import { openInAppWindow } from "../../lib/desktop";
 import type {
   AccountActivities,
   ActivityCampaign,
@@ -110,7 +111,8 @@ const filtered = computed(() =>
 
 const hero = computed(() => {
   if (platformFilter.value !== "all" || groupFilter.value !== "all") return null;
-  return pickHighlights(props.campaigns, 1)[0] ?? null;
+  // 任务卡不抢主推位：Hero 是「整张活动」的位置，任务级的重点靠卡片排序体现。
+  return pickHighlights(props.campaigns.filter((item) => !item.parentKey), 1)[0] ?? null;
 });
 
 const grid = computed(() =>
@@ -130,6 +132,11 @@ const heroPeriod = computed(() =>
 );
 
 const empty = computed(() => !props.campaigns.length);
+
+/** 上游给了、目录里还没有的活动：官方上新时必须能被看见，不能静默丢掉。 */
+const freshCampaigns = computed(() =>
+  props.campaigns.filter((item) => item.status === "uncatalogued"),
+);
 
 function openCampaign(key: string): void {
   selectedKey.value = key;
@@ -217,6 +224,24 @@ function runCampaign(campaign: ActivityCampaign): void {
     </SectionCard>
 
     <template v-else>
+      <!-- 官方上新：上游返回了目录里没有的活动，必须显式告知，而不是出现在角落 -->
+      <div
+        v-if="freshCampaigns.length"
+        class="mt-4 flex flex-wrap items-start gap-x-2 gap-y-1 rounded-card border border-info/30 bg-info-soft px-4 py-2.5 text-body-sm text-info"
+      >
+        <Sparkles :size="14" :stroke-width="1.9" class="mt-0.5 shrink-0" />
+        <span class="font-medium">
+          {{ t("activity.officialNewTitle", { count: freshCampaigns.length }) }}
+        </span>
+        <span class="min-w-0 flex-1">
+          {{
+            t("activity.officialNewBody", {
+              titles: freshCampaigns.map((item) => item.title).join("、"),
+            })
+          }}
+        </span>
+      </div>
+
       <!-- 主推活动：一张通栏 Hero，先把「最值得做的事」说清楚 -->
       <article
         v-if="hero"
@@ -259,13 +284,22 @@ function runCampaign(campaign: ActivityCampaign): void {
             <div class="mt-3 flex items-center gap-2">
               <button
                 type="button"
-                class="inline-flex flex-1 items-center justify-center gap-1.5 rounded-control bg-brand px-3 py-2 text-body-sm font-medium text-white transition-colors hover:bg-brand-dark disabled:opacity-40"
+                class="inline-flex flex-1 items-center justify-center gap-1.5 rounded-control px-3 py-2 text-body-sm font-medium transition-colors"
+                :class="
+                  hero.actionable
+                    ? 'bg-brand text-white hover:bg-brand-dark disabled:opacity-40'
+                    : 'border border-line text-muted'
+                "
                 :disabled="!hero.actionable || running"
                 @click="runCampaign(hero)"
               >
                 <Loader2 v-if="running && runningKey === hero.key" :size="14" class="animate-spin" />
                 <Wand2 v-else :size="14" :stroke-width="1.9" />
-                {{ t("activity.officialRunCount", { count: hero.actionable }) }}
+                {{
+                  hero.actionable
+                    ? t("activity.officialRunCount", { count: hero.actionable })
+                    : t("activity.officialNothingToRun")
+                }}
               </button>
               <button
                 type="button"
@@ -275,15 +309,14 @@ function runCampaign(campaign: ActivityCampaign): void {
                 {{ t("activity.officialViewDetail") }}
               </button>
             </div>
-            <a
+            <button
               v-if="heroUrl"
-              :href="heroUrl"
-              target="_blank"
-              rel="noreferrer"
-              class="mt-2 block text-center text-caption text-muted hover:text-brand"
+              type="button"
+              class="mt-2 block w-full text-center text-caption text-muted hover:text-brand"
+              @click="openInAppWindow(heroUrl, hero.title)"
             >
               {{ hero.officialLabel }}
-            </a>
+            </button>
           </div>
         </div>
       </article>

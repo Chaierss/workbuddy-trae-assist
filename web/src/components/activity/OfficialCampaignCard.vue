@@ -17,7 +17,8 @@ import {
 import StatusPill from "../StatusPill.vue";
 import CampaignProgress from "./CampaignProgress.vue";
 import { CAMPAIGN_STATUS, CAMPAIGN_THEME, safeActivityUrl } from "../../lib/activity";
-import { t } from "../../lib/i18n";
+import { t, type MessageKey } from "../../lib/i18n";
+import { openInAppWindow } from "../../lib/desktop";
 import type { ActivityCampaign, CampaignIcon } from "../../api";
 
 const props = defineProps<{
@@ -45,6 +46,28 @@ const theme = computed(() => CAMPAIGN_THEME[props.campaign.theme] ?? CAMPAIGN_TH
 const status = computed(() => CAMPAIGN_STATUS[props.campaign.status] ?? CAMPAIGN_STATUS.not_detected);
 const officialUrl = computed(() => safeActivityUrl(props.campaign.officialUrl));
 const canRun = computed(() => props.campaign.actionable > 0 && !props.running);
+
+/**
+ * 任务卡的能力徽标：可自动 / 需手动 / 待接入。
+ * 父活动卡（没有 taskCode）不显示，避免每张卡都重复一句「自动+手动」。
+ */
+const taskBadge = computed<{ label: MessageKey; tone: string } | null>(() => {
+  const campaign = props.campaign;
+  if (!campaign.taskCode) return null;
+  if (campaign.automatable) {
+    return {
+      label: "activity.officialTaskAuto",
+      tone: "bg-brand-soft text-brand-dark border-brand/25",
+    };
+  }
+  if ((campaign.taskCategory ?? "other") === "other") {
+    return {
+      label: "activity.officialTaskUnlinked",
+      tone: "bg-info-soft text-info border-info/30",
+    };
+  }
+  return { label: "activity.officialTaskManual", tone: "text-muted border-line" };
+});
 
 function openDetail(): void {
   emit("open");
@@ -89,6 +112,20 @@ function run(): void {
 
     <div class="mt-3 flex flex-wrap items-center gap-1 px-4">
       <span
+        v-if="campaign.parentTitle"
+        class="rounded-full border border-line px-1.5 py-[1px] text-micro leading-tight text-muted"
+        :title="campaign.parentTitle"
+      >
+        {{ campaign.parentTitle }}
+      </span>
+      <span
+        v-if="taskBadge"
+        class="rounded-full border px-1.5 py-[1px] text-micro leading-tight"
+        :class="taskBadge.tone"
+      >
+        {{ t(taskBadge.label) }}
+      </span>
+      <span
         v-for="tag in campaign.tags.slice(0, 3)"
         :key="tag"
         class="rounded-full border border-line px-1.5 py-[1px] text-micro leading-tight text-muted"
@@ -129,17 +166,15 @@ function run(): void {
       <span class="ml-auto text-caption text-muted transition-colors group-hover:text-ink">
         {{ t("activity.officialViewDetail") }}
       </span>
-      <a
+      <button
         v-if="officialUrl"
-        :href="officialUrl"
-        target="_blank"
-        rel="noopener noreferrer"
+        type="button"
         class="shrink-0 text-muted transition-colors hover:text-brand"
         :title="campaign.officialLabel"
-        @click.stop
+        @click.stop="openInAppWindow(officialUrl, campaign.title)"
       >
         <ExternalLink :size="13" :stroke-width="1.9" />
-      </a>
+      </button>
     </div>
   </article>
 </template>

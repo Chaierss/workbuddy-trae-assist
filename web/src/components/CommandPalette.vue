@@ -380,7 +380,7 @@ function segments(label: string): { text: string; hit: boolean }[] {
     :class="
       inline
         ? 'palette-inline absolute inset-x-0 top-0'
-        : 'fixed inset-0 z-[var(--z-modal)] flex items-start justify-center bg-black/25 px-4 pt-[16vh]'
+        : 'fixed inset-0 z-[var(--z-modal)] flex items-start justify-center px-4 pt-[16vh]'
     "
     @click.self="inline ? undefined : emit('close')"
   >

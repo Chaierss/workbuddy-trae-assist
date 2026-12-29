@@ -3,6 +3,7 @@ import { ref, watch } from "vue";
 import { CircleAlert, History, Loader2 } from "lucide-vue-next";
 import { api, formatTime, type CredentialProbeEntry } from "../api";
 import { t, type MessageKey } from "../lib/i18n";
+import { useOverlayDismiss } from "../lib/overlay";
 
 /**
  * 凭据巡检历史（只读时间线）。
@@ -17,6 +18,9 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{ close: [] }>();
+
+const panel = ref<HTMLElement | null>(null);
+useOverlayDismiss({ isOpen: () => props.open, onClose: close, panel });
 
 const loading = ref(false);
 const error = ref("");
@@ -72,10 +76,14 @@ function close(): void {
   <Teleport to="body">
     <div
       v-if="open"
-      class="fixed inset-0 z-[var(--z-modal)] flex items-center justify-center bg-black/30 p-4 sm:p-6"
+      class="fixed inset-0 z-[var(--z-modal)] grid place-items-center p-4 sm:p-6"
       @click.self="close"
     >
       <div
+        ref="panel"
+        role="dialog"
+        aria-modal="true"
+        tabindex="-1"
         class="max-h-[calc(100vh-2rem)] w-full max-w-[min(520px,calc(100vw-2rem))] overflow-y-auto rounded-card border border-line bg-surface p-5 shadow-float"
       >
         <h2 class="flex items-center gap-2 text-title font-semibold text-ink">

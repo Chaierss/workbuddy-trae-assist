@@ -6,7 +6,12 @@
  * 1.3.0 路由懒加载后入口实测约 496.4 kB（Vite 口径；本脚本按 KiB 打印）。
  * 入口仍包含中英两套完整字典，壳层同步渲染要用，
  * 因此入口上限设 560 KB，给后续小改动留约 10% 余量；任意分块 ≤ 560 KB、
- * JS 总量 ≤ 1.1 MB、CSS ≤ 120 KB。超预算打印实测/上限对照表并以退出码 1 失败。
+ * JS 总量 ≤ 1.15 MB、CSS ≤ 120 KB。超预算打印实测/上限对照表并以退出码 1 失败。
+ *
+ * 2.17.0 把 JS 总量从 1.1 MB 抬到 1.15 MB：这一版新增活动「全量明细」「官方上新提示」
+ * 与「自动执行开关」，实测 1130.0 KB（其中中英字典 270.7 KB、共享组件 440.6 KB），
+ * 原上限只剩 0.5 KB 余量，等于每次小改都要临时调账。抬一档并保留约 4% 余量，
+ * 下次再超说明是真增长，而不是门槛贴着实测走。
  */
 import { readdirSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -18,7 +23,7 @@ const assetsDir = join(repoRoot, "web", "dist", "assets");
 const KB = 1024;
 const ENTRY_MAX = 560 * KB;
 const CHUNK_MAX = 560 * KB;
-const JS_TOTAL_MAX = 1.1 * 1024 * KB;
+const JS_TOTAL_MAX = 1.15 * 1024 * KB;
 const CSS_MAX = 120 * KB;
 
 function kb(bytes) {

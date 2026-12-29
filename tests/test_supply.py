@@ -11,8 +11,8 @@ from chaierww.domain.activities import (
     RESULT_UNKNOWN,
     ActivitiesService,
     RunResult,
-    _root_key,
     _summarize_results,
+    root_key,
 )
 from chaierww.domain.compat import (
     COMPAT_CHANGED,
@@ -60,6 +60,19 @@ def test_structure_paths_list_does_not_change_with_length():
     one = fingerprint_of({"accounts": [{"uid": "a"}]})
     many = fingerprint_of({"accounts": [{"uid": "a"}, {"uid": "b"}]})
     assert one == many
+
+
+def test_structure_paths_fold_ids_embedded_in_key_names():
+    """键名里内嵌的账号 / 时间戳属于值：换号、多开窗口不该被当成「新结构」。"""
+    one = {"commercial:gtm.dialog:user:3629937819650969": {"count": 1}}
+    another = {"commercial:gtm.dialog:user:784425729921672": {"count": 3}}
+    assert structure_paths(one) == structure_paths(another)
+    assert fingerprint_of(one) == fingerprint_of(another)
+    assert "<id>" in "\n".join(structure_paths(one))
+
+    # 真正的字段变化照旧能发现。
+    renamed = {"commercial:gtm.dialog:user:3629937819650969": {"triggered": 1}}
+    assert fingerprint_of(one) != fingerprint_of(renamed)
 
 
 class _ProbeAdapter:
@@ -400,8 +413,8 @@ def test_summary_counts_unknown_separately_from_failed():
 
 
 def test_growth_rerun_key_maps_back_to_parent():
-    assert _root_key("workbuddy.growth_tasks.new_code") == "workbuddy.growth_tasks"
-    assert _root_key("workbuddy.daily_checkin") == "workbuddy.daily_checkin"
+    assert root_key("workbuddy.growth_tasks.new_code") == "workbuddy.growth_tasks"
+    assert root_key("workbuddy.daily_checkin") == "workbuddy.daily_checkin"
 
 
 class _RerunRepo:
@@ -457,8 +470,8 @@ def test_v8_adds_login_and_catalog_columns(tmp_path):
             row["name"] for row in conn.execute("PRAGMA table_info(activity_runs)")
         }
         assert "catalog_version" in run_columns
-        # v8 的列仍然要加上；版本号随 1.9.0 的截止快照 / 隔离台账一起前进。
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 11
+        # v8 的列仍然要加上；版本号随 1.9.0 的截止快照 / 隔离台账 / 流水原因一起前进。
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
 
         repo = AccountRepository(conn, InMemoryBox())
         repo.upsert(

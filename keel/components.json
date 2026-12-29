@@ -40,5 +40,10 @@
   { "key": "account-timeline-dialog", "name": "AccountTimelineDialog", "path": "web/src/components/AccountTimelineDialog.vue", "category": "feedback", "summaryKey": "settings.components.summary.accountTimelineDialog", "status": "stable", "demo": null },
 
   { "key": "task-center-drawer", "name": "TaskCenterDrawer", "path": "web/src/components/TaskCenterDrawer.vue", "category": "feedback", "summaryKey": "settings.components.summary.taskCenterDrawer", "status": "stable", "demo": null },
-  { "key": "stability-drawer", "name": "StabilityDrawer", "path": "web/src/components/stability/StabilityDrawer.vue", "category": "business", "summaryKey": "settings.components.summary.stabilityDrawer", "status": "stable", "demo": null }
+  { "key": "stability-drawer", "name": "StabilityDrawer", "path": "web/src/components/stability/StabilityDrawer.vue", "category": "business", "summaryKey": "settings.components.summary.stabilityDrawer", "status": "stable", "demo": null },
+
+  { "key": "pool-insight-panel", "name": "PoolInsightPanel", "path": "web/src/components/pool/PoolInsightPanel.vue", "category": "business", "summaryKey": "settings.components.summary.poolInsightPanel", "status": "stable", "demo": null },
+  { "key": "pool-audit-drawer", "name": "PoolAuditDrawer", "path": "web/src/components/pool/PoolAuditDrawer.vue", "category": "business", "summaryKey": "settings.components.summary.poolAuditDrawer", "status": "stable", "demo": null },
+  { "key": "pool-playbook-drawer", "name": "PoolPlaybookDrawer", "path": "web/src/components/pool/PoolPlaybookDrawer.vue", "category": "business", "summaryKey": "settings.components.summary.poolPlaybookDrawer", "status": "stable", "demo": null },
+  { "key": "merge-fields-dialog", "name": "MergeFieldsDialog", "path": "web/src/components/pool/MergeFieldsDialog.vue", "category": "feedback", "summaryKey": "settings.components.summary.mergeFieldsDialog", "status": "stable", "demo": null }
 ]

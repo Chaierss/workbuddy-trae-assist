@@ -154,6 +154,27 @@ describe("accountFilter", () => {
     expect(second.map((item) => item.id)).toEqual(first.map((item) => item.id));
     expect(index.all.length).toBe(60);
   });
+
+  it("分档筛选与按分排序读洞察结论，不自己重算", () => {
+    // 分数与分档由后端洞察给出，这里只验证筛选 / 排序忠实使用它们。
+    const scores: Record<string, number> = {};
+    const bands: Record<string, string> = {};
+    for (const item of accounts) {
+      const value = (Number(item.id.split("-")[1]) * 13) % 100;
+      scores[item.id] = value;
+      bands[item.id] = value >= 75 ? "primary" : value >= 50 ? "backup" : value >= 25 ? "watch" : "cooling";
+    }
+    const insightCtx: FilterContext = { ...ctx, scores, bands };
+    const insightIndex = buildIndex(accounts, insightCtx);
+
+    const primary = filterAccounts(insightIndex, baseState({ band: "primary" }), insightCtx);
+    expect(primary.length).toBeGreaterThan(0);
+    expect(primary.every((item) => bands[item.id] === "primary")).toBe(true);
+
+    const byScore = filterAccounts(insightIndex, baseState({ sortBy: "score" }), insightCtx);
+    const values = byScore.map((item) => scores[item.id]);
+    expect([...values].sort((a, b) => b - a)).toEqual(values);
+  });
 });
 
 describe("accountFilter 基准（500 号）", () => {

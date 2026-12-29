@@ -656,8 +656,8 @@ class AccountRepository:
                 """
                 INSERT INTO activity_runs (
                     id, account_id, activity_key, day, attempt, status, message,
-                    reward, at, catalog_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    reward, at, catalog_version, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -671,6 +671,7 @@ class AccountRepository:
                         row.get("reward"),
                         now,
                         str(row.get("catalogVersion") or ""),
+                        str(row.get("reason") or ""),
                     )
                     for row in rows
                 ],
@@ -760,8 +761,10 @@ class AccountRepository:
         同一组合有多次尝试时取最近一次**失败**的原因；当天只要成功过一次就不再进
         重跑列表（后续检测被网关掐断，不代表活动没做成）。
 
-        ``skipped`` 不推翻失败：失败后再跑一轮，往往因为「今天已经试过」被跳过，
-        把它当成「已恢复」会让自动补跑彻底失效。只有 ``ok`` 才算恢复。
+        ``skipped`` 一般不推翻失败：失败后再跑一轮，往往因为「今天已经试过」被跳过，
+        把它当成「已恢复」会让自动补跑彻底失效。唯一例外是 ``reason='done'`` 的跳过 ——
+        那是上游明确回了「今天已经做完了」（例如签到已领 +100），活动本身已经达成，
+        再报失败只会让用户整天盯着一批查无实据的告警。只有这两种才算恢复。
 
         判定在 SQL 里一次算完（窗口函数），不再把当天流水全读进 Python：
         号多时一天能有上千条，读回来再取「每组最新」既慢，也容易被调用方
@@ -777,7 +780,13 @@ class AccountRepository:
                                ORDER BY CASE WHEN status = 'failed' THEN 0 ELSE 1 END,
                                         at DESC, rowid DESC
                            ) AS rn,
-                           SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) OVER (
+                           SUM(
+                               CASE
+                                   WHEN status = 'ok'
+                                     OR (status = 'skipped' AND reason = 'done') THEN 1
+                                   ELSE 0
+                               END
+                           ) OVER (
                                PARTITION BY account_id, activity_key
                            ) AS ok_seen,
                            SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) OVER (

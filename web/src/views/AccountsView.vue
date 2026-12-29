@@ -35,6 +35,10 @@ import CredentialDiagnoseDialog from "../components/CredentialDiagnoseDialog.vue
 import CredentialHistoryDialog from "../components/CredentialHistoryDialog.vue";
 import AccountTimelineDialog from "../components/AccountTimelineDialog.vue";
 import StabilityDrawer from "../components/stability/StabilityDrawer.vue";
+import PoolInsightPanel from "../components/pool/PoolInsightPanel.vue";
+import PoolAuditDrawer from "../components/pool/PoolAuditDrawer.vue";
+import PoolPlaybookDrawer from "../components/pool/PoolPlaybookDrawer.vue";
+import MergeFieldsDialog from "../components/pool/MergeFieldsDialog.vue";
 import EmptyState from "../components/EmptyState.vue";
 import NoteDialog from "../components/NoteDialog.vue";
 import PageHeader from "../components/PageHeader.vue";
@@ -71,7 +75,14 @@ import {
   detection,
   loadCredits,
   loadDetection,
+  loadPoolInsight,
   loading,
+  poolInsight,
+  poolInsightById,
+  poolInsightDays,
+  poolInsightError,
+  poolInsightLoading,
+  poolInsightStrategy,
   poolRefreshedAt,
   poolRefreshing,
   refreshAll,
@@ -85,6 +96,7 @@ import {
 import { track } from "../lib/metrics";
 import { openSwitch, switchFlow } from "../lib/switchFlow";
 import { localeTag, t, type MessageKey } from "../lib/i18n";
+import { useOverlayDismiss } from "../lib/overlay";
 import {
   ABNORMAL_ORDER,
   GROUP_NONE,
@@ -95,14 +107,16 @@ import {
   platformLabel,
   type AbnormalKind as AccountAbnormalKind,
   type AccountFilterState,
+  type BandFilter,
   type FilterContext,
 } from "../lib/accountFilter";
 import { pushToast, toastError, toastSuccess } from "../lib/toast";
 import { rememberCheckup } from "../lib/poolPulse";
+import { BAND_LABEL } from "../lib/poolBands";
 import { runTask } from "../stores/tasks";
 
 const keyword = ref("");
-const sortBy = ref<"recent" | "name" | "credits" | "expiry" | "activity">("recent");
+const sortBy = ref<"recent" | "name" | "credits" | "expiry" | "activity" | "score">("recent");
 const platformFilter = ref<"all" | "workbuddy" | "trae">("all");
 /** 分组筛选：空串 = 全部分组，GROUP_NONE = 未分组，其余是分组名本身。 */
 const groupFilter = ref("");
@@ -120,6 +134,12 @@ const credentialBusy = ref(false);
 type RiskKey = "" | "credential" | "expiring" | "low" | "usable" | "today" | "renew" | "relogin";
 type FilterKey = RiskKey | "total";
 const riskFilter = ref<RiskKey>("");
+
+/**
+ * 可调度分档筛选：与洞察面板同一个值，点面板上的档位就是设置它。
+ * 分档来自后端洞察（与网关选号同源），前端不自己再算「能不能用」。
+ */
+const bandFilter = ref<BandFilter>("");
 
 /** 只看还能自动做活动的账号：与 KPI 的「今日待做」可叠加，互不替代。 */
 const onlyAuto = ref(false);
@@ -160,7 +180,7 @@ const VIEW_KEY = "chaierww.pool-view";
 
 interface PoolViewPrefs {
   keyword: string;
-  sortBy: "recent" | "name" | "credits" | "expiry" | "activity";
+  sortBy: "recent" | "name" | "credits" | "expiry" | "activity" | "score";
   platform: "all" | "workbuddy" | "trae";
   risk: RiskKey;
   /** 只看还能自动做活动的账号。 */
@@ -171,6 +191,8 @@ interface PoolViewPrefs {
   abnormalKind: AbnormalKind | "";
   /** 分组筛选：空串 / GROUP_NONE / 分组名。 */
   group: string;
+  /** 可调度分档筛选：空串 = 不限。 */
+  band: string;
 }
 
 /** 读回上次的筛选/排序；坏数据直接忽略，不让它把页面卡住。 */
@@ -180,8 +202,11 @@ function readViewPrefs(): void {
     if (!raw) return;
     const data = JSON.parse(raw) as Partial<PoolViewPrefs>;
     if (typeof data.keyword === "string") keyword.value = data.keyword;
-    if (["recent", "name", "credits", "expiry", "activity"].includes(data.sortBy ?? "")) {
+    if (["recent", "name", "credits", "expiry", "activity", "score"].includes(data.sortBy ?? "")) {
       sortBy.value = data.sortBy as PoolViewPrefs["sortBy"];
+    }
+    if (["primary", "backup", "watch", "cooling"].includes(data.band ?? "")) {
+      bandFilter.value = data.band as BandFilter;
     }
     if (typeof data.onlyAuto === "boolean") onlyAuto.value = data.onlyAuto;
     if (typeof data.onlyAbnormal === "boolean") onlyAbnormal.value = data.onlyAbnormal;
@@ -222,7 +247,17 @@ if (route.query.risk === "relogin") {
 }
 
 watch(
-  [keyword, sortBy, platformFilter, riskFilter, onlyAuto, onlyAbnormal, abnormalKind, groupFilter],
+  [
+    keyword,
+    sortBy,
+    platformFilter,
+    riskFilter,
+    onlyAuto,
+    onlyAbnormal,
+    abnormalKind,
+    groupFilter,
+    bandFilter,
+  ],
   () => {
     pageSize.value = PAGE_SIZE;
     localStorage.setItem(
@@ -236,6 +271,7 @@ watch(
         onlyAbnormal: onlyAbnormal.value,
         abnormalKind: abnormalKind.value,
         group: groupFilter.value,
+        band: bandFilter.value,
       } satisfies PoolViewPrefs),
     );
   },
@@ -384,14 +420,16 @@ async function saveGroup(value: string): Promise<void> {
   if (!targets.length) return;
   groupDialog.busy = true;
   try {
-    for (const id of targets) await api.updateGroup(id, value);
+    // 整批一次写：后端只记一条审计，回滚时一次退回，不用逐个号点。
+    const result = await api.poolGroup(targets, value);
     groupDialog.open = false;
     toastSuccess(
       t("accounts.groupSaved", {
-        count: targets.length,
+        count: result.updated,
         group: value || t("accounts.groupNone"),
       }),
     );
+    // refreshAll 已含洞察：卡片分档、顶部统计与侧栏角标同时更新，不留两套口径。
     await refreshAll();
   } catch (error) {
     toastError((error as Error).message);
@@ -674,28 +712,79 @@ async function runPoolRepair(): Promise<void> {
 /** 合并请求进行中的分组 keepId：只锁那一组，别的组仍可点。 */
 const mergeBusy = ref<string | null>(null);
 
-/** 一键合并同号条目：保留哪条由后端统一决定，合并后重跑体检刷新结果。 */
-async function mergeDuplicateGroup(group: PoolCheckupDuplicateGroup): Promise<void> {
+/**
+ * 逐字段合并对话框：保留哪条由后端定，但备注 / 分组可以挑来源。
+ *
+ * 同号条目大多是分批导入的，备注与分组各写了一半；默认规则只在保留条为空时
+ * 继承，用户没法把「A 的备注 + B 的分组」合到一起，所以这里给一次选择机会。
+ */
+const mergeDialog = reactive({
+  open: false,
+  busy: false,
+  scope: "",
+  keepId: "",
+  ids: [] as string[],
+  /** 从体检弹层点进来：合并完要重跑一轮体检，否则结论还停在合并前。 */
+  fromCheckup: false,
+  rows: [] as Array<{
+    accountId: string;
+    displayName: string;
+    externalId: string;
+    note: string;
+    groupName: string;
+    lastUsedAt: string | null;
+  }>,
+});
+
+function openMergeDialog(group: PoolCheckupDuplicateGroup, fromCheckup: boolean): void {
   if (mergeBusy.value) return;
-  mergeBusy.value = group.keepId;
+  mergeDialog.scope = group.scope;
+  mergeDialog.keepId = group.keepId;
+  mergeDialog.ids = group.accounts.map((item) => item.accountId);
+  mergeDialog.fromCheckup = fromCheckup;
+  mergeDialog.rows = group.accounts.map((item) => {
+    const local = accounts.value.find((row) => row.id === item.accountId);
+    return {
+      accountId: item.accountId,
+      displayName: item.displayName || item.externalId,
+      externalId: item.externalId,
+      note: local?.note ?? "",
+      groupName: local?.groupName ?? "",
+      lastUsedAt: item.lastUsedAt,
+    };
+  });
+  mergeDialog.open = true;
+}
+
+async function confirmMerge(fields: Record<string, string>): Promise<void> {
+  if (!mergeDialog.ids.length || mergeDialog.busy) return;
+  mergeDialog.busy = true;
+  mergeBusy.value = mergeDialog.keepId;
   try {
-    const result = await api.mergeAccounts(
-      group.scope,
-      group.accounts.map((item) => item.accountId),
-    );
+    const result = await api.mergeAccounts(mergeDialog.scope, mergeDialog.ids, fields);
     toastSuccess(
       t("accounts.checkup.merged", {
         name: result.account.displayName,
         count: result.merged,
       }),
     );
-    await runPoolCheckup();
+    mergeDialog.open = false;
+    // 合并会动账号表与回收站：卡片、统计、审计与洞察一起重读，不留旧分档。
+    await refreshAll();
     void loadDuplicates();
+    void loadRecycleBin();
+    if (mergeDialog.fromCheckup) await runPoolCheckup();
   } catch (error) {
     toastError((error as Error).message);
   } finally {
+    mergeDialog.busy = false;
     mergeBusy.value = null;
   }
+}
+
+/** 体检弹层里的「合并」：先让用户挑字段来源。 */
+function mergeDuplicateGroup(group: PoolCheckupDuplicateGroup): void {
+  openMergeDialog(group, true);
 }
 
 /** 号池同号角标：只读探测，账号 id → 组内记录条数；探测失败就当没有角标。 */
@@ -718,31 +807,13 @@ async function loadDuplicates(): Promise<void> {
   }
 }
 
-/** 卡片上的「同号 ×N」：就地合并这组记录，不跑完整体检（那会打一遍上游）。 */
-async function mergeFromBadge(account: Account): Promise<void> {
+/** 卡片上的「同号 ×N」：就地打开逐字段合并，不跑完整体检（那会打一遍上游）。 */
+function mergeFromBadge(account: Account): void {
   const group = duplicateGroups.value.find((item) =>
     item.accounts.some((row) => row.accountId === account.id),
   );
-  if (!group || mergeBusy.value) return;
-  mergeBusy.value = group.keepId;
-  try {
-    const result = await api.mergeAccounts(
-      group.scope,
-      group.accounts.map((row) => row.accountId),
-    );
-    toastSuccess(
-      t("accounts.checkup.merged", {
-        name: result.account.displayName,
-        count: result.merged,
-      }),
-    );
-    await refreshPool();
-    void loadDuplicates();
-  } catch (error) {
-    toastError((error as Error).message);
-  } finally {
-    mergeBusy.value = null;
-  }
+  if (!group) return;
+  openMergeDialog(group, false);
 }
 
 /** 体检结果里的每一条都给下一步：重登 / 诊断 / 解隔离 / 去健康中心。 */
@@ -864,6 +935,28 @@ const recycle = reactive({
   /** 账号已删、但关联数据（网页快照/网关引用）没清干净时的说明，要常驻显示。 */
   warnings: [] as string[],
   items: [] as RecycleBinAccount[],
+});
+
+// 三个内联弹层交给同一套浮层行为：Esc 只关最上层那个，
+// 从回收站里再弹确认框时，先关的是确认框。
+const jsonPanel = ref<HTMLElement | null>(null);
+const checkupPanel = ref<HTMLElement | null>(null);
+const recyclePanel = ref<HTMLElement | null>(null);
+
+useOverlayDismiss({
+  isOpen: () => jsonDialog.open,
+  onClose: () => (jsonDialog.open = false),
+  panel: jsonPanel,
+});
+useOverlayDismiss({
+  isOpen: () => checkupOpen.value,
+  onClose: () => (checkupOpen.value = false),
+  panel: checkupPanel,
+});
+useOverlayDismiss({
+  isOpen: () => recycle.open,
+  onClose: () => (recycle.open = false),
+  panel: recyclePanel,
 });
 
 async function loadRecycleBin(): Promise<void> {
@@ -1006,6 +1099,49 @@ function toggleAbnormal(kind: AbnormalKind): void {
   abnormalKind.value = abnormalKind.value === kind ? "" : kind;
 }
 
+/* ---------- 号池洞察：分档 / 分数（卡片徽标、按分排序、分档筛选共用） ---------- */
+
+/** 洞察结论按账号索引（store 里已有一份，这里只取分数与分档两个字段）。 */
+const poolScoreById = computed<Record<string, number>>(() => {
+  const map: Record<string, number> = {};
+  for (const row of poolInsight.value?.accounts ?? []) map[row.accountId] = row.score;
+  return map;
+});
+
+const poolBandById = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {};
+  for (const row of poolInsight.value?.accounts ?? []) map[row.accountId] = row.band;
+  return map;
+});
+
+/** 操作审计 / 批量策略两个抽屉：都只展示服务端存好的事实。 */
+const auditOpen = ref(false);
+const playbookOpen = ref(false);
+
+/** 改策略或窗口只重算排序，不写任何账号状态。 */
+function setInsightStrategy(strategy: typeof poolInsightStrategy.value): void {
+  if (poolInsightStrategy.value === strategy) return;
+  poolInsightStrategy.value = strategy;
+  void loadPoolInsight();
+}
+
+function setInsightDays(days: 7 | 30 | 90): void {
+  if (poolInsightDays.value === days) return;
+  poolInsightDays.value = days;
+  void loadPoolInsight();
+}
+
+function setBandFilter(band: BandFilter): void {
+  bandFilter.value = band;
+}
+
+/** 号池里出现过的分组名：策略抽屉的分组下拉直接复用，免得手打错字永不命中。 */
+const groupNames = computed(() =>
+  [...new Set(accounts.value.map((item) => item.groupName).filter(Boolean))].sort((a, b) =>
+    a.localeCompare(b, localeTag()),
+  ),
+);
+
 /**
  * 筛选 / 排序走纯函数索引（`lib/accountFilter.ts`）：检索串、异常分型与平台 /
  * 分组 / 登录态分桶只随账号与积分重建一次；关键字与筛选开关变化时只重跑谓词。
@@ -1015,6 +1151,8 @@ function filterContext(): FilterContext {
     credits: credits.value,
     briefs: activityBriefs.value,
     credentialIssueIds: credentialIssueIds.value,
+    scores: poolScoreById.value,
+    bands: poolBandById.value,
     now: Date.now(),
     locale: localeTag(),
   };
@@ -1032,6 +1170,7 @@ const filterState = computed<AccountFilterState>(() => ({
   login: loginFilter.value,
   risk: riskFilter.value,
   sortBy: sortBy.value,
+  band: bandFilter.value,
 }));
 
 const visible = computed(() =>
@@ -1042,6 +1181,27 @@ const shown = computed(() => visible.value.slice(0, pageSize.value));
 const hasMore = computed(() => visible.value.length > pageSize.value);
 function loadMore(): void {
   pageSize.value += PAGE_SIZE;
+}
+
+/**
+ * 列表底部哨兵：滚到附近就自动加载下一页。
+ * 号池上千条时，用户会一直往下滚，「点一下加载更多」等于每页都打断一次；
+ * 按钮保留作兜底（键盘操作或观察者不可用时仍能加载）。
+ */
+const sentinelRef = ref<HTMLElement | null>(null);
+let sentinelObserver: IntersectionObserver | null = null;
+
+function observeSentinel(): void {
+  sentinelObserver?.disconnect();
+  if (!sentinelRef.value || typeof IntersectionObserver === "undefined") return;
+  sentinelObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((entry) => entry.isIntersecting) && hasMore.value) loadMore();
+    },
+    // 提前一屏加载，滚动时不会先看到空白再补上卡片。
+    { rootMargin: "600px 0px" },
+  );
+  sentinelObserver.observe(sentinelRef.value);
 }
 
 /* ---------- 深链定位（?account=<id>） ---------- */
@@ -1160,23 +1320,25 @@ function keepVisibleOnly(): void {
   selectedIds.value = next;
 }
 
-/** Esc 退出选择；弹层开着时优先关弹层，不抢它的 Esc。 */
+/**
+ * Esc 退出选择。弹层开着时不动选择：关闭那一层由 `useOverlayDismiss` 负责，
+ * 这里只判断「有没有浮层」，避免一次 Esc 既关弹窗又清空选择。
+ */
 function onKeydown(event: KeyboardEvent): void {
   if (event.key !== "Escape") return;
-  // 确认框可能盖在回收站弹层之上（清空/永久删除），必须先关它，
-  // 否则会被下面的 recycle.open 分支连带关掉，用户等于「按 Esc 什么都没确认到」。
-  if (confirm.open) {
-    if (!confirm.busy) confirm.open = false;
-    return;
-  }
-  // 回收站是普通弹层，Esc 直接关它，别顺手把底下的选择也清了。
-  if (recycle.open) {
-    recycle.open = false;
-    return;
-  }
   if (!selectedIds.value.size) return;
-  if (jsonDialog.open || switchFlow.open || noteDialog.open || groupDialog.open || oauthOpen.value)
+  if (
+    confirm.open ||
+    recycle.open ||
+    jsonDialog.open ||
+    checkupOpen.value ||
+    switchFlow.open ||
+    noteDialog.open ||
+    groupDialog.open ||
+    oauthOpen.value
+  ) {
     return;
+  }
   clearSelection();
 }
 
@@ -1370,6 +1532,7 @@ function resetFilters(): void {
   onlyAbnormal.value = false;
   onlyAuto.value = false;
   abnormalKind.value = "";
+  bandFilter.value = "";
 }
 
 /** 客户端检测：已登录但不在号池的账号（按平台分别判定，避免同 uid 跨平台误判）。 */
@@ -1529,13 +1692,17 @@ function toggleDensity(): void {
 }
 
 const sortOptions = computed<
-  Array<{ value: "recent" | "credits" | "expiry" | "name" | "activity"; label: string }>
+  Array<{
+    value: "recent" | "credits" | "expiry" | "name" | "activity" | "score";
+    label: string;
+  }>
 >(() => [
   { value: "recent", label: t("accounts.sort.recent") },
   { value: "credits", label: t("accounts.sort.credits") },
   { value: "expiry", label: t("accounts.sort.expiry") },
   { value: "name", label: t("accounts.sort.name") },
   { value: "activity", label: t("accounts.sort.activity") },
+  { value: "score", label: t("accounts.sort.score") },
 ]);
 let refreshTimer: number | null = null;
 
@@ -1665,6 +1832,7 @@ onMounted(() => {
   applyRefreshTimer();
   window.addEventListener("keydown", onKeydown);
   document.addEventListener("visibilitychange", onVisibilityChange);
+  void nextTick(observeSentinel);
 });
 onMounted(() => {
   // 从健康中心 / 其他页面切回来时，共享 store 可能还是旧的：重拉账号、体检结论与活动余量。
@@ -1688,6 +1856,8 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   stopRefreshTimer();
+  sentinelObserver?.disconnect();
+  sentinelObserver = null;
   if (highlightTimer !== null) window.clearTimeout(highlightTimer);
   window.removeEventListener("keydown", onKeydown);
   document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -2335,6 +2505,24 @@ const confirmText = computed(() => {
       </div>
     </SectionCard>
 
+    <!-- 号池洞察：可调度分布 / 补号计划 / 到期日历。判定与网关选号同源，
+         点某一档即按这一档筛卡片，面板数字与列表条数必须对得上。 -->
+    <PoolInsightPanel
+      class="mt-4"
+      :insight="poolInsight"
+      :strategy="poolInsightStrategy"
+      :days="poolInsightDays"
+      :loading="poolInsightLoading"
+      :error="poolInsightError"
+      :band="bandFilter"
+      @strategy="setInsightStrategy"
+      @days="setInsightDays"
+      @band="setBandFilter"
+      @refresh="loadPoolInsight"
+      @audit="auditOpen = true"
+      @playbook="playbookOpen = true"
+    />
+
     <!-- 批量操作条：选中后出现在工具栏上方，跟着内容走，不浮在视口底部挡卡片 -->
     <div
       v-if="selectedCount"
@@ -2662,6 +2850,19 @@ const confirmText = computed(() => {
       </button>
     </div>
 
+    <!-- 分档筛选：与洞察面板同一口径，这里只负责告诉用户「现在筛的是哪一档」 -->
+    <div v-if="bandFilter" class="mt-2 flex items-center gap-2 text-body-sm text-ink-soft">
+      <span>{{ t("accounts.health.filterActive") }}</span>
+      <button
+        type="button"
+        class="inline-flex items-center gap-1 rounded-full border border-brand/30 bg-brand-soft px-2.5 py-0.5 text-caption text-brand-dark"
+        @click="bandFilter = ''"
+      >
+        {{ t(BAND_LABEL[bandFilter]) }}
+        <X :size="11" :stroke-width="2.4" />
+      </button>
+    </div>
+
     <EmptyState
       v-if="!visible.length"
       class="mt-6 rounded-card border border-dashed border-line bg-surface"
@@ -2717,7 +2918,7 @@ const confirmText = computed(() => {
         v-for="account in shown"
         :id="`account-${account.id}`"
         :key="account.id"
-        class="min-w-0 rounded-card transition-[outline] duration-300"
+        class="pool-card min-w-0 rounded-card transition-[outline] duration-300"
         :class="
           highlightId === account.id
             ? 'outline outline-2 outline-brand outline-offset-2'
@@ -2736,6 +2937,9 @@ const confirmText = computed(() => {
           :sync="syncRows[account.id] ?? null"
           :stability="stabilityRows[account.id] ?? null"
           :isolation="isolationRows[account.id] ?? null"
+          :band="poolInsightById[account.id]?.band ?? null"
+          :score="poolInsightById[account.id]?.score ?? null"
+          :band-reasons="(poolInsightById[account.id]?.reasons ?? []).map((item) => item.code)"
           :duplicate-count="duplicateCountById[account.id] ?? 0"
           :client-importable="!serverlessHost"
           :density="density"
@@ -2758,6 +2962,9 @@ const confirmText = computed(() => {
         />
       </div>
     </div>
+
+    <!-- 自动加载哨兵：滚到这里就补下一页，按钮保留作兜底 -->
+    <div ref="sentinelRef" class="h-px w-full" aria-hidden="true"></div>
 
     <div v-if="hasMore" class="mt-4 flex justify-center">
       <button
@@ -2848,6 +3055,31 @@ const confirmText = computed(() => {
       @refresh="loadStability"
     />
 
+    <!-- 操作审计：批量改分组 / 改备注 / 合并都能从这里一键退回 -->
+    <PoolAuditDrawer
+      :open="auditOpen"
+      @close="auditOpen = false"
+      @changed="refreshAll"
+    />
+
+    <!-- 批量策略：筛选 + 动作存一条，手动跑或挂计划任务 -->
+    <PoolPlaybookDrawer
+      :open="playbookOpen"
+      :groups="groupNames"
+      @close="playbookOpen = false"
+      @changed="refreshAll"
+    />
+
+    <!-- 逐字段合并同号：备注取 A、分组取 B 都行 -->
+    <MergeFieldsDialog
+      :open="mergeDialog.open"
+      :rows="mergeDialog.rows"
+      :keep-id="mergeDialog.keepId"
+      :busy="mergeDialog.busy"
+      @close="mergeDialog.open = false"
+      @confirm="confirmMerge"
+    />
+
     <ConfirmDialog
       :open="confirm.open"
       :title="confirmText.title"
@@ -2873,10 +3105,14 @@ const confirmText = computed(() => {
     <Teleport to="body">
       <div
         v-if="jsonDialog.open"
-        class="fixed inset-0 z-[var(--z-modal)] flex items-center justify-center bg-black/30 p-4 sm:p-6"
+        class="fixed inset-0 z-[var(--z-modal)] grid place-items-center p-4 sm:p-6"
         @click.self="jsonDialog.open = false"
       >
         <div
+          ref="jsonPanel"
+          role="dialog"
+          aria-modal="true"
+          tabindex="-1"
           class="max-h-[calc(100vh-2rem)] w-full max-w-[min(560px,calc(100vw-2rem))] overflow-y-auto rounded-card border border-line bg-surface p-5 shadow-float"
         >
           <div class="flex items-center justify-between">
@@ -2971,10 +3207,14 @@ const confirmText = computed(() => {
     <Teleport to="body">
       <div
         v-if="checkupOpen && checkup"
-        class="fixed inset-0 z-[var(--z-modal)] flex items-center justify-center bg-black/30 p-4 sm:p-6"
+        class="fixed inset-0 z-[var(--z-modal)] grid place-items-center p-4 sm:p-6"
         @click.self="checkupOpen = false"
       >
         <div
+          ref="checkupPanel"
+          role="dialog"
+          aria-modal="true"
+          tabindex="-1"
           class="max-h-[calc(100vh-2rem)] w-full max-w-[min(640px,calc(100vw-2rem))] overflow-y-auto rounded-card border border-line bg-surface p-5 shadow-float"
         >
           <div class="flex items-start justify-between gap-3">
@@ -3137,10 +3377,14 @@ const confirmText = computed(() => {
     <Teleport to="body">
       <div
         v-if="recycle.open"
-        class="fixed inset-0 z-[var(--z-modal)] flex items-center justify-center bg-black/30 p-4 sm:p-6"
+        class="fixed inset-0 z-[var(--z-modal)] grid place-items-center p-4 sm:p-6"
         @click.self="recycle.open = false"
       >
         <div
+          ref="recyclePanel"
+          role="dialog"
+          aria-modal="true"
+          tabindex="-1"
           class="max-h-[calc(100vh-2rem)] w-full max-w-[min(560px,calc(100vw-2rem))] overflow-y-auto rounded-card border border-line bg-surface p-5 shadow-float"
         >
           <div class="flex items-start justify-between gap-3">
@@ -3251,3 +3495,16 @@ const confirmText = computed(() => {
     </Teleport>
   </div>
 </template>
+
+<style scoped>
+/*
+ * 卡片渲染预算：屏幕外的卡片跳过布局与绘制，只保留占位高度。
+ * 号池上千条时这是最省的一刀 —— 元素仍在 DOM 里（选择、定位、深链都照旧），
+ * 只是浏览器不必为看不见的卡片重排。`contain-intrinsic-size` 给的是经验高度，
+ * 渲染后会自动纠正，所以滚动条不会跳。
+ */
+.pool-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
+}
+</style>

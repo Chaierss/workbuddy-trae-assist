@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { ShieldOff, X } from "lucide-vue-next";
 import { api, type IsolationItem, type StabilityAccount } from "../../api";
 import { formatTime } from "../../api";
 import { t } from "../../lib/i18n";
+import { useOverlayDismiss } from "../../lib/overlay";
 import { toastError, toastSuccess } from "../../lib/toast";
 
 /**
@@ -25,6 +26,9 @@ const emit = defineEmits<{
   days: [days: 7 | 30];
   refresh: [];
 }>();
+
+const panel = ref<HTMLElement | null>(null);
+useOverlayDismiss({ isOpen: () => props.open, onClose: () => emit("close"), panel });
 
 const rows = computed(() =>
   [...props.items].sort((a, b) => {
@@ -58,8 +62,12 @@ async function release(item: IsolationItem): Promise<void> {
 
 <template>
   <Teleport to="body">
-    <div v-if="open" class="fixed inset-0 z-[60] bg-ink/20" @click.self="emit('close')">
+    <div v-if="open" class="fixed inset-0 z-[var(--z-drawer)]" @click.self="emit('close')">
       <aside
+        ref="panel"
+        role="dialog"
+        aria-modal="true"
+        tabindex="-1"
         class="absolute inset-y-0 right-0 flex w-full max-w-[560px] flex-col border-l border-line bg-surface shadow-2xl"
       >
         <header class="flex items-start gap-2 border-b border-line-soft px-4 py-3">

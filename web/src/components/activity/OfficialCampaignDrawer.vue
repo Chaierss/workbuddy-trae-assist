@@ -34,6 +34,8 @@ import {
   type TrendPoint,
 } from "../../lib/activity";
 import { t, type MessageKey } from "../../lib/i18n";
+import { openInAppWindow } from "../../lib/desktop";
+import { useOverlayDismiss } from "../../lib/overlay";
 import { api } from "../../api";
 import type {
   AccountActivities,
@@ -154,26 +156,41 @@ watch(
   { immediate: true },
 );
 
-/** 账号 × 当前活动 → 一行；不可检测与缺项分别标明原因。 */
+/** 聚合活动拆出的任务卡：账号明细要回到父活动上找那条任务。 */
+const rootKey = computed(() => props.campaign?.parentKey ?? props.campaign?.key ?? "");
+
+/** 账号 × 当前活动（或当前任务）→ 一行；不可检测与缺项分别标明原因。 */
 const rows = computed(() => {
   const campaign = props.campaign;
   if (!campaign) return [];
+  const taskCode = campaign.taskCode ?? "";
   return props.accounts
     .filter((account) => account.platform === campaign.platform)
     .map((account) => {
-      const item = account.activities.find((row) => row.key === campaign.key);
-      const state: RowState = !account.detectable
-        ? "unavailable"
-        : item
-          ? item.state
-          : "undetected";
+      const item = account.activities.find((row) => row.key === rootKey.value);
+      const task = taskCode
+        ? item?.tasks?.find((row) => row.code === taskCode)
+        : undefined;
+      let state: RowState;
+      if (!account.detectable) state = "unavailable";
+      else if (!item || (taskCode && !task)) state = "undetected";
+      else if (task) {
+        state =
+          task.status === "claimed" ? "done" : task.automatable ? "todo" : "not_started";
+      } else state = item.state;
       return {
         id: account.accountId,
         name: account.displayName,
         state,
         item,
+        progressText: task ? task.progressText : (item?.progressText ?? ""),
+        note: taskCode ? "" : (item?.note ?? ""),
         reason: account.error ?? "",
-        actionable: Boolean(item?.automatable && item.state === "todo"),
+        actionable: Boolean(
+          task
+            ? task.status !== "claimed" && task.automatable
+            : item?.automatable && item.state === "todo",
+        ),
       };
     })
     .sort(
@@ -187,6 +204,64 @@ const campaignRuns = computed(() =>
   props.runs.filter((run) => run.key === props.campaign?.key).slice(0, 6),
 );
 
+/** 任务级明细：聚合型活动里每一条任务的完成面，已领取的也要列出来。 */
+interface TaskRowView {
+  code: string;
+  title: string;
+  desc: string;
+  reward: number | null;
+  automatable: boolean;
+  /** 本工具没有对应动作、也不是已归类的手动族 → 官方新增 / 尚未接入。 */
+  unlinked: boolean;
+  done: number;
+  pending: number;
+  total: number;
+}
+
+const taskRows = computed<TaskRowView[]>(() => {
+  const campaign = props.campaign;
+  // 任务卡自己就是一条任务，再把整张任务清单铺一遍只是重复。
+  if (!campaign || campaign.taskCode) return [];
+  const rows = new Map<string, TaskRowView>();
+  for (const account of props.accounts) {
+    if (account.platform !== campaign.platform) continue;
+    const item = account.activities.find((row) => row.key === campaign.key);
+    for (const task of item?.tasks ?? []) {
+      const row =
+        rows.get(task.code) ??
+        {
+          code: task.code,
+          title: task.title || task.code,
+          desc: task.desc ?? "",
+          reward: task.reward ?? null,
+          automatable: Boolean(task.automatable),
+          unlinked: !task.automatable && (task.category ?? "other") === "other",
+          done: 0,
+          pending: 0,
+          total: 0,
+        };
+      row.total += 1;
+      if (task.status === "claimed") row.done += 1;
+      else row.pending += 1;
+      rows.set(task.code, row);
+    }
+  }
+  // 还有人没做的排前面：这一屏是给人「看还差什么」的。
+  return [...rows.values()].sort(
+    (a, b) =>
+      (b.pending > 0 ? 1 : 0) - (a.pending > 0 ? 1 : 0) ||
+      b.pending - a.pending ||
+      a.title.localeCompare(b.title),
+  );
+});
+
+const taskTotals = computed(() =>
+  taskRows.value.reduce(
+    (acc, row) => ({ done: acc.done + row.done, total: acc.total + row.total }),
+    { done: 0, total: 0 },
+  ),
+);
+
 function runCampaign(): void {
   if (!props.campaign || !actionableRows.value.length || props.running) return;
   emit(
@@ -195,6 +270,13 @@ function runCampaign(): void {
     [props.campaign.key],
   );
 }
+
+const panel = ref<HTMLElement | null>(null);
+useOverlayDismiss({
+  isOpen: () => Boolean(props.campaign),
+  onClose: () => emit("close"),
+  panel,
+});
 </script>
 
 <template>
@@ -207,7 +289,7 @@ function runCampaign(): void {
     >
       <div
         v-if="campaign"
-        class="fixed inset-0 z-50 bg-ink/25 backdrop-blur-[1px]"
+        class="fixed inset-0 z-[var(--z-drawer)]"
         @click="emit('close')"
       />
     </Transition>
@@ -219,7 +301,9 @@ function runCampaign(): void {
     >
       <aside
         v-if="campaign"
-        class="fixed inset-y-0 right-0 z-[51] flex w-full max-w-[520px] flex-col border-l border-line bg-surface shadow-2xl"
+        ref="panel"
+        tabindex="-1"
+        class="fixed inset-y-0 right-0 z-[var(--z-drawer)] flex w-full max-w-[520px] flex-col border-l border-line bg-surface shadow-2xl"
         role="dialog"
         aria-modal="true"
       >
@@ -239,6 +323,9 @@ function runCampaign(): void {
               </StatusPill>
             </div>
             <p class="mt-1 text-body-sm text-muted">{{ campaign.subtitle }}</p>
+            <p v-if="campaign.parentTitle" class="mt-0.5 text-caption text-muted">
+              {{ campaign.parentTitle }}
+            </p>
           </div>
           <button
             type="button"
@@ -252,6 +339,78 @@ function runCampaign(): void {
 
         <div class="min-h-0 flex-1 overflow-y-auto px-5 py-4">
           <CampaignProgress :campaign="campaign" />
+
+          <!--
+            任务明细：成长任务这类活动在卡片上只有一个汇总量，具体「一共几项、
+            还差哪几项、哪些是自动做的」必须摊开，否则只能看到「6 个需手动」。
+          -->
+          <section v-if="taskRows.length" class="mt-5">
+            <div class="flex flex-wrap items-baseline justify-between gap-2">
+              <h3 class="text-body font-medium text-ink">{{ t("activity.officialTasksTitle") }}</h3>
+              <span class="text-caption text-muted">
+                {{
+                  t("activity.officialTasksCount", {
+                    tasks: taskRows.length,
+                    done: taskTotals.done,
+                    total: taskTotals.total,
+                  })
+                }}
+              </span>
+            </div>
+            <ul class="mt-2 divide-y divide-line-soft rounded-control border border-line-soft">
+              <li
+                v-for="task in taskRows"
+                :key="task.code"
+                class="flex items-start gap-2.5 px-3 py-2 text-body-sm"
+              >
+                <CheckCircle2
+                  v-if="task.pending === 0"
+                  :size="13"
+                  class="mt-1 shrink-0 text-brand"
+                />
+                <CircleDashed v-else :size="13" class="mt-1 shrink-0 text-warn" />
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span class="min-w-0 truncate text-ink-soft" :title="task.desc || task.title">
+                      {{ task.title }}
+                    </span>
+                    <span
+                      v-if="task.automatable"
+                      class="rounded-full border border-brand/25 bg-brand-soft px-1.5 py-[1px] text-micro leading-tight text-brand-dark"
+                    >
+                      {{ t("activity.officialTaskAuto") }}
+                    </span>
+                    <span
+                      v-else-if="task.unlinked"
+                      class="rounded-full border border-info/30 bg-info-soft px-1.5 py-[1px] text-micro leading-tight text-info"
+                      :title="t('activity.officialTaskUnlinkedHint')"
+                    >
+                      {{ t("activity.officialTaskUnlinked") }}
+                    </span>
+                    <span
+                      v-else
+                      class="rounded-full border border-line px-1.5 py-[1px] text-micro leading-tight text-muted"
+                    >
+                      {{ t("activity.officialTaskManual") }}
+                    </span>
+                  </div>
+                  <div class="mt-0.5 flex flex-wrap items-center gap-x-2 text-caption text-muted">
+                    <span>
+                      {{
+                        t("activity.officialTaskDone", {
+                          done: task.done,
+                          total: task.total,
+                        })
+                      }}
+                    </span>
+                    <span v-if="task.reward">
+                      {{ t("activity.officialTaskReward", { reward: task.reward }) }}
+                    </span>
+                  </div>
+                </div>
+              </li>
+            </ul>
+          </section>
 
           <section class="mt-4">
             <div class="flex items-baseline justify-between gap-2">
@@ -333,20 +492,29 @@ function runCampaign(): void {
 
           <button
             type="button"
-            class="mt-4 inline-flex w-full items-center justify-center gap-1.5 rounded-control bg-brand px-3.5 py-2 text-body-sm font-medium text-white transition-colors hover:bg-brand-dark disabled:opacity-40"
+            class="mt-4 inline-flex w-full items-center justify-center gap-1.5 rounded-control px-3.5 py-2 text-body-sm font-medium transition-colors"
+            :class="
+              campaign.actionable
+                ? 'bg-brand text-white hover:bg-brand-dark disabled:opacity-40'
+                : 'border border-line text-muted'
+            "
             :disabled="!campaign.actionable || running"
             @click="runCampaign"
           >
             <Loader2 v-if="running" :size="14" class="animate-spin" />
             <template v-else>
-              {{ t("activity.officialRunCount", { count: campaign.actionable }) }}
+              {{
+                campaign.actionable
+                  ? t("activity.officialRunCount", { count: campaign.actionable })
+                  : t("activity.officialNothingToRun")
+              }}
             </template>
           </button>
           <p class="mt-1 text-center text-caption text-muted">
             {{ t("activity.officialRunKeysHint") }}
           </p>
 
-          <section class="mt-5">
+          <section v-if="campaign.rules.length" class="mt-5">
             <h3 class="text-body font-medium text-ink">{{ t("activity.officialRules") }}</h3>
             <ul class="mt-1.5 space-y-1 text-body-sm text-muted">
               <li v-for="rule in campaign.rules" :key="rule" class="flex gap-1.5">
@@ -356,7 +524,7 @@ function runCampaign(): void {
             </ul>
           </section>
 
-          <section class="mt-4">
+          <section v-if="campaign.rewards.length" class="mt-4">
             <h3 class="text-body font-medium text-ink">{{ t("activity.officialRewards") }}</h3>
             <ul class="mt-1.5 space-y-1 text-body-sm text-muted">
               <li v-for="reward in campaign.rewards" :key="reward" class="flex gap-1.5">
@@ -399,13 +567,13 @@ function runCampaign(): void {
                   <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                     <span class="truncate text-ink-soft">{{ row.name }}</span>
                     <span class="text-caption text-muted">{{ t(STATE_TEXT[row.state]) }}</span>
-                    <span v-if="row.item?.progressText" class="text-caption text-muted">
-                      {{ row.item.progressText }}
+                    <span v-if="row.progressText" class="text-caption text-muted">
+                      {{ row.progressText }}
                     </span>
                   </div>
                   <div v-if="row.reason" class="text-caption text-danger">{{ row.reason }}</div>
-                  <div v-else-if="row.item?.note" class="text-caption text-muted">
-                    {{ row.item.note }}
+                  <div v-else-if="row.note" class="text-caption text-muted">
+                    {{ row.note }}
                   </div>
                   <div v-if="row.item?.rewardText" class="text-caption text-brand-dark">
                     {{ row.item.rewardText }}
@@ -447,16 +615,15 @@ function runCampaign(): void {
 
           <div class="mt-5 rounded-control border border-line-soft bg-canvas/60 px-3 py-2">
             <p class="text-caption leading-relaxed text-muted">{{ t("activity.officialDisclaimer") }}</p>
-            <a
+            <button
               v-if="officialUrl"
-              :href="officialUrl"
-              target="_blank"
-              rel="noreferrer"
+              type="button"
               class="mt-1.5 inline-flex items-center gap-1 text-caption text-brand hover:underline"
+              @click="openInAppWindow(officialUrl, campaign.title)"
             >
               {{ campaign.officialLabel }}
               <ExternalLink :size="9" :stroke-width="2" />
-            </a>
+            </button>
           </div>
         </div>
       </aside>

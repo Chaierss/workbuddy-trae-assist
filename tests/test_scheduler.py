@@ -522,3 +522,32 @@ def test_auto_started_at_ignores_manual_runs(tmp_path):
     task = next(item for item in reloaded.payloads() if item["key"] == "activity_run")
     assert task["autoStartedAt"]
 
+
+
+def test_activity_default_gains_night_slot_only_for_untouched_config(tmp_path):
+    """活动默认改为「白天 + 夜间」两档：老存档停在旧默认时补上 23:30（夜猫子窗口），
+    用户自己改过时点的绝不被改写。"""
+    (tmp_path / "schedules.json").write_text(
+        json.dumps(
+            {
+                "tasks": {"activity_run": {"enabled": True, "times": ["09:20"]}},
+                "defaultsRev": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _build(tmp_path, now=_at(9, 20)).get("activity_run").times == (
+        "09:20",
+        "23:30",
+    )
+
+    (tmp_path / "schedules.json").write_text(
+        json.dumps(
+            {
+                "tasks": {"activity_run": {"enabled": True, "times": ["09:20"]}},
+                "defaultsRev": 3,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _build(tmp_path, now=_at(9, 20)).get("activity_run").times == ("09:20",)

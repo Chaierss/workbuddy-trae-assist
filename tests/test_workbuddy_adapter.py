@@ -526,6 +526,74 @@ def test_legacy_state_conflict_ignores_single_copy(tmp_path, monkeypatch):
     assert adapter.legacy_state_conflict() is None
 
 
+def test_legacy_state_conflict_ignores_retired_legacy_copy(tmp_path, monkeypatch):
+    """客户端 5.13 起只读新目录：旧目录里升级前那个号的残留不该再预警。
+
+    实测 5.13.2：旧文件停在半个月前、另一个账号；此时切号与续期都只碰新目录，
+    继续弹「切了可能没反应」只会把真问题淹掉。
+    """
+    modern, legacy = _isolated_auth_layout(tmp_path, monkeypatch)
+    modern.mkdir(parents=True)
+    active = modern / STATE_FILENAME
+    active.write_bytes(payload(UID_A))
+    stale = legacy / STATE_FILENAME
+    stale.write_bytes(payload("b0291c17-8d8f-43fe-964f-3efbae0c0248"))
+    os.utime(active, (1_800_000_000, 1_800_000_000))
+    adapter = WorkBuddyAdapter(
+        paths=WorkBuddyPaths(state_dir=modern, state_file=active, app_candidates=())
+    )
+    monkeypatch.setattr(workbuddy_module, "_client_reads_modern_dir", lambda app: True)
+
+    assert adapter.legacy_state_conflict() is None
+
+
+def test_legacy_state_conflict_ignores_rotated_tokens_of_same_account(tmp_path, monkeypatch):
+    """同一个号续期会轮换令牌，两份内容不同但账号相同，不算分叉。"""
+    modern, legacy = _isolated_auth_layout(tmp_path, monkeypatch)
+    modern.mkdir(parents=True)
+    active = modern / STATE_FILENAME
+    active.write_bytes(payload(UID_A, uin="330128657222"))
+    stale = legacy / STATE_FILENAME
+    stale.write_bytes(payload(UID_A))
+    os.utime(active, (1_800_000_000, 1_800_000_000))
+    adapter = WorkBuddyAdapter(
+        paths=WorkBuddyPaths(state_dir=modern, state_file=active, app_candidates=())
+    )
+
+    assert adapter.legacy_state_conflict() is None
+
+
+def test_legacy_state_conflict_keeps_warning_when_client_unknown(tmp_path, monkeypatch):
+    """版本读不出来、两边账号又不同：保守起见仍然提示分叉。"""
+    modern, legacy = _isolated_auth_layout(tmp_path, monkeypatch)
+    modern.mkdir(parents=True)
+    active = modern / STATE_FILENAME
+    active.write_bytes(payload(UID_A))
+    stale = legacy / STATE_FILENAME
+    stale.write_bytes(payload("b0291c17-8d8f-43fe-964f-3efbae0c0248"))
+    os.utime(active, (1_800_000_000, 1_800_000_000))
+    adapter = WorkBuddyAdapter(
+        paths=WorkBuddyPaths(state_dir=modern, state_file=active, app_candidates=())
+    )
+
+    conflict = adapter.legacy_state_conflict()
+    assert conflict is not None
+    assert conflict["staleIsNewer"] is False
+
+
+def test_legacy_state_conflict_skipped_when_legacy_is_active(tmp_path, monkeypatch):
+    """本工具写的就是旧目录时，新目录那份残留与「切号切错」无关。"""
+    modern, legacy = _isolated_auth_layout(tmp_path, monkeypatch)
+    modern.mkdir(parents=True)
+    (modern / STATE_FILENAME).write_bytes(payload("b0291c17-8d8f-43fe-964f-3efbae0c0248"))
+    active = legacy / STATE_FILENAME
+    adapter = WorkBuddyAdapter(
+        paths=WorkBuddyPaths(state_dir=legacy, state_file=active, app_candidates=())
+    )
+
+    assert adapter.legacy_state_conflict() is None
+
+
 def test_confirm_client_account_matches_running_uid(adapter, monkeypatch):
     """客户端认到的账号与目标一致才算确认；不一致要明确说「没认到」。"""
     from chaierww.adapters.base import Detection

@@ -451,6 +451,24 @@ export type CampaignIcon =
 /** 活动状态。与「能不能自动做」（automatable）是两个维度。 */
 export type ActivityState = "done" | "todo" | "in_progress" | "not_started" | "unavailable";
 
+/** 聚合型活动（成长任务）里的一条具体任务，含已领取项。 */
+export interface ActivityTaskRow {
+  code: string;
+  title: string;
+  desc: string;
+  /** claimed = 已领取；pending = 还没做 / 没领。 */
+  status: "claimed" | "pending";
+  reward: number | null;
+  progressCurrent: number | null;
+  progressTarget: number | null;
+  progressText: string;
+  /** 本工具有对应动作、可以纯接口代做。 */
+  automatable: boolean;
+  /** 手动族分类；`other` 且不可自动 = 本工具尚未接入该任务。 */
+  category?: string;
+  jumpUrl?: string;
+}
+
 export interface ActivityItem {
   key: string;
   platform: string;
@@ -481,6 +499,8 @@ export interface ActivityItem {
     /** chat / expert / skill / miniapp / sequential / activity / other */
     category?: string;
   }>;
+  /** 聚合型活动的完整条目清单（含已领取），明细视图直接渲染。 */
+  tasks?: ActivityTaskRow[];
 }
 
 export interface ActivityCatalogEntry {
@@ -522,6 +542,13 @@ export interface ActivityCampaign extends ActivityCatalogEntry {
   /** 该活动所有账号里最早开始 / 最晚结束的时间。 */
   periodStart: string | null;
   periodEnd: string | null;
+  /** 聚合活动（成长任务）拆出的任务卡：指回父活动，卡片上显示小字来源。 */
+  parentKey?: string;
+  parentTitle?: string;
+  /** 任务卡对应的任务码；父活动卡没有这个字段。 */
+  taskCode?: string;
+  /** 手动族分类；`other` 且不可自动 = 本工具尚未接入该任务。 */
+  taskCategory?: string;
 }
 
 export interface ActivityCatalog {
@@ -1240,6 +1267,175 @@ export interface PoolHealth {
   checkedAt: string;
 }
 
+// ---------- 号池洞察 / 审计 / 批量策略 ----------
+
+/** 可调度分四档：主力 / 备用 / 观察 / 冷却，判定与网关选号同一套四态。 */
+export type PoolBand = "primary" | "backup" | "watch" | "cooling";
+
+/** 一条扣分原因；界面按 `code` 出文案，权重不展示。 */
+export interface PoolInsightReason {
+  code: string;
+  weight: number;
+}
+
+/** 单号洞察：分档 + 为什么扣分 + 额度预测。 */
+export interface PoolInsightAccount {
+  accountId: string;
+  displayName: string;
+  note: string;
+  externalId: string;
+  scope: string;
+  platform: string;
+  groupName: string;
+  /** 与网关同一套四态：usable / cooling / exhausted / excluded / unavailable。 */
+  state: string;
+  loginState: string;
+  credentialExpiresAt: string | null;
+  score: number;
+  band: PoolBand;
+  reasons: PoolInsightReason[];
+  credits: number | null;
+  total: number | null;
+  burnPerDay: number | null;
+  daysLeft: number | null;
+  exhaustDate: string | null;
+  snapshotPoints: number;
+}
+
+/** 补号计划：按「到期 + 额度耗尽」外推，第一次跌破阈值的日子。 */
+export interface PoolInsightSupply {
+  minHealthy: number;
+  healthyNow: number;
+  /** 需要补几个号；现状不会跌破阈值时为 null（不是 0）。 */
+  needed: number | null;
+  neededAt: string | null;
+  daysUntil: number | null;
+  horizonDays: number;
+  projected: Array<{ date: string; healthy: number }>;
+  drivers: Array<{
+    accountId: string;
+    displayName: string;
+    platform: string;
+    date: string;
+    reason: "expiry" | "credits";
+  }>;
+}
+
+/** 凭据到期日历：窗口内逐日分布 + 已过期单独列出。 */
+export interface PoolInsightCalendar {
+  days: number;
+  start: string;
+  buckets: Array<{
+    date: string;
+    count: number;
+    platforms: Record<string, number>;
+    groups: Record<string, number>;
+  }>;
+  week: number;
+  month: number;
+  expired: Array<{
+    accountId: string;
+    displayName: string;
+    platform: string;
+    groupName: string;
+    expiresAt: string;
+  }>;
+}
+
+export interface PoolInsight {
+  generatedAt: string;
+  strategy: "balanced" | "drainFirst" | "keepLarge";
+  windowDays: number;
+  accounts: PoolInsightAccount[];
+  bands: Record<PoolBand, number>;
+  supply: PoolInsightSupply;
+  calendar: PoolInsightCalendar;
+}
+
+/** 批量改分组的结果：一条审计，可整体回滚。 */
+export interface PoolGroupResult {
+  updated: number;
+  group: string;
+  auditId: string;
+  accounts: Account[];
+}
+
+/** 审计里的一条账号快照（只含界面看得到的字段，不含凭据）。 */
+export interface PoolAuditAccount {
+  id: string;
+  displayName: string;
+  groupName: string;
+  note: string;
+}
+
+export interface PoolAuditEntry {
+  id: string;
+  at: string;
+  /** group / note / merge / run / export。 */
+  action: string;
+  accountIds: string[];
+  before: PoolAuditAccount[];
+  after: PoolAuditAccount[];
+  note: string;
+  reversible: boolean;
+  undoneAt: string | null;
+  extra: Record<string, unknown>;
+}
+
+export interface PoolAuditUndoResult {
+  action: string;
+  restored: number;
+  skipped: number;
+  /** 当前值已被用户改过、不回滚的账号 id。 */
+  conflicts: string[];
+  undoneAt: string;
+}
+
+/** 批量策略的筛选条件；余额条件只匹配「查得到余额」的号。 */
+export interface PoolPlaybookFilter {
+  platform: "all" | "workbuddy" | "trae";
+  groupName: string;
+  loginState: string;
+  band: "" | PoolBand;
+  keyword: string;
+  minCredits: number | null;
+  maxCredits: number | null;
+}
+
+export type PoolPlaybookAction = "probe" | "renew" | "checkup" | "group" | "export";
+
+export interface PoolPlaybook {
+  id: string;
+  name: string;
+  filter: PoolPlaybookFilter;
+  action: PoolPlaybookAction;
+  /** 仅 `group` 动作使用：改成哪个分组。 */
+  group: string;
+  createdAt: string;
+  lastRunAt: string | null;
+  lastResult: string;
+}
+
+export interface PoolPlaybookPreview {
+  id: string;
+  matched: number;
+  accountIds: string[];
+  sample: Array<{ accountId: string; displayName: string; band: PoolBand; score: number }>;
+}
+
+export interface PoolPlaybookRun {
+  matched: number;
+  action: string;
+  detail: string;
+  accountIds?: string[];
+}
+
+/** 挂到计划任务的结果：`scheduled=false` 表示只把这一条策略摘下来。 */
+export type PoolPlaybookSchedule = {
+  playbookId: string;
+  scheduled: boolean;
+} & ScheduleSpec;
+
 /** 计划任务摘要：只留界面要显示的几件事，不搬整份 history。 */
 export interface OpsScheduleBrief {
   key: string;
@@ -1548,6 +1744,8 @@ export interface MergeAccountsResult {
   merged: number;
   trashed: string[];
   account: Account;
+  /** 用户逐字段选的来源：`{note: accountId, groupName: accountId}`；没选为空。 */
+  fused?: Record<string, string>;
 }
 
 /** 活动目录版本对比：changed 只表示「上次执行用的目录与现在不同」。 */
@@ -1780,15 +1978,22 @@ export interface PoolRefreshReport {
   changes: { accountId: string; displayName: string; avatar: boolean }[];
 }
 
-/** 概览「今日速览」：全部取自已缓存的检测结果 + 网关本地计数，不额外打上游。 */
-export interface OverviewPulse {
+/**
+ * 「今日活动」速览：活动页与概览侧栏共用同一份计算（后端 `activity_pulse`），
+ * 活动页执行完直接把它回写到共享状态，侧栏的「待做 N」才会立刻回落。
+ */
+export interface ActivityPulse {
   accounts: number;
   detectable: number;
   activityActionable: number;
-  /** 还有可自动项 / 需手动项的账号数（与「待办」清单同一口径）。 */
+  /** 还有可自动项的账号数（与「今日待做」清单同一口径）。 */
   activityActionableAccounts: number;
   activityDone: number;
   activityTotal: number;
+}
+
+/** 概览「今日速览」：全部取自已缓存的检测结果 + 网关本地计数，不额外打上游。 */
+export interface OverviewPulse extends ActivityPulse {
   credits: number;
   creditsExpiring: number;
   /** 过期时间已知的凭据里，已经过期 / 7 天内到期的账号数。 */
@@ -2415,6 +2620,8 @@ export const api = {
       accounts: AccountActivities[];
       summary: ActivitySummary;
       campaigns: ActivityCampaign[];
+      /** 与概览侧栏同一口径的「今日活动」速览，执行完直接回写。 */
+      pulse: ActivityPulse;
       detectedAt: string | null;
     }>(`/api/activities${query ? `?${query}` : ""}`);
   },
@@ -2470,6 +2677,59 @@ export const api = {
 
   /** 号池供给指标：只读本地聚合，数据不足的指标为 null。 */
   poolHealth: () => request<PoolHealth>("/api/pool/health"),
+
+  /** 号池洞察：可调度分 / 额度耗尽预测 / 补号计划 / 到期日历（只读）。 */
+  poolInsight: (strategy: PoolInsight["strategy"] = "balanced", days: 7 | 30 | 90 = 30) =>
+    request<PoolInsight>(`/api/pool/insight?strategy=${strategy}&days=${days}`),
+
+  /** 批量改分组：整批一条审计，返回改完的账号，界面直接替换。 */
+  poolGroup: (accountIds: string[], group: string) =>
+    request<PoolGroupResult>("/api/pool/group", {
+      method: "POST",
+      body: JSON.stringify({ accountIds, group }),
+    }),
+
+  /** 号池操作审计（新的在前）。 */
+  poolAudit: (limit = 50) =>
+    request<{ items: PoolAuditEntry[] }>(`/api/pool/audit?limit=${limit}`),
+
+  /** 按审计条目回滚；用户后来改过的号只报冲突，不覆盖。 */
+  undoPoolAudit: (auditId: string) =>
+    request<PoolAuditUndoResult>(`/api/pool/audit/${auditId}/undo`, { method: "POST" }),
+
+  /** 批量策略列表。 */
+  poolPlaybooks: () => request<{ items: PoolPlaybook[] }>("/api/pool/playbooks"),
+
+  /** 新建 / 覆盖一条策略；带 id 即覆盖。 */
+  savePoolPlaybook: (body: {
+    id?: string;
+    name: string;
+    filter: Partial<PoolPlaybookFilter>;
+    action: PoolPlaybookAction;
+    group?: string;
+  }) =>
+    request<PoolPlaybook>("/api/pool/playbooks", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  deletePoolPlaybook: (id: string) =>
+    request<{ deleted: string }>(`/api/pool/playbooks/${id}`, { method: "DELETE" }),
+
+  /** 预览匹配结果（不执行）：界面不自己算第二套筛选。 */
+  previewPoolPlaybook: (id: string) =>
+    request<PoolPlaybookPreview>(`/api/pool/playbooks/${id}/preview`, { method: "POST" }),
+
+  /** 执行策略：只走后端白名单动作。 */
+  runPoolPlaybook: (id: string) =>
+    request<PoolPlaybookRun>(`/api/pool/playbooks/${id}/run`, { method: "POST" }),
+
+  /** 把策略挂到计划任务 / 从计划任务摘掉（只动这一条）。 */
+  schedulePoolPlaybook: (id: string, enabled: boolean, times: string[] = []) =>
+    request<PoolPlaybookSchedule>(`/api/pool/playbooks/${id}/schedule`, {
+      method: "POST",
+      body: JSON.stringify({ enabled, times }),
+    }),
 
   /** 运维总览：健康中心系统状态一次取齐，全部只读本机数据。 */
   opsSummary: () => request<OpsSummary>("/api/ops/summary"),
@@ -2669,10 +2929,10 @@ export const api = {
     }),
 
   /** 合并同一个号的多个条目：后端保留最近使用的一条，其余进回收站（可找回）。 */
-  mergeAccounts: (scope: string, accountIds: string[]) =>
+  mergeAccounts: (scope: string, accountIds: string[], fields: Record<string, string> = {}) =>
     request<MergeAccountsResult>("/api/accounts/merge", {
       method: "POST",
-      body: JSON.stringify({ scope, accountIds }),
+      body: JSON.stringify({ scope, accountIds, fields }),
     }),
 
   /** 号池同号探测（只读）：给列表打「同号 ×N」角标，失败时前端静默降级。 */

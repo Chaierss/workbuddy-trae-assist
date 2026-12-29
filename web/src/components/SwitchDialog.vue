@@ -6,6 +6,7 @@ import type { Account, MigrationPreview, SwitchReport } from "../api";
 import { onboardingPrefs } from "../lib/onboarding";
 import { scopedPath } from "../stores/app";
 import { t } from "../lib/i18n";
+import { useOverlayDismiss } from "../lib/overlay";
 
 const props = defineProps<{
   open: boolean;
@@ -27,6 +28,16 @@ const emit = defineEmits<{ close: []; confirm: []; "switch-back": [] }>();
  * 这类问题不写清楚，用户会在下次 token 过期时以为「切号把登录态弄坏了」。
  */
 const warnings = computed(() => props.report?.warnings ?? []);
+
+// 切换进行中不允许 Esc 关闭：中途关掉窗口会让用户以为没在切。
+const panel = ref<HTMLElement | null>(null);
+useOverlayDismiss({
+  isOpen: () => props.open,
+  onClose: () => {
+    if (!props.busy) emit("close");
+  },
+  panel,
+});
 
 const title = computed(() => {
   if (props.confirming) return props.busy ? t("switch.title.checking") : t("switch.title.confirm");
@@ -140,13 +151,17 @@ function dismissNextStep(): void {
   <Teleport to="body">
     <div
       v-if="open"
-      class="fixed inset-0 z-[var(--z-modal)] grid place-items-center bg-black/25 p-4"
+      class="fixed inset-0 z-[var(--z-modal)] grid place-items-center p-4 sm:p-6"
       @click.self="!busy && emit('close')"
     >
       <!-- 遮罩与面板必须压在侧栏（z-200）和下拉（z-900）之上；小窗口下高度按视口
            收住，内容在面板内部滚动，顶/底不会被裁掉。 -->
       <div
-        class="flex max-h-[calc(100vh-2rem)] w-full max-w-[min(560px,calc(100vw-2rem))] flex-col rounded-card border border-line bg-surface"
+        ref="panel"
+        role="dialog"
+        aria-modal="true"
+        tabindex="-1"
+        class="flex max-h-[calc(100vh-2rem)] w-full max-w-[min(560px,calc(100vw-2rem))] flex-col rounded-card border border-line bg-surface shadow-float"
       >
         <header class="flex items-center justify-between gap-3 border-b border-line-soft px-5 py-3.5">
           <h3 class="text-title font-semibold text-ink">{{ title }}</h3>

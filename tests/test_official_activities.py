@@ -191,6 +191,92 @@ def test_summarize_campaigns_active_and_platform_isolation():
     assert trae["accountsTotal"] == 1
 
 
+def _growth_tasks(*rows: tuple[str, str, bool, bool]) -> tuple[dict, ...]:
+    """构造成长任务行：(code, title, 已领取, 可自动)。"""
+    return tuple(
+        {
+            "code": code,
+            "title": title,
+            "desc": f"{title}说明",
+            "status": "claimed" if claimed else "pending",
+            "reward": 10.0,
+            "automatable": automatable,
+            "category": (
+                "chat" if automatable else "other" if code.startswith("brand_") else "expert"
+            ),
+        }
+        for code, title, claimed, automatable in rows
+    )
+
+
+def _growth_item(tasks: tuple[dict, ...]) -> ActivityItem:
+    return ActivityItem(
+        key="workbuddy.growth_tasks",
+        platform="workbuddy",
+        group=mod.GROUP_SEASONAL,
+        title="成长任务",
+        state=STATE_TODO,
+        automatable=True,
+        tasks=tasks,
+    )
+
+
+def test_growth_tasks_split_into_per_task_campaigns():
+    """聚合活动拆成逐任务卡片，父卡不再出现，统计口径按任务算。"""
+    all_tasks = _growth_tasks(
+        ("chat_5", "对话 5 次", True, True),
+        ("expert_1", "咨询专家", False, False),
+        ("brand_new", "上游新任务", False, False),
+    )
+    accounts = [
+        _account("a1", items=(_growth_item(all_tasks),)),
+        # 第二个号：chat_5 还没领；且没返回 brand_new（该项算「未检测到」）。
+        _account(
+            "a2",
+            items=(
+                _growth_item(
+                    _growth_tasks(
+                        ("chat_5", "对话 5 次", False, True),
+                        ("expert_1", "咨询专家", False, False),
+                    )
+                ),
+            ),
+        ),
+    ]
+    campaigns = summarize_campaigns(accounts)
+    keys = {item["key"] for item in campaigns}
+    assert "workbuddy.growth_tasks" not in keys
+    assert "workbuddy.growth_tasks.chat_5" in keys
+
+    chat = _campaign(campaigns, "workbuddy.growth_tasks.chat_5")
+    assert chat["parentKey"] == "workbuddy.growth_tasks"
+    assert chat["parentTitle"] == "成长任务"
+    assert chat["taskCode"] == "chat_5"
+    assert chat["title"] == "对话 5 次"
+    assert chat["done"] == 1 and chat["todo"] == 1
+    assert chat["actionable"] == 1
+    assert chat["automatable"] is True
+    assert chat["featured"] is False
+
+    expert = _campaign(campaigns, "workbuddy.growth_tasks.expert_1")
+    assert expert["manual"] == 2
+    assert expert["todo"] == 0 and expert["actionable"] == 0
+    assert expert["automatable"] is False
+    assert expert["taskCategory"] == "expert"
+
+    fresh = _campaign(campaigns, "workbuddy.growth_tasks.brand_new")
+    assert fresh["manual"] == 1
+    assert fresh["notDetected"] == 1
+    assert fresh["taskCategory"] == "other"
+
+
+def test_growth_tasks_without_task_rows_stay_aggregate():
+    """上游没给任务明细时保持原来的聚合卡，不能凭空拆出一堆空卡。"""
+    accounts = [_account("a1", items=(_item(key="workbuddy.growth_tasks"),))]
+    keys = {item["key"] for item in summarize_campaigns(accounts)}
+    assert "workbuddy.growth_tasks" in keys
+
+
 def test_campaign_payload_has_only_known_fields():
     campaign = _campaign(summarize_campaigns([]))
     expected = {
@@ -330,6 +416,53 @@ def test_run_keys_none_keeps_full_semantics(monkeypatch):
     service.close()
 
 
+class _FakeGrowthRunner:
+    """顶掉 GrowthTaskRunner：记录 codes，按「选中哪项就成功哪项」返回。"""
+
+    def __init__(self) -> None:
+        self.calls: list[set[str] | None] = []
+
+    def run_all(self, credential: dict, *, codes: set[str] | None = None) -> dict:
+        self.calls.append(codes)
+        picked = sorted(codes or {"chat_5"})
+        return {
+            "outcomes": [
+                {
+                    "code": code,
+                    "title": code,
+                    "status": "ok",
+                    "message": "已上报",
+                    "credit": 1.0,
+                }
+                for code in picked
+            ],
+            "error": None,
+        }
+
+    def close(self) -> None:
+        return None
+
+
+def test_run_single_growth_task_only_runs_that_code():
+    """任务卡执行：key 是「父活动.code」，执行侧只跑这一项，流水也按子 key 记。"""
+    runner = _FakeGrowthRunner()
+    service = ActivitiesService(_FakeRepo(_wb_credential()), growth_runner=runner)
+    body = service.run([_FakeAccount()], keys={"workbuddy.growth_tasks.chat_5"})
+
+    assert runner.calls == [{"chat_5"}]
+    assert [item["key"] for item in body["results"]] == ["workbuddy.growth_tasks.chat_5"]
+    service.close()
+
+
+def test_run_parent_growth_key_still_runs_every_task():
+    runner = _FakeGrowthRunner()
+    service = ActivitiesService(_FakeRepo(_wb_credential()), growth_runner=runner)
+    service.run([_FakeAccount()], keys={"workbuddy.growth_tasks"})
+
+    assert runner.calls == [None]
+    service.close()
+
+
 def test_run_unknown_account_platform_is_skipped_without_calls(monkeypatch):
     """keys 全是 trae.* 时，WorkBuddy 账号不该发任何请求。"""
 
@@ -402,6 +535,25 @@ def test_api_activities_run_passes_keys_to_service(client, monkeypatch):
     )
     assert response.status_code == 200
     assert seen == [{"workbuddy.daily_checkin"}]
+
+
+def test_api_activities_run_accepts_task_level_key(client, monkeypatch):
+    """任务卡提交 ``父活动.code``：接口按父活动校验，但原样把子 key 交给执行侧。"""
+    seen: list[set[str] | None] = []
+
+    def fake_run(accounts, keys=None):  # noqa: ANN001
+        seen.append(keys)
+        return {"results": [], "summary": {"total": 0, "ok": 0, "skipped": 0, "failed": 0}}
+
+    monkeypatch.setattr(client.app.state.activities, "run", fake_run)
+    response = client.post(
+        "/api/activities/run", json={"keys": ["workbuddy.growth_tasks.chat_5"]}
+    )
+    assert response.status_code == 200
+    assert seen == [{"workbuddy.growth_tasks.chat_5"}]
+
+    bad = client.post("/api/activities/run", json={"keys": ["workbuddy.nope.chat_5"]})
+    assert bad.status_code == 400
 
 
 # ---------- 活动生命周期（0.8.0） ----------

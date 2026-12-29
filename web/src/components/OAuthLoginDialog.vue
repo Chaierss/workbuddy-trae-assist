@@ -4,6 +4,7 @@ import { ExternalLink, QrCode, Loader2 } from "lucide-vue-next";
 import { api } from "../api";
 import { desktop } from "../lib/desktop";
 import { t } from "../lib/i18n";
+import { useOverlayDismiss } from "../lib/overlay";
 
 type Platform = "workbuddy" | "trae";
 
@@ -47,6 +48,8 @@ const platforms: Array<{ id: Platform; label: string }> = [
 
 let timer: number | null = null;
 let countdown: number | null = null;
+/** 本轮是否由本弹窗打开了应用内小窗；只关自己开的那个，别误伤其它窗口。 */
+let embeddedOpen = false;
 
 function reset(): void {
   state.busy = false;
@@ -109,12 +112,18 @@ async function start(): Promise<void> {
   }
 }
 
-/** WorkBuddy 在桌面端用内嵌窗口，避免用户跳出应用后回不来。 */
+/** 两个平台统一：桌面端一律用应用内小窗，避免用户跳出应用后回不来。 */
 async function openAuthPage(uri: string): Promise<void> {
   state.blocked = false;
-  if (active.value === "workbuddy" && desktop?.webLogin) {
-    const res = await desktop.webLogin.open(uri);
-    if (res.ok) return;
+  if (desktop?.webLogin) {
+    const res = await desktop.webLogin.open(uri, {
+      title: `登录 ${platformLabel.value}`,
+      size: "login",
+    });
+    if (res.ok) {
+      embeddedOpen = true;
+      return;
+    }
   }
   // 不用 noopener 才能拿到返回值：null 代表被浏览器拦截，给用户一条手动入口。
   const win = window.open(uri, "_blank");
@@ -142,7 +151,9 @@ function openExternal(): void {
 }
 
 function closeEmbedded(): void {
-  if (active.value === "workbuddy" && desktop?.webLogin) {
+  if (!embeddedOpen) return;
+  embeddedOpen = false;
+  if (desktop?.webLogin) {
     void desktop.webLogin.close().catch(() => {});
   }
 }
@@ -237,16 +248,24 @@ onBeforeUnmount(() => {
   clearCountdown();
   closeEmbedded();
 });
+
+// Esc 关闭等同于「取消」：会一并撤掉未完成的登录并关掉内嵌小窗。
+const panel = ref<HTMLElement | null>(null);
+useOverlayDismiss({ isOpen: () => props.open, onClose: close, panel });
 </script>
 
 <template>
   <Teleport to="body">
     <div
       v-if="open"
-      class="fixed inset-0 z-[var(--z-modal)] flex items-center justify-center bg-black/30 p-4 sm:p-6"
+      class="fixed inset-0 z-[var(--z-modal)] grid place-items-center p-4 sm:p-6"
       @click.self="close"
     >
       <div
+        ref="panel"
+        role="dialog"
+        aria-modal="true"
+        tabindex="-1"
         class="max-h-[calc(100vh-2rem)] w-full max-w-[min(440px,calc(100vw-2rem))] overflow-y-auto rounded-card border border-line bg-surface p-5 shadow-float"
       >
         <h2 class="flex items-center gap-2 text-title font-semibold text-ink">

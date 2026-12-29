@@ -205,6 +205,28 @@ def resolve_auth_dir() -> Path:
     return legacy if _auth_dir_ready(legacy) else modern
 
 
+def _client_reads_modern_dir(app: Path | None) -> bool:
+    """当前安装的客户端是否只读新登录态目录（5.13 起）。
+
+    版本读不出来时按「否」处理：宁可多提醒一次，也不把真实的分叉咽回去。
+    """
+    version = client_file_version(app)
+    match = re.match(r"(\d+)\.(\d+)", version or "")
+    if match is None:
+        return False
+    return (int(match.group(1)), int(match.group(2))) >= (5, 13)
+
+
+def _same_account(active: Path, stale: Path) -> bool:
+    """两份登录态是否同一个账号；任意一份读不出就按「不是同一个」处理。"""
+    try:
+        left, _, _ = parse_identity(active.read_bytes())
+        right, _, _ = parse_identity(stale.read_bytes())
+    except (OSError, AdapterError):
+        return False
+    return left == right
+
+
 def _keyblob_key_ids(path: Path | None = None) -> set[str]:
     """本机 keyblob 里出现过的密钥 id 集合；读不到就返回空集（视为「无法判断」）。"""
     target = path or _workbuddy_home() / KEYBLOB_FILENAME
@@ -619,15 +641,25 @@ class WorkBuddyAdapter:
 
         只读判断，不删除、不移动任何文件：旧文件可能是别的程序（旧版本工具、
         客户端升级过程）留下的，删掉反而丢证据。给界面一条「分叉」提示即可。
+
+        三种情况都不算分叉，不该打扰用户：
+
+        * 本工具写的不是新目录（旧目录就是当前目录），提示文案也就不成立；
+        * 两份登录态是同一个账号 —— 续期会轮换令牌，内容不同是正常现象；
+        * 客户端 5.13 起只读新目录，旧文件还在原处但已不被读取，
+          里面往往是升级前那个号的残留（实测 5.13.2：旧文件停在半个月前）。
         """
         from datetime import UTC, datetime
 
+        active_dir = self._locate().state_dir
         modern = _config_dir() / AUTH_DIR_NAME
         legacy = _legacy_auth_dir()
         try:
             if modern.resolve() == legacy.resolve():
                 return None
         except OSError:
+            return None
+        if active_dir != modern:
             return None
         active = modern / STATE_FILENAME
         stale = legacy / STATE_FILENAME
@@ -640,11 +672,17 @@ class WorkBuddyAdapter:
             stale_mtime = stale.stat().st_mtime
         except OSError:
             return None
+        stale_is_newer = stale_mtime > active_mtime
+        # 旧文件不再被读取、也没人在写它：只是升级残留，不是「切号会切错」的分叉。
+        if not stale_is_newer and (
+            _client_reads_modern_dir(self.app_path()) or _same_account(active, stale)
+        ):
+            return None
         # 旧文件比新文件还新，说明还有程序在往旧目录写 —— 这是最值得提醒的一种分叉。
         return {
             "path": str(stale),
             "activePath": str(active),
-            "staleIsNewer": stale_mtime > active_mtime,
+            "staleIsNewer": stale_is_newer,
             "staleUpdatedAt": datetime.fromtimestamp(stale_mtime, UTC).isoformat(),
         }
 

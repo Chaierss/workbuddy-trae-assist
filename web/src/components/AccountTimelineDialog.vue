@@ -4,6 +4,7 @@ import { useRouter } from "vue-router";
 import { CircleAlert, History, Loader2 } from "lucide-vue-next";
 import { api, formatTime, type TimelineEntry, type TimelineKind } from "../api";
 import { t, type MessageKey } from "../lib/i18n";
+import { useOverlayDismiss } from "../lib/overlay";
 import { pushToast, toastError, toastSuccess } from "../lib/toast";
 import { runTask } from "../stores/tasks";
 
@@ -20,6 +21,9 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{ close: [] }>();
+
+const panel = ref<HTMLElement | null>(null);
+useOverlayDismiss({ isOpen: () => props.open, onClose: close, panel });
 
 const router = useRouter();
 
@@ -156,10 +160,14 @@ function close(): void {
   <Teleport to="body">
     <div
       v-if="open"
-      class="fixed inset-0 z-[var(--z-modal)] flex items-center justify-center bg-black/30 p-4 sm:p-6"
+      class="fixed inset-0 z-[var(--z-modal)] grid place-items-center p-4 sm:p-6"
       @click.self="close"
     >
       <div
+        ref="panel"
+        role="dialog"
+        aria-modal="true"
+        tabindex="-1"
         class="max-h-[calc(100vh-2rem)] w-full max-w-[min(620px,calc(100vw-2rem))] overflow-y-auto rounded-card border border-line bg-surface p-5 shadow-float"
       >
         <h2 class="flex items-center gap-2 text-title font-semibold text-ink">

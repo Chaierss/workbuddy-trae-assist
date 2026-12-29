@@ -1152,6 +1152,27 @@ class GatewayStore:
                 if isinstance(item, dict) and item.get("accountId") == account_id
             ]
 
+    def credit_snapshots_many(
+        self, account_ids: list[str] | tuple[str, ...] | set[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """批量取快照：只扫一遍账本，避免「每个号扫全表」的 O(号数 × 快照数)。
+
+        号池页一次要给几百个号算耗尽预测，逐个调 ``credit_snapshots`` 在 200 号
+        规模下会退化成几十万次遍历。
+        """
+        wanted = set(account_ids)
+        grouped: dict[str, list[dict[str, Any]]] = {key: [] for key in wanted}
+        if not wanted:
+            return grouped
+        with self._lock:
+            for item in self._daily["creditSnapshots"]:
+                if not isinstance(item, dict):
+                    continue
+                account_id = item.get("accountId")
+                if isinstance(account_id, str) and account_id in wanted:
+                    grouped[account_id].append(dict(item))
+        return grouped
+
     def daily(self, days: int = 14) -> list[dict[str, Any]]:
         """最近 `days` 天的日账本（升序补齐空白日期，图表不必自己补零）。"""
         days = max(3, min(days, DAILY_KEEP_DAYS))

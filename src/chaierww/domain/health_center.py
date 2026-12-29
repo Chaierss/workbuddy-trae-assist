@@ -28,6 +28,7 @@ from chaierww.domain.activities import (
     ACTIVITY_CATALOG,
     FAILURE_BUSINESS,
     FAILURE_CREDENTIAL,
+    FAILURE_NETWORK,
     RESULT_FAILED,
     RESULT_OK,
     classify_failure,
@@ -80,6 +81,27 @@ _FAILURE_NEXT_STEPS: dict[str, str] = {
     FAILURE_CREDENTIAL: "下一步：在号池重新登录该账号后再跑",
     FAILURE_BUSINESS: "下一步：先补齐活动前置条件，再手动重跑这一项",
 }
+
+#: 上游 / 网络类失败的默认下一步：还会自动再来一次，用户只要等或手动重跑。
+_DEFAULT_NEXT_STEP = "下一步：等待自动补跑（每 24 小时最多一次，3 次仍失败转人工）"
+
+#: 「本机网络 / DNS 不可用」的特征词。这类失败与账号无关 —— 同一轮里几个号会一起
+#: 失败，逐个报事件只会让人以为号全坏了，所以合并成一条，并说清不是账号问题。
+_LOCAL_NETWORK_HINTS: tuple[str, ...] = (
+    "getaddrinfo",
+    "域名解析",
+    "dns",
+    "连接超时",
+    "连接被拒绝",
+    "连接被中断",
+    "timed out",
+    "connect error",
+    "network is unreachable",
+)
+
+_LOCAL_NETWORK_NEXT_STEP = (
+    "下一步：本机网络恢复后会自动补跑（每 24 小时最多一次），也可以现在重跑"
+)
 
 #: 事件类别 → 采集失败时不能据此判定「已解决」的 kind 集合。
 _FAMILY_KINDS: dict[str, tuple[str, ...]] = {
@@ -172,6 +194,12 @@ def _same_activity(left: str, right: str) -> bool:
     if not left or not right:
         return False
     return left == right or left.startswith(f"{right}.") or right.startswith(f"{left}.")
+
+
+def _local_network_issue(message: str) -> bool:
+    """这条失败是不是「本机网络 / DNS 不可用」造成的（与具体账号无关）。"""
+    text = (message or "").lower()
+    return bool(text) and any(word in text for word in _LOCAL_NETWORK_HINTS)
 
 
 def _json_loads(text: Any, fallback: Any) -> Any:
@@ -515,48 +543,114 @@ class HealthCenterService:
         scopes = {account.id: str(getattr(account, "scope", "")) for account in accounts}
         # 判定「今天是否真的失败」交给仓储一次算完：以前读当天前 500 条流水自己
         # 归并，号一多就会截断，失败项直接从健康中心「消失」。
-        signals: list[Signal] = []
+        offline: list[dict[str, str]] = []
+        others: list[dict[str, str]] = []
         for item in self._repo.activity_failures(today):
-            account_id = str(item.get("accountId") or "")
-            key = str(item.get("key") or "")
-            if not account_id or not key:
+            if not item.get("accountId") or not item.get("key"):
                 continue
-            title = _ACTIVITY_TITLES.get(key, key)
-            name = names.get(account_id) or f"账号 {account_id[-8:]}"
-            message = str(item.get("message") or "")
-            # 失败分类决定「还值不值得再自动跑一次」：凭据与前置条件类重跑不会好，
-            # 只会在上游反复失败；网络 / 上游类才交给自动补跑。
-            reason = classify_failure(message)
-            next_step = _FAILURE_NEXT_STEPS.get(
-                reason,
-                "下一步：等待自动补跑（每 24 小时最多一次，3 次仍失败转人工）",
+            bucket = offline if _local_network_issue(str(item.get("message") or "")) else others
+            bucket.append(item)
+        # 本机网络出问题时，几个号的几项活动会在同一时刻一起失败：合并成一条，
+        # 否则健康中心会被同一句「连不上」刷满屏，还让人以为号全坏了。
+        signals: list[Signal] = []
+        if len(offline) > 1:
+            signals.append(self._offline_signal(offline, today))
+        else:
+            signals.extend(
+                self._activity_signal(item, names, scopes, today) for item in offline
             )
-            signals.append(
-                Signal(
-                    kind="activity_failed",
-                    severity="warn",
-                    scope=scopes.get(account_id, ""),
-                    account_id=account_id or None,
-                    title="活动执行失败",
-                    detail=f"{name}：{title} 执行失败（{message or '未知原因'}）",
-                    evidence={
-                        "accountName": name,
-                        "key": key,
-                        "title": title,
-                        "day": today,
-                        "message": message,
-                        "reason": reason,
-                        "nextStep": next_step,
-                        "at": str(item.get("at") or ""),
-                    },
-                    actions=(
-                        _action("rerun_activity", "activity_rerun", "重跑这一项"),
-                        _action("open_activity", "navigate", "查看活动记录", to="/activity"),
-                    ),
-                    dedupe_key=f"activity:{account_id}:{key}:{today}",
-                )
-            )
+        signals.extend(self._activity_signal(item, names, scopes, today) for item in others)
         return signals
+
+    def _activity_signal(
+        self,
+        item: dict[str, str],
+        names: dict[str, str],
+        scopes: dict[str, str],
+        today: str,
+    ) -> Signal:
+        account_id = str(item.get("accountId") or "")
+        key = str(item.get("key") or "")
+        title = _ACTIVITY_TITLES.get(key, key)
+        name = names.get(account_id) or f"账号 {account_id[-8:]}"
+        message = str(item.get("message") or "")
+        # 失败分类决定「还值不值得再自动跑一次」：凭据与前置条件类重跑不会好，
+        # 只会在上游反复失败；网络 / 上游类才交给自动补跑。
+        reason = classify_failure(message)
+        next_step = (
+            _LOCAL_NETWORK_NEXT_STEP
+            if _local_network_issue(message)
+            else _FAILURE_NEXT_STEPS.get(reason, _DEFAULT_NEXT_STEP)
+        )
+        return Signal(
+            kind="activity_failed",
+            severity="warn",
+            scope=scopes.get(account_id, ""),
+            account_id=account_id or None,
+            title="活动执行失败",
+            detail=f"{name}：{title} 执行失败（{message or '未知原因'}）",
+            evidence={
+                "accountName": name,
+                "key": key,
+                "title": title,
+                "day": today,
+                "message": message,
+                "reason": reason,
+                "nextStep": next_step,
+                "at": str(item.get("at") or ""),
+            },
+            actions=(
+                _action("rerun_activity", "activity_rerun", "重跑这一项"),
+                _action("open_activity", "navigate", "查看活动记录", to="/activity"),
+            ),
+            dedupe_key=f"activity:{account_id}:{key}:{today}",
+        )
+
+    def _offline_signal(self, items: list[dict[str, str]], today: str) -> Signal:
+        """把「一批号同时因为本机网络失败」收成一条事件，一次重跑就全补上。"""
+        account_ids = {str(item.get("accountId") or "") for item in items}
+        titles: list[str] = []
+        for item in items:
+            key = str(item.get("key") or "")
+            title = _ACTIVITY_TITLES.get(key, key)
+            if title and title not in titles:
+                titles.append(title)
+        label = "、".join(titles[:3]) + ("等" if len(titles) > 3 else "")
+        pairs = [
+            [str(item.get("accountId") or ""), str(item.get("key") or "")]
+            for item in items
+            if item.get("accountId") and item.get("key")
+        ]
+        message = next(
+            (str(item.get("message") or "") for item in items if item.get("message")),
+            "",
+        )
+        return Signal(
+            kind="activity_failed",
+            severity="warn",
+            scope="",
+            account_id=None,
+            title="活动执行失败（本机网络异常）",
+            detail=(
+                f"本机网络 / DNS 暂时不可用，{len(account_ids)} 个账号的 "
+                f"{len(items)} 项活动（{label}）没有跑成；与账号本身无关，"
+                "网络恢复后会自动补跑"
+            ),
+            evidence={
+                "accountName": f"{len(account_ids)} 个账号",
+                "title": "、".join(titles),
+                "day": today,
+                "message": message,
+                "reason": FAILURE_NETWORK,
+                "nextStep": _LOCAL_NETWORK_NEXT_STEP,
+                "pairs": pairs,
+            },
+            actions=(
+                _action("rerun_activity", "activity_rerun", "重跑这些项"),
+                _action("open_activity", "navigate", "查看活动记录", to="/activity"),
+            ),
+            dedupe_key=f"activity:network:{today}",
+        )
 
     def _schedule_signals(self) -> list[Signal]:
         if self._scheduler is None:
@@ -1172,11 +1266,10 @@ class HealthCenterService:
         if kind == "activity_rerun":
             if self._activities is None:
                 raise HealthCenterError("活动服务不可用")
-            pair = (
-                str(evidence.get("accountId") or row["account_id"] or ""),
-                str(evidence.get("key") or ""),
-            )
-            report = self._activities.rerun_failed(self._accounts(), [pair])
+            pairs = self._evidence_pairs(evidence, row)
+            if not pairs:
+                raise HealthCenterError("这个事件没有可重跑的活动")
+            report = self._activities.rerun_failed(self._accounts(), pairs)
             summary = report.get("summary") or {}
             return f"重跑完成：成功 {summary.get('ok', 0)}，失败 {summary.get('failed', 0)}"
         if kind == "schedule_run":
@@ -1207,6 +1300,32 @@ class HealthCenterService:
                 raise HealthCenterError(str(exc)) from exc
             return "已解除隔离，账号重新参与网关选号"
         raise HealthCenterError(f"未知的处置动作：{kind}")
+
+    @staticmethod
+    def _evidence_pairs(evidence: dict[str, Any], row: sqlite3.Row) -> list[tuple[str, str]]:
+        """事件登记的「账号 + 活动」组合。
+
+        单号事件只有一条；本机网络类失败被合并成一条事件，``pairs`` 里有多条，
+        重跑时一次性全补上，用户不用逐个事件点。
+        """
+        pairs: list[tuple[str, str]] = []
+        raw = evidence.get("pairs")
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, dict):
+                    account_id = str(item.get("accountId") or "")
+                    key = str(item.get("key") or "")
+                elif isinstance(item, (list, tuple)) and len(item) == 2:
+                    account_id, key = str(item[0] or ""), str(item[1] or "")
+                else:
+                    continue
+                if account_id and key:
+                    pairs.append((account_id, key))
+        if pairs:
+            return pairs
+        account_id = str(evidence.get("accountId") or row["account_id"] or "")
+        key = str(evidence.get("key") or "")
+        return [(account_id, key)] if account_id and key else []
 
     def _audit(self, event_id: str, action: str, *, ok: bool, message: str) -> None:
         with self._lock, transaction(self._conn):
@@ -1330,7 +1449,7 @@ class HealthCenterService:
         ).fetchall()
         refreshed = 0
         rerun_pairs: list[tuple[str, str]] = []
-        rerun_events: list[str] = []
+        rerun_plan: list[tuple[str, list[tuple[str, str]]]] = []
         for row in rows:
             actions = _json_loads(row["actions"], [])
             kinds = {str(item.get("kind")) for item in actions if isinstance(item, dict)}
@@ -1376,13 +1495,12 @@ class HealthCenterService:
                     only_ok=False,
                 ):
                     continue
-                pair = (
-                    str(evidence.get("accountId") or row["account_id"] or ""),
-                    str(evidence.get("key") or ""),
-                )
-                if all(pair) and len(rerun_pairs) < AUTO_RERUN_LIMIT:
-                    rerun_pairs.append(pair)
-                    rerun_events.append(row["id"])
+                pairs = self._evidence_pairs(evidence, row)
+                # 整条事件的所有组合要么一起补跑、要么等下一轮：只跑一半会让
+                # 「全部成功才算解决」的判定失真。
+                if pairs and len(rerun_pairs) + len(pairs) <= AUTO_RERUN_LIMIT:
+                    rerun_pairs.extend(pairs)
+                    rerun_plan.append((str(row["id"]), pairs))
 
         rerun_result: dict[str, Any] | None = None
         if rerun_pairs and self._activities is not None:
@@ -1393,11 +1511,14 @@ class HealthCenterService:
                     item for item in (report.get("results") or []) if isinstance(item, dict)
                 ]
                 resolved = 0
-                for event_id, pair in zip(rerun_events, rerun_pairs, strict=True):
-                    status, note = self._rerun_outcome(results, *pair)
+                for event_id, pairs in rerun_plan:
+                    # 聚合事件带着多条组合：全部成功才算这一条事件解决，
+                    # 只要还有一项没成，就保留事件并写清是哪一项。
+                    outcomes = [self._rerun_outcome(results, *pair) for pair in pairs]
                     attempts = self._auto_attempts(event_id, "auto:activity_rerun") + 1
-                    if status == RESULT_OK:
+                    if all(status == RESULT_OK for status, _ in outcomes):
                         resolved += 1
+                        note = next((text for _, text in outcomes if text), "已成功")
                         self._audit(
                             event_id,
                             "auto:activity_rerun",
@@ -1406,6 +1527,14 @@ class HealthCenterService:
                         )
                         self._resolve_event(event_id)
                     else:
+                        note = next(
+                            (
+                                text
+                                for status, text in outcomes
+                                if status != RESULT_OK and text
+                            ),
+                            "补跑结果里没有这一项，按未解决处理",
+                        )
                         # 失败 / 跳过 / 没返回都保留事件：24 小时内不再自动重试，
                         # 尝试次数写进审计，避免「补跑了但没人知道结果」。
                         self._audit(
@@ -1420,7 +1549,7 @@ class HealthCenterService:
                 summary["resolved"] = resolved
                 rerun_result = summary
             except Exception as exc:  # noqa: BLE001
-                for event_id in rerun_events:
+                for event_id, _ in rerun_plan:
                     self._audit(
                         event_id,
                         "auto:activity_rerun",

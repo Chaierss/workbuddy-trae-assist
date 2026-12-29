@@ -40,6 +40,7 @@ import StatusPill from "../components/StatusPill.vue";
 import RunReportPanel from "../components/RunReportPanel.vue";
 import OfficialActivitiesPanel from "../components/activity/OfficialActivitiesPanel.vue";
 import { safeActivityUrl } from "../lib/activity";
+import { openInAppWindow } from "../lib/desktop";
 import { normalizeActivityReport } from "../lib/runReport";
 import { acknowledgeGrowthNotice, growthNoticeAcknowledged } from "../lib/growthNotice";
 import { pushToast, toastError, toastSuccess } from "../lib/toast";
@@ -48,9 +49,12 @@ import {
   activityCatalog as catalog,
   activityCatalogMeta as catalogMeta,
   activityCatalogVersion as catalogVersion,
+  activityPulse,
   activityRuns as runs,
   activityToday,
+  applyActivityPulse,
   loadAccounts,
+  loadActivityActionable,
   loadActivityCatalog,
   loadActivityCatalogVersion,
   loadActivityRuns,
@@ -62,6 +66,7 @@ import { t, type MessageKey } from "../lib/i18n";
 import { refreshOnboardingSignals } from "../lib/onboarding";
 import {
   api,
+  formatClock,
   formatTime,
   type AccountActivities,
   type ActivityCampaign,
@@ -73,6 +78,7 @@ import {
   type ActivityRunReport,
   type ActivityState,
   type ActivitySummary,
+  type ScheduleSpec,
 } from "../api";
 
 type Tab = "official" | "accounts";
@@ -542,7 +548,14 @@ interface RunPreview {
 /** 按当前检测结果推演「这次会动几个号、几项、哪几项活动」。只算可自动项。 */
 function buildPreview(accountIds: string[] | null, keys: string[] | null): RunPreview {
   const ids = accountIds?.length ? new Set(accountIds) : null;
-  const keySet = keys?.length ? new Set(keys) : null;
+  // 任务级卡片的 key 是「父活动.code」，预演要并回父活动才能匹配到账号明细。
+  const keySet = keys?.length
+    ? new Set(
+        keys.map((key) =>
+          key.startsWith("workbuddy.growth_tasks.") ? "workbuddy.growth_tasks" : key,
+        ),
+      )
+    : null;
   const accounts = new Set<string>();
   const titles: string[] = [];
   let items = 0;
@@ -591,6 +604,10 @@ async function load(refresh = false): Promise<void> {
     // 侧栏角标跟着这一份检测结果走：执行完活动、重新检测后角标立即回落，
     // 不必等下一次整页刷新，避免「已经处理过还一直挂个 1」。
     setActivityActionable(campaigns.value);
+    // 同理回写侧栏「今日活动 / 待做」：这是「执行了还有待做」的直接原因。
+    applyActivityPulse(data.pulse);
+    // 直接从活动页开的应用：概览还没跑过，补一次，侧栏摘要才有数。
+    if (!activityPulse.value) void loadActivityActionable();
     detectedAt.value = data.detectedAt;
     applyLinkedAccount();
     // 手动刷新 / 执行完成后强制回读流水；普通进入则复用 30 秒内的共享结果。
@@ -723,6 +740,58 @@ async function loadDeadlines(): Promise<void> {
   } catch {
     deadlines.value = [];
   }
+}
+
+// ---------- 自动执行 ----------
+//
+// 「一键执行」只在人点的时候跑一次；「自动执行」是把它交给计划任务里的
+// `activity_run`，每天定点由后台代做。这里读写的是**同一份** schedules.json，
+// 不在活动页另存一套设置，避免两处开关各说各话。
+
+const autoSchedule = ref<ScheduleSpec | null>(null);
+const autoBusy = ref(false);
+
+const autoTimes = computed(() => (autoSchedule.value?.times ?? []).join("、"));
+
+async function loadAutoSchedule(): Promise<void> {
+  try {
+    const data = await api.schedules();
+    autoSchedule.value = data.tasks.find((item) => item.key === "activity_run") ?? null;
+  } catch {
+    // 读不到计划任务就不显示这一条：宁可不给开关，也不编一个「已开启」。
+    autoSchedule.value = null;
+  }
+}
+
+async function toggleAutoRun(input: HTMLInputElement): Promise<void> {
+  const spec = autoSchedule.value;
+  if (!spec || autoBusy.value) {
+    input.checked = Boolean(spec?.enabled);
+    return;
+  }
+  autoBusy.value = true;
+  try {
+    const data = await api.updateSchedule("activity_run", {
+      enabled: !spec.enabled,
+      times: spec.times,
+      jitterMinutes: spec.jitterMinutes,
+      accountIds: spec.accountIds,
+      keys: spec.keys,
+    });
+    autoSchedule.value = data.task;
+    if (data.task.enabled) toastSuccess(t("activity.autoEnabledToast"));
+    else pushToast(t("activity.autoDisabledToast"));
+  } catch (cause) {
+    toastError((cause as Error).message);
+  } finally {
+    autoBusy.value = false;
+    // 失败时把勾选状态拉回真实值（Vue 不会因为绑定值没变而重绘 DOM）。
+    input.checked = Boolean(autoSchedule.value?.enabled);
+  }
+}
+
+function openSchedules(): void {
+  void router.push("/settings?tab=schedule");
 }
 
 /** 目录版本：只提示「上次执行用的目录与现在不同」，不改任何东西。 */
@@ -905,6 +974,22 @@ function toggleDetail(key: string): void {
   expanded.value = next;
 }
 
+/**
+ * 「可自动执行 N」点进去看是哪几项。
+ *
+ * 这个数字是「项」不是「账号」，用户看到 6 却说不出是哪 6 项 —— 以前只能自己
+ * 去「账号任务」逐个展开猜。这里直接切过去、只看未完成、并把有可执行项的
+ * 活动分组全部展开，每项卡上都带着为什么还没完成的说明。
+ */
+function showActionableItems(): void {
+  if (!actionable.value) return;
+  const keys = activityGroups.value.filter((group) => group.todo > 0).map((group) => group.key);
+  expanded.value = new Set([...expanded.value, ...keys]);
+  hideDone.value = true;
+  platformFilter.value = "all";
+  setTab("accounts");
+}
+
 function completionText(group: ActivityGroupView): string {
   const total = group.entries.length;
   const done = group.entries.filter((entry) => entry.state === "done").length;
@@ -952,6 +1037,7 @@ watch(refreshSeconds, (value) => {
 
 onMounted(() => {
   void load();
+  void loadAutoSchedule();
   applyRefreshTimer();
 });
 
@@ -1037,15 +1123,25 @@ const runReportView = computed(() =>
         </span>
         <span class="text-caption text-muted">{{ t("activity.statAccounts") }}</span>
       </div>
-      <div class="flex items-baseline gap-1.5">
+      <button
+        type="button"
+        class="group flex items-baseline gap-1.5 rounded text-left transition-opacity disabled:cursor-default disabled:opacity-100"
+        :class="actionable ? 'hover:opacity-80' : ''"
+        :disabled="!actionable"
+        :title="actionable ? t('activity.statActionableHint', { count: actionable }) : undefined"
+        @click="showActionableItems"
+      >
         <span
           class="font-ledger text-metric font-semibold leading-none tabular-nums"
           :class="actionable ? 'text-warn' : 'text-ink'"
         >
           {{ actionable }}
         </span>
-        <span class="text-caption text-muted">{{ t("activity.statActionable") }}</span>
-      </div>
+        <span class="text-caption text-muted" :class="actionable ? 'group-hover:text-warn' : ''">
+          {{ t("activity.statActionable") }}
+        </span>
+        <ChevronDown v-if="actionable" :size="11" class="shrink-0 -rotate-90 text-muted" />
+      </button>
       <div class="flex items-baseline gap-1.5">
         <span class="font-ledger text-metric font-semibold leading-none tabular-nums text-ink">
           {{ summary?.done ?? 0 }}
@@ -1068,6 +1164,55 @@ const runReportView = computed(() =>
         {{ t("activity.scopeSummary", { accounts: visibleAccounts.length, items: totalEntries }) }}
         <template v-if="detecting">{{ t("activity.detectingSuffix") }}</template>
       </span>
+    </div>
+
+    <!--
+      自动执行：把「一键执行」交给计划任务，每天定点跑一次。
+      读写的是设置页同一份 schedules.json，不在这里另开一套开关。
+    -->
+    <div
+      v-if="autoSchedule"
+      class="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-card border border-line bg-surface px-4 py-2 shadow-card"
+    >
+      <label class="inline-flex cursor-pointer items-center gap-2 text-body-sm">
+        <input
+          type="checkbox"
+          class="size-3.5 accent-brand"
+          :checked="autoSchedule.enabled"
+          :disabled="autoBusy"
+          @change="(event) => toggleAutoRun(event.target as HTMLInputElement)"
+        />
+        <span class="font-medium text-ink">{{ t("activity.autoTitle") }}</span>
+      </label>
+      <span class="text-caption text-muted">
+        <template v-if="autoSchedule.enabled">
+          {{
+            t("activity.autoOnHint", {
+              times: autoTimes,
+              next: autoSchedule.nextRunAt ? formatClock(autoSchedule.nextRunAt) : t("common.unknown"),
+            })
+          }}
+          <template v-if="autoSchedule.lastRunAt">
+            ·
+            {{
+              t("activity.autoLastRun", {
+                time: formatTime(autoSchedule.lastRunAt),
+                jitter: autoSchedule.jitterMinutes,
+              })
+            }}
+          </template>
+        </template>
+        <template v-else>
+          {{ t("activity.autoOffHint", { times: autoTimes }) }}
+        </template>
+      </span>
+      <button
+        type="button"
+        class="ml-auto text-caption text-muted transition-colors hover:text-brand"
+        @click="openSchedules"
+      >
+        {{ t("activity.autoSettings") }}
+      </button>
     </div>
 
     <div class="mt-4 flex flex-wrap items-center gap-3">
@@ -1533,17 +1678,16 @@ const runReportView = computed(() =>
                 >
                   <span class="mt-[4px] size-1 shrink-0 rounded-full bg-warn" />
                   <div class="min-w-0 flex-1">
-                    <a
+                    <button
                       v-if="task.jumpUrl"
-                      :href="task.jumpUrl"
-                      target="_blank"
-                      rel="noreferrer"
-                      class="text-ink-soft hover:text-brand hover:underline"
+                      type="button"
+                      class="text-left text-ink-soft hover:text-brand hover:underline"
                       :title="task.desc || task.title"
+                      @click="openInAppWindow(task.jumpUrl, task.title)"
                     >
                       {{ task.title }}
                       <ExternalLink :size="8" :stroke-width="2" class="inline align-baseline" />
-                    </a>
+                    </button>
                     <span v-else :title="task.desc">{{ task.title }}</span>
                     <div class="mt-0.5 leading-relaxed text-muted">{{ manualGuide(task.category) }}</div>
                   </div>
@@ -1561,16 +1705,15 @@ const runReportView = computed(() =>
               <div v-else-if="!group.automatable" class="mt-0.5 text-muted">
                 {{ entry.manualReason || t("activity.manualFallback") }}
               </div>
-              <a
+              <button
                 v-if="entry.jumpUrl && !entry.manualTasks.length"
-                :href="entry.jumpUrl"
-                target="_blank"
-                rel="noreferrer"
+                type="button"
                 class="mt-1 inline-flex items-center gap-0.5 text-brand hover:underline"
+                @click="openInAppWindow(entry.jumpUrl, group.title)"
               >
                 {{ t("activity.openInClient") }}
                 <ExternalLink :size="9" :stroke-width="2" />
-              </a>
+              </button>
             </div>
           </div>
         </div>

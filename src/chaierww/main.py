@@ -52,8 +52,11 @@ from chaierww.domain.isolation import IsolationService
 from chaierww.domain.login_health import LoginProbeService
 from chaierww.domain.metrics import MetricsStore
 from chaierww.domain.oauth import build_oauth
+from chaierww.domain.pool_audit import PoolAuditService
 from chaierww.domain.pool_checkup import PoolCheckupService
 from chaierww.domain.pool_health import PoolHealthService
+from chaierww.domain.pool_insight import PoolInsightService
+from chaierww.domain.pool_playbook import PoolPlaybookService
 from chaierww.domain.pool_refresh import PoolRefreshService
 from chaierww.domain.preferences import PreferencesStore
 from chaierww.domain.quota_guard import (
@@ -187,6 +190,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         preferences=preferences,
         isolation=isolation,
     )
+    # 号池洞察：可调度分 / 耗尽预测 / 补号计划 / 到期日历（只读，与选号同一套四态）。
+    pool_insight = PoolInsightService(
+        repository,
+        gateway,
+        relay=gateway_relay,
+        preferences=preferences,
+        isolation=isolation,
+        credits=credits,
+        scopes=tuple(item.key for item in all_scopes() if item.implemented),
+    )
+    # 号池审计：批量写前快照 + 一键回滚（只记本工具发起的写操作）。
+    pool_audit = PoolAuditService(resolved.home, lock=repository.lock)
     # 账号稳定度：只看本地已落盘的切换 / 登录 / 续期 / 网关记录。
     stability = StabilityService(
         repository,
@@ -320,6 +335,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 f"补跑 {outcome.get('rerunPairs', 0)} 项活动",
                 {"ok": 1, "skipped": 0, "failed": 0},
             )
+        if key == "pool_playbook":
+            # 批量策略：每个 `pb:<id>` 一条，各自按自己的筛选实时匹配（不看 account_ids）。
+            service = runtime.get("playbooks")
+            if service is None:
+                return "策略服务尚未就绪，本轮跳过", {
+                    "ok": 0,
+                    "skipped": 0,
+                    "failed": 0,
+                }
+            lines: list[str] = []
+            failed = 0
+            for token in activity_keys:
+                if not token.startswith("pb:"):
+                    continue
+                try:
+                    outcome = service.run_token(token)
+                except Exception:  # noqa: BLE001 - 单条策略失败不阻断其它策略
+                    logger.exception("计划任务执行批量策略失败：%s", token)
+                    failed += 1
+                    continue
+                if outcome is None:
+                    continue
+                lines.append(str(outcome.get("detail") or ""))
+            if not lines:
+                return (
+                    "没有可执行的批量策略（可能已在号池页删掉）",
+                    {"ok": 0, "skipped": 0, "failed": failed},
+                )
+            return "；".join(lines), {"ok": len(lines), "skipped": 0, "failed": failed}
         if key == "pool_supply":
             # 纯本地聚合，不打上游；告警是否展示由前端按现状实时计算。
             health = pool_health.health()
@@ -507,6 +551,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         health=runtime["health"],
         dedupe=duplicates,
     )
+    # 批量策略：筛选只在这里实现一份（手动跑与计划任务共用），动作走既有白名单。
+    playbooks = PoolPlaybookService(
+        resolved.home,
+        insight=pool_insight,
+        repository=repository,
+        login_probes=login_probes,
+        lifecycle=lifecycle,
+        checkup=pool_checkup,
+        audit=pool_audit,
+        scopes=tuple(item.key for item in all_scopes() if item.implemented),
+    )
+    runtime["playbooks"] = playbooks
 
     # 积分到期自动轮换（默认关闭，设置里手动开）：判定走 `domain/rotation.py`，
     # 这里只提供两个回调 —— 取快照（账号库 + 积分 + 客户端状态）与执行切换。
@@ -770,6 +826,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.compat = compat
     app.state.login_probes = login_probes
     app.state.pool_health = pool_health
+    app.state.pool_insight = pool_insight
+    app.state.pool_audit = pool_audit
+    app.state.playbooks = playbooks
     app.state.stability = stability
     app.state.isolation = isolation
     app.state.health = runtime["health"]

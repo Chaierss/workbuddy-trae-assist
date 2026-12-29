@@ -6,7 +6,7 @@ from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 #: 迁移前备份保留份数（按文件名时间排序滚动）。
 KEEP_PRE_MIGRATE = 5
 
@@ -427,6 +427,22 @@ def _migrate_v11(conn: sqlite3.Connection) -> None:
         conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA_V11 + "\nCOMMIT;")
 
 
+#: v12：活动流水记下「跳过 / 失败的原因分类」（done / upstream / prereq / detect / other）。
+#:
+#: 只靠 status 分不清两种 skipped：一种是「今天已经做完了」，另一种是「这次没做成、
+#: 下一轮再看」。前者应当让当天的失败结论失效，后者不能 —— 所以把分类落库，
+#: 由仓储的聚合查询一次判完，健康中心才不会把已经做完的活动一直报成失败。
+_SCHEMA_V12 = """
+ALTER TABLE activity_runs ADD COLUMN reason TEXT NOT NULL DEFAULT '';
+"""
+
+
+def _migrate_v12(conn: sqlite3.Connection) -> None:
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(activity_runs)")}
+    if "reason" not in columns:
+        conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA_V12 + "\nCOMMIT;")
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version >= SCHEMA_VERSION:
@@ -454,6 +470,8 @@ def migrate(conn: sqlite3.Connection) -> int:
         _migrate_v10(conn)
     if version < 11:
         _migrate_v11(conn)
+    if version < 12:
+        _migrate_v12(conn)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     return SCHEMA_VERSION
 

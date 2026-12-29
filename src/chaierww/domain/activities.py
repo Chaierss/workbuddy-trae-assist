@@ -83,6 +83,7 @@ from chaierww.domain.wb_extras import (
     detect_black_cat,
     detect_school,
     detect_travel,
+    eligible_tiers,
     run_active_map,
     run_black_cat,
     run_school,
@@ -103,6 +104,10 @@ WB_CHECKIN_PATH = "/v2/billing/meter/daily-checkin"
 WB_TASKS_PATH = "/v2/activity/growth/tasks"
 WB_STREAK_PATH = "/activity/growth/streak"
 WB_LOTTERY_PATH = "/activity/growth/lottery/chances"
+
+#: 成长任务在目录里的父活动 key。任务级拆卡后的子 key 一律是 ``父 key.<code>``。
+GROWTH_TASKS_KEY = "workbuddy.growth_tasks"
+GROWTH_TASK_PREFIX = f"{GROWTH_TASKS_KEY}."
 
 TRAE_CHECKIN_STATUS_PATH = "/trae/api/v2/ug/checkin_credits/status"
 TRAE_CHECKIN_CLAIM_PATH = "/trae/api/v2/ug/checkin_credits/claim"
@@ -354,10 +359,6 @@ WB_ALREADY_CHECKED_IN = 10001
 MANUAL_REASON_TASKS = (
     "这些任务要在客户端里真实操作（专家对话、使用技能、关注公众号等）才算完成，"
     "本工具没有对应的自动化动作"
-)
-MANUAL_REASON_STREAK = (
-    "补签、连签兑换、抽奖都要消耗账号里的补签卡或抽奖次数；当前两样都没有，"
-    "等上游发下来后本工具会自动代做"
 )
 
 #: 手动族按「怎么才能做完」分类，只做分类不做翻译：界面文案在前端语言包里。
@@ -782,6 +783,9 @@ class ActivityItem:
     jump_url: str = ""
     #: 仍需手动完成的具体条目（标题 / 说明 / 深链），逐条摊给用户，不藏起来。
     manual_tasks: tuple[dict[str, str], ...] = ()
+    #: 聚合型活动（成长任务）的**完整**条目：含已领取项，供明细视图逐条展示。
+    #: 单个条目的活动为空元组。
+    tasks: tuple[dict[str, Any], ...] = ()
 
     @property
     def actionable(self) -> bool:
@@ -808,6 +812,7 @@ class ActivityItem:
             "note": self.note,
             "jumpUrl": self.jump_url,
             "manualTasks": [dict(item) for item in self.manual_tasks],
+            "tasks": [dict(item) for item in self.tasks],
         }
 
 
@@ -967,6 +972,42 @@ def _http_failure_message(status_code: int) -> str:
     return f"响应不是 JSON（HTTP {status_code}）"
 
 
+def _retryable_network_error(exc: httpx.HTTPError) -> bool:
+    """连接层的瞬断值不值得原地再打一次。
+
+    DNS 抖动、握手被掐断、连接被重置通常一两秒内就恢复，重打一次往往就通了；
+    读超时不重试 —— 那说明上游慢，再等一次只会把失败时间翻倍。
+    """
+    return isinstance(
+        exc,
+        (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.ReadError,
+            httpx.RemoteProtocolError,
+        ),
+    )
+
+
+def _network_failure_message(exc: httpx.HTTPError) -> str:
+    """把网络层异常翻成用户看得懂、知道下一步做什么的一句话。
+
+    直接把 ``[Errno 11004] getaddrinfo failed`` 甩到健康中心，用户既不知道
+    是谁的问题，也不知道该等还是该改设置。
+    """
+    text = str(exc)
+    lowered = text.lower()
+    if "getaddrinfo" in lowered or "name resolution" in lowered or "11004" in lowered:
+        return "网络请求失败：域名解析失败，请检查本机网络或 DNS 设置"
+    if isinstance(exc, httpx.TimeoutException) or "timed out" in lowered:
+        return "网络请求失败：连接超时，请检查本机网络"
+    if "connection refused" in lowered:
+        return "网络请求失败：连接被拒绝，本机网络或代理可能不可用"
+    if "reset" in lowered or "aborted" in lowered or "remote protocol" in lowered:
+        return "网络请求失败：连接被中断，稍后重试即可"
+    return f"网络请求失败：{text or type(exc).__name__}"
+
+
 def _call(
     client: httpx.Client,
     method: str,
@@ -977,13 +1018,17 @@ def _call(
     """发一次请求，返回 ``(状态码, JSON 对象或 None, 错误文案)``。状态码 0 = 网络层失败。
 
     网关瞬时的 444/429 与 5xx 会在原地重试一次：这类错误往往只是连接被掐断，
-    立刻重打比把整个账号标成失败更划算（签到这类写动作本身按天幂等）。
+    立刻重打比把整个账号标成失败更划算（签到这类写动作本身按天幂等）；
+    连接层的瞬断（DNS / 握手 / 连接被重置）同样重试一次。
     """
     for attempt in range(2):
         try:
             response = client.request(method, url, headers=headers, json=body)
         except httpx.HTTPError as exc:
-            return 0, None, f"网络请求失败：{exc}"
+            if attempt == 0 and _retryable_network_error(exc):
+                time.sleep(HTTP_RETRY_DELAY_SECONDS)
+                continue
+            return 0, None, _network_failure_message(exc)
         if attempt == 0 and _retryable_status(response.status_code):
             time.sleep(HTTP_RETRY_DELAY_SECONDS)
             continue
@@ -1105,29 +1150,55 @@ def parse_wb_tasks(tasks: list[Any]) -> ActivityItem:
     #: 手动族里第一条的客户端深链 —— 让「需手动」也能一键跳到对应页面。
     manual_jump = ""
     manual_tasks: list[dict[str, str]] = []
+    #: 完整任务清单：已领取的也要留一条，明细视图才能展示「一共几项、还差哪几项」。
+    task_rows: list[dict[str, Any]] = []
     for task in tasks:
         if not isinstance(task, dict):
             continue
         status = _text(task.get("accept_status"))
         code = _text(task.get("task_code"))
+        title = _text(task.get("title")) or code
+        desc = _text(task.get("task_desc")) or _text(task.get("description"))
+        jump = _abs_jump_url(task.get("jump_url"))
+        progress = task.get("progress") if isinstance(task.get("progress"), dict) else {}
+        current = _int(progress.get("current"))
+        target = _int(progress.get("target"))
+        if code:
+            task_rows.append(
+                {
+                    "code": code,
+                    "title": title,
+                    "desc": desc,
+                    "status": "claimed" if status == "claimed" else "pending",
+                    "reward": _num(task.get("reward_credit")),
+                    "progressCurrent": current,
+                    "progressTarget": target,
+                    "progressText": (
+                        f"{current}/{target}" if current is not None and target else ""
+                    ),
+                    # 有动作表覆盖 → 本工具能代做；其余靠人工或尚未接入。
+                    "automatable": code in _AUTOMATABLE_TASK_CODES,
+                    "category": manual_category(code),
+                    "jumpUrl": jump,
+                }
+            )
         if status == "claimed":
             claimed += 1
             continue
-        pending.append(_text(task.get("title")) or code)
+        pending.append(title)
         potential += _num(task.get("reward_credit")) or 0.0
         # 有动作表覆盖的任务码 → 可自动；其余（expert/skill/小程序族）仍需手动。
         if code and code in _AUTOMATABLE_TASK_CODES:
             automatable_codes.add(code)
         else:
-            jump = _abs_jump_url(task.get("jump_url"))
             if jump and not manual_jump:
                 manual_jump = jump
             if code:
                 manual_tasks.append(
                     {
                         "code": code,
-                        "title": _text(task.get("title")) or code,
-                        "desc": _text(task.get("task_desc")) or _text(task.get("description")),
+                        "title": title,
+                        "desc": desc,
                         "jumpUrl": jump,
                         "category": manual_category(code),
                     }
@@ -1183,6 +1254,7 @@ def parse_wb_tasks(tasks: list[Any]) -> ActivityItem:
         note=note,
         jump_url=manual_jump,
         manual_tasks=tuple(manual_tasks),
+        tasks=tuple(task_rows),
     )
 
 
@@ -1204,17 +1276,20 @@ def parse_wb_streak(data: dict[str, Any], *, chances: int | None = None) -> Acti
         else {}
     )
     tiers = redemption.get("tiers") if isinstance(redemption.get("tiers"), list) else []
-    claimable_tiers: list[str] = []
-    for tier in tiers:
-        if not isinstance(tier, dict):
-            continue
-        name = _text(tier.get("tier"))
-        status = _text(redemption.get(f"tier_{name}_status"))
-        if status and status not in ("locked", "claimed", "done"):
-            claimable_tiers.append(name)
+    # 与执行侧同一判据：天数够 + 上游没标 locked/claimed/done 才算「可领」。
+    # 只看状态不看天数，会把「状态写着可领、其实还差几天」的档位永远点成待办。
+    claimable_tiers: list[str] = [
+        name for name, _credit in eligible_tiers(days, redemption, tiers)
+    ]
 
-    # 有东西可拿 → 待处理；否则只要连签在推进就算进行中。
-    if claimable_tiers or card_balance > 0 or (chances or 0) > 0:
+    # 「待做」只认上游明确说「现在能领 / 能抽」的信号：可兑换档位、抽奖次数。
+    #
+    # 补签卡本身**不算**待办：昨天没有漏签时它不会被消耗，手里囤着是常态。
+    # 以前拿「有补签卡」点灯，这类号会永远显示待办 —— 一键执行完还是那几项，
+    # 因为点下去只会得到一串「昨日没有漏签」的跳过。补签仍然每天由计划任务
+    # 自动尝试（见 wb_extras.run_streak_rewards），只是不再冒充「今天该做的事」。
+    claims = bool(claimable_tiers) or (chances or 0) > 0
+    if claims:
         state = STATE_TODO
     elif days > 0:
         state = STATE_IN_PROGRESS
@@ -1227,6 +1302,8 @@ def parse_wb_streak(data: dict[str, Any], *, chances: int | None = None) -> Acti
     if month_total is not None:
         notes.append(f"本月 {month_total} 天")
     notes.append(f"补签卡 {card_balance}{f'/{card_max}' if card_max else ''} 张")
+    if card_balance > 0 and not claims:
+        notes.append("补签卡待用（昨天漏签时自动补）")
     if chances is not None:
         notes.append(f"抽奖 {chances} 次")
     if claimable_tiers:
@@ -1243,16 +1320,16 @@ def parse_wb_streak(data: dict[str, Any], *, chances: int | None = None) -> Acti
             break
 
     label = "连签里程"
-    # 有可领档位 / 补签卡 / 抽奖次数 → 本工具能代做；否则没有动作可执行。
-    automatable = bool(claimable_tiers or card_balance > 0 or (chances or 0) > 0)
+    # 礼包 / 补偿 / 补签 / 兑换 / 抽奖整条链本工具都能代做：能不能做与今天
+    # 有没有东西可拿是两个维度，后者由 state 表达。
     return ActivityItem(
         key="workbuddy.streak",
         platform="workbuddy",
         group=GROUP_SEASONAL,
         title=label,
         state=state,
-        automatable=automatable,
-        manual_reason="" if automatable else MANUAL_REASON_STREAK,
+        automatable=True,
+        manual_reason="",
         progress_current=days,
         progress_target=_tier_days(next_tier) if next_tier else None,
         progress_text=(
@@ -1478,17 +1555,15 @@ class ActivitiesService:
                 tasks = raw_tasks
         if tasks is not None:
             items.append(parse_wb_tasks(tasks))
-            cat = detect_black_cat(tasks)
-            if cat is not None:
-                items.append(
-                    _extra_item(
-                        key="workbuddy.black_cat",
-                        title="夜猫子",
-                        subtitle="23:00–08:00 使用 GLM-5.2",
-                        group=GROUP_DAILY,
-                        extra=cat,
-                    )
+            items.append(
+                _extra_item(
+                    key="workbuddy.black_cat",
+                    title="夜猫子",
+                    subtitle="23:00–08:00 使用 GLM-5.2",
+                    group=GROUP_DAILY,
+                    extra=detect_black_cat(tasks),
                 )
+            )
         else:
             message = _message_of(body) or error or f"HTTP {status_code}"
             self._note_auth(account, status_code, body, message)
@@ -1658,13 +1733,24 @@ class ActivitiesService:
             raise ActivityBusyError("上一次一键执行还没结束，请稍等")
         # 已结束的活动一律不执行：上游不再发奖励，代做只会得到一串业务失败。
         # 这里统一收口，计划任务、全量执行、单活动执行都受益。
-        keys = available_keys() if keys is None else keys & available_keys()
+        # 拆卡后的 ``workbuddy.growth_tasks.<code>`` 先并回父活动做白名单校验，
+        # 再单独记下要跑哪几项任务：不并回去会被目录白名单直接丢掉。
+        task_codes: set[str] | None = None
+        if keys is None:
+            keys = set(available_keys())
+        else:
+            task_codes = _growth_task_codes(keys)
+            keys = {root_key(key) for key in keys} & available_keys()
         done = self._ok_today()
         retried = 0
         retry_ok = 0
         try:
             results = self._run_accounts(
-                accounts, include_growth=include_growth, keys=keys, done=done
+                accounts,
+                include_growth=include_growth,
+                keys=keys,
+                done=done,
+                task_codes=task_codes,
             )
             if retry_failed:
                 retry_targets = _retry_targets(accounts, results)
@@ -1678,6 +1764,7 @@ class ActivitiesService:
                             include_growth=include_growth,
                             keys=keys,
                             done=done,
+                            task_codes=task_codes,
                         )
                     ]
                     retry_ok = sum(1 for item in second if item.status == RESULT_OK)
@@ -1740,7 +1827,8 @@ class ActivitiesService:
                 "ignored": ignored,
             }
         wanted_accounts = {account_id for account_id, _ in wanted}
-        keys = {_root_key(key) for _, key in wanted}
+        # 任务级失败重跑要精确到那一条任务，所以原样交给 run()，由它并回父 key。
+        keys = {key for _, key in wanted}
         subset = [account for account in accounts if account.id in wanted_accounts]
         report = self.run(subset, keys=keys)
         report["rerun"] = len(wanted)
@@ -1766,6 +1854,7 @@ class ActivitiesService:
         include_growth: bool = True,
         keys: set[str] | None = None,
         done: dict[str, set[str]] | None = None,
+        task_codes: set[str] | None = None,
     ) -> list[RunResult]:
         results: list[RunResult] = []
         for index, account in enumerate(accounts):
@@ -1778,6 +1867,7 @@ class ActivitiesService:
                     include_growth=include_growth,
                     keys=keys,
                     done=(done or {}).get(account.id, set()),
+                    task_codes=task_codes,
                 )
             )
         return results
@@ -1856,6 +1946,7 @@ class ActivitiesService:
         include_growth: bool = True,
         keys: set[str] | None = None,
         done: set[str] | None = None,
+        task_codes: set[str] | None = None,
     ) -> list[RunResult]:
         try:
             platform = get_scope(account.scope).platform
@@ -1883,7 +1974,12 @@ class ActivitiesService:
             return []
         if platform == "workbuddy":
             return self._run_workbuddy(
-                account, credential, include_growth=include_growth, keys=keys, done=done
+                account,
+                credential,
+                include_growth=include_growth,
+                keys=keys,
+                done=done,
+                task_codes=task_codes,
             )
         if platform == "trae":
             return self._run_trae(account, credential, keys=keys, done=done)
@@ -1897,6 +1993,7 @@ class ActivitiesService:
         include_growth: bool = True,
         keys: set[str] | None = None,
         done: set[str] | None = None,
+        task_codes: set[str] | None = None,
     ) -> list[RunResult]:
         key, title = "workbuddy.daily_checkin", "每日签到"
 
@@ -1979,7 +2076,12 @@ class ActivitiesService:
                 if item.state == STATE_DONE:
                     results.append(
                         self._result(
-                            account, key, title, RESULT_SKIPPED, item.reward_text or "今日已签到"
+                            account,
+                            key,
+                            title,
+                            RESULT_SKIPPED,
+                            item.reward_text or "今日已签到",
+                            reason=REASON_DONE,
                         )
                     )
                 elif item.state == STATE_NOT_STARTED:
@@ -1997,10 +2099,11 @@ class ActivitiesService:
                     )
 
         # 成长任务：有 runner、且本轮允许跑成长任务时才做；结果逐项转成 RunResult。
+        # ``task_codes`` 非空 = 活动页点的是某一项任务的独立卡片，只跑那一项。
         if include_growth and self._growth_runner is not None and want(
             "workbuddy.growth_tasks"
         ):
-            results.extend(self._run_growth_tasks(account, credential))
+            results.extend(self._run_growth_tasks(account, credential, codes=task_codes))
 
         # 额外活动：连签奖励链 / 派猫猫 / 夜猫子 / 开学季。
         # 这些动作都会写上游（领奖、派猫、做小程序任务），只在「全部活动」档位执行；
@@ -2060,11 +2163,15 @@ class ActivitiesService:
         return results
 
     def _run_growth_tasks(
-        self, account: Account, credential: dict[str, Any]
+        self,
+        account: Account,
+        credential: dict[str, Any],
+        *,
+        codes: set[str] | None = None,
     ) -> list[RunResult]:
         key, title = "workbuddy.growth_tasks", "成长任务"
         try:
-            report = self._growth_runner.run_all(credential)
+            report = self._growth_runner.run_all(credential, codes=codes)
         except Exception as exc:  # noqa: BLE001 - 任何意外都归为失败项，不炸整个 run
             logger.exception("成长任务自动化异常：%s", exc)
             return [self._result(account, key, title, RESULT_FAILED, f"成长任务执行异常：{exc}")]
@@ -2076,9 +2183,8 @@ class ActivitiesService:
 
         outcomes = report.get("outcomes", [])
         if not outcomes:
-            return [
-                self._result(account, key, title, RESULT_SKIPPED, "没有可自动执行的成长任务")
-            ]
+            message = "该账号没有这项成长任务" if codes else "没有可自动执行的成长任务"
+            return [self._result(account, key, title, RESULT_SKIPPED, message)]
 
         results: list[RunResult] = []
         for outcome in outcomes:
@@ -2305,6 +2411,9 @@ class ActivitiesService:
                 "status": item.status,
                 "message": item.message,
                 "reward": item.reward,
+                # 跳过 / 失败的原因分类一起落库：健康中心据此分清「今天已经做完」
+                # 与「这轮没做成」，不再把查无实据的失败一直挂着。
+                "reason": item.reason,
                 # 目录版本跟着流水走：升级目录后能一眼看出哪些结论是旧目录给的。
                 "catalogVersion": OFFICIAL_CATALOG_VERSION,
             }
@@ -2350,14 +2459,24 @@ class ActivitiesService:
             self._growth_runner.close()
 
 
-def _root_key(key: str) -> str:
+def root_key(key: str) -> str:
     """把「成长任务子项」收敛回目录里的父活动 key。
 
-    流水里成长任务按 ``workbuddy.growth_tasks.<code>`` 一行一项，但执行入口只认
-    目录里的 8 个 key；重跑时必须先映射回父 key，否则会被白名单直接过滤掉。
+    流水里成长任务按 ``workbuddy.growth_tasks.<code>`` 一行一项，但目录白名单只认
+    ``workbuddy.growth_tasks``；执行入口必须先映射回父 key 再校验可用性。
     """
-    prefix = "workbuddy.growth_tasks."
-    return "workbuddy.growth_tasks" if key.startswith(prefix) else key
+    return GROWTH_TASKS_KEY if key.startswith(GROWTH_TASK_PREFIX) else key
+
+
+def _growth_task_codes(keys: set[str]) -> set[str] | None:
+    """本次请求要跑哪几项成长任务；``None`` = 整张任务列表全跑。
+
+    父 key 与子 key 同时出现时以父 key 为准（用户点的是整张活动卡）。
+    """
+    if GROWTH_TASKS_KEY in keys:
+        return None
+    codes = {key[len(GROWTH_TASK_PREFIX) :] for key in keys if key.startswith(GROWTH_TASK_PREFIX)}
+    return codes or None
 
 
 def _summarize_results(results: list[RunResult]) -> dict[str, int]:
@@ -2442,6 +2561,32 @@ def summarize_briefs(accounts: list[AccountActivities]) -> dict[str, dict[str, A
     return briefs
 
 
+def activity_pulse(accounts: list[AccountActivities]) -> dict[str, int]:
+    """「今日活动」速览的**唯一口径**：概览侧栏与活动页共用同一份计算。
+
+    以前概览自己算一份、活动页执行完只更新页面内数字，侧栏的「待做 N」会一直
+    停在执行前的值。把它抽出来，两边都从同一份检测结果算，执行完立刻回落。
+
+    分母只算「今天有意义的项」（已完成 + 可自动 + 需手动），与活动页的
+    「完成进度」完全一致；不可查 / 未开放的项不计入，否则这个比例永远到不了 100%。
+    """
+    items = [item for account in accounts for item in account.items]
+    done = sum(1 for item in items if item.state == STATE_DONE)
+    actionable = sum(1 for item in items if item.actionable)
+    manual = sum(1 for item in items if not item.automatable and item.state != STATE_DONE)
+    return {
+        "accounts": len(accounts),
+        "detectable": sum(1 for account in accounts if account.detectable),
+        "activityActionable": actionable,
+        #: 还有 ≥1 项可自动完成的账号数（与「今日待做」清单同一口径）。
+        "activityActionableAccounts": sum(
+            1 for account in accounts if any(item.actionable for item in account.items)
+        ),
+        "activityDone": done,
+        "activityTotal": done + actionable + manual,
+    }
+
+
 def summarize(accounts: list[AccountActivities]) -> dict[str, int]:
     """页面顶部的几个数。
 
@@ -2483,6 +2628,186 @@ def _account_platform(account: AccountActivities) -> str:
         return account.platform
 
 
+#: 活动级统计桶。每个账号在每个活动（或任务）上只落一个桶，
+#: 保证这些计数之和恒等于 ``accountsTotal``。
+_CAMPAIGN_BUCKETS: tuple[str, ...] = (
+    "done",
+    "todo",
+    "inProgress",
+    "manual",
+    "unavailable",
+    "notDetected",
+)
+
+
+def _item_bucket(item: ActivityItem | None) -> str:
+    """账号级活动项 → 统计桶。``None`` = 没检测到这一项。"""
+    if item is None:
+        # 可检测但没返回这一项：算「未检测到」，不冒充不可用。
+        return "notDetected"
+    if item.state == STATE_DONE:
+        return "done"
+    if item.state in (STATE_UNAVAILABLE, STATE_NOT_STARTED):
+        return "unavailable"
+    if not item.automatable:
+        return "manual"
+    if item.state == STATE_TODO:
+        return "todo"
+    if item.state == STATE_IN_PROGRESS:
+        return "inProgress"
+    return "unavailable"
+
+
+def _task_bucket(task: dict[str, Any]) -> str:
+    """成长任务行 → 统计桶：已领取 / 可自动待做 / 需手动。"""
+    if task.get("status") == "claimed":
+        return "done"
+    return "todo" if task.get("automatable") else "manual"
+
+
+def _campaign_status(accounts_total: int, counts: dict[str, int]) -> str:
+    if accounts_total == 0:
+        return CAMPAIGN_NO_ACCOUNTS
+    if counts["notDetected"] == accounts_total:
+        return CAMPAIGN_NOT_DETECTED
+    if counts["done"] == accounts_total:
+        return CAMPAIGN_DONE
+    if counts["done"]:
+        return CAMPAIGN_PARTIAL
+    if counts["todo"] or counts["inProgress"] or counts["manual"]:
+        return CAMPAIGN_ACTIVE
+    return CAMPAIGN_UNAVAILABLE
+
+
+def _period_range(items: list[ActivityItem | None]) -> tuple[str | None, str | None]:
+    starts = [item.period_start for item in items if item and item.period_start]
+    ends = [item.period_end for item in items if item and item.period_end]
+    return (min(starts) if starts else None, max(ends) if ends else None)
+
+
+def _campaign_row(
+    entry: dict[str, Any],
+    accounts_total: int,
+    counts: dict[str, int],
+    periods: tuple[str | None, str | None],
+) -> dict[str, Any]:
+    """目录条目 + 统计桶 → 一张活动卡片的完整载荷。"""
+    return {
+        "key": entry["key"],
+        "platform": entry["platform"],
+        "group": entry["group"],
+        "title": entry["title"],
+        "subtitle": entry["subtitle"],
+        "description": entry["description"],
+        "rewardHint": entry["rewardHint"],
+        "automatable": entry["automatable"],
+        "theme": entry["theme"],
+        "icon": entry["icon"],
+        "tags": list(entry["tags"]),
+        "rules": list(entry["rules"]),
+        "rewards": list(entry["rewards"]),
+        "periodNote": entry["periodNote"],
+        "officialUrl": entry["officialUrl"],
+        "officialLabel": entry["officialLabel"],
+        "featured": entry["featured"],
+        "sortOrder": entry["sortOrder"],
+        "accountsTotal": accounts_total,
+        "detectable": accounts_total - counts["notDetected"],
+        "done": counts["done"],
+        "todo": counts["todo"],
+        "inProgress": counts["inProgress"],
+        "manual": counts["manual"],
+        "unavailable": counts["unavailable"],
+        "notDetected": counts["notDetected"],
+        # 「现在点执行能推进」的只有 todo：in_progress 是「猫在路上 / 不在夜间窗口」
+        # 这类状态，执行也只会被跳过，算进来会让卡片永远挂着「执行本活动 · N」。
+        "actionable": counts["todo"],
+        "allDone": accounts_total > 0 and counts["done"] == accounts_total,
+        "status": _campaign_status(accounts_total, counts),
+        "periodStart": periods[0],
+        "periodEnd": periods[1],
+    }
+
+
+def _task_codes(items: list[ActivityItem | None]) -> list[str]:
+    """聚合活动里出现过的任务码：按上游返回顺序取并集，不重排。"""
+    codes: list[str] = []
+    for item in items:
+        if item is None:
+            continue
+        for task in item.tasks:
+            code = _text(task.get("code"))
+            if code and code not in codes:
+                codes.append(code)
+    return codes
+
+
+def _task_campaign_rows(
+    entry: dict[str, Any],
+    items: list[ActivityItem | None],
+    codes: list[str],
+    accounts_total: int,
+    periods: tuple[str | None, str | None],
+) -> list[dict[str, Any]]:
+    """把聚合活动摊成逐任务的卡片：每项任务各自统计账号级进度。
+
+    聚合父卡不再输出，避免「父卡说 6/18、下面又铺 18 张卡」的重复。
+    卡片 key 用 ``父 key.<code>``，与执行流水里的子项 key 完全一致 ——
+    点「执行本任务」提交的就是这个 key，后端能精确到那一项。
+    """
+    rows: list[dict[str, Any]] = []
+    for index, code in enumerate(codes):
+        counts = {name: 0 for name in _CAMPAIGN_BUCKETS}
+        title = ""
+        desc = ""
+        reward: float | None = None
+        automatable = False
+        category = "other"
+        for item in items:
+            task = None
+            if item is not None:
+                task = next(
+                    (row for row in item.tasks if _text(row.get("code")) == code), None
+                )
+            if task is None:
+                counts["notDetected"] += 1
+                continue
+            title = title or _text(task.get("title")) or code
+            desc = desc or _text(task.get("desc"))
+            if reward is None:
+                reward = _num(task.get("reward"))
+            automatable = automatable or bool(task.get("automatable"))
+            category = _text(task.get("category")) or category
+            counts[_task_bucket(task)] += 1
+
+        row = _campaign_row(entry, accounts_total, counts, periods)
+        row.update(
+            {
+                "key": f"{entry['key']}.{code}",
+                "title": title or code,
+                "subtitle": desc,
+                "description": desc or entry["description"],
+                "rewardHint": (
+                    f"完成可得 {_fmt(reward)} 积分" if reward else entry["rewardHint"]
+                ),
+                "automatable": automatable,
+                # 任务卡由前端用「可自动 / 需手动 / 待接入」徽标表达，不再重复父活动标签。
+                "tags": [],
+                "rules": [],
+                "rewards": [],
+                "featured": False,
+                # 保留父活动内的原始顺序，又不会和其它活动抢排序。
+                "sortOrder": entry["sortOrder"] + (index + 1) / 1000,
+                "parentKey": entry["key"],
+                "parentTitle": entry["title"],
+                "taskCode": code,
+                "taskCategory": category,
+            }
+        )
+        rows.append(row)
+    return rows
+
+
 def summarize_campaigns(accounts: list[AccountActivities]) -> list[dict[str, Any]]:
     """把账号明细聚合到每个官方活动上，供活动卡片/概览直接渲染。
 
@@ -2501,91 +2826,31 @@ def summarize_campaigns(accounts: list[AccountActivities]) -> list[dict[str, Any
         platform = entry["platform"]
         accounts_total = platform_counts.get(platform, 0)
 
-        done = todo = in_progress = manual = unavailable = not_detected = 0
-        period_starts: list[str] = []
-        period_ends: list[str] = []
+        # 每个账号 → 这一项活动（None = 该号没检测到）。不可检测与缺项都算未检测。
+        items: list[ActivityItem | None] = []
         for account in accounts:
             if _account_platform(account) != platform:
                 continue
             if not account.detectable:
-                not_detected += 1
+                items.append(None)
                 continue
-            item = next(
-                (candidate for candidate in account.items if candidate.key == key), None
+            items.append(
+                next((candidate for candidate in account.items if candidate.key == key), None)
             )
-            if item is None:
-                # 可检测但没返回这一项：算「未检测到」，不冒充不可用。
-                not_detected += 1
-                continue
-            if item.period_start:
-                period_starts.append(item.period_start)
-            if item.period_end:
-                period_ends.append(item.period_end)
-            if item.state == STATE_DONE:
-                done += 1
-            elif item.state in (STATE_UNAVAILABLE, STATE_NOT_STARTED):
-                unavailable += 1
-            elif not item.automatable:
-                manual += 1
-            elif item.state == STATE_TODO:
-                todo += 1
-            elif item.state == STATE_IN_PROGRESS:
-                in_progress += 1
-            else:
-                unavailable += 1
 
-        detectable = accounts_total - not_detected
-        actionable = todo + in_progress
-        all_done = accounts_total > 0 and done == accounts_total
+        periods = _period_range(items)
+        codes = _task_codes(items)
+        if codes:
+            # 聚合活动（成长任务）拆成逐任务卡片：父卡不再出现，避免重复。
+            campaigns.extend(
+                _task_campaign_rows(entry, items, codes, accounts_total, periods)
+            )
+            continue
 
-        if accounts_total == 0:
-            status = CAMPAIGN_NO_ACCOUNTS
-        elif not_detected == accounts_total:
-            status = CAMPAIGN_NOT_DETECTED
-        elif all_done:
-            status = CAMPAIGN_DONE
-        elif done and (todo or in_progress or manual or unavailable or not_detected):
-            status = CAMPAIGN_PARTIAL
-        elif todo or in_progress or manual:
-            status = CAMPAIGN_ACTIVE
-        else:
-            status = CAMPAIGN_UNAVAILABLE
-
-        campaigns.append(
-            {
-                "key": key,
-                "platform": platform,
-                "group": entry["group"],
-                "title": entry["title"],
-                "subtitle": entry["subtitle"],
-                "description": entry["description"],
-                "rewardHint": entry["rewardHint"],
-                "automatable": entry["automatable"],
-                "theme": entry["theme"],
-                "icon": entry["icon"],
-                "tags": list(entry["tags"]),
-                "rules": list(entry["rules"]),
-                "rewards": list(entry["rewards"]),
-                "periodNote": entry["periodNote"],
-                "officialUrl": entry["officialUrl"],
-                "officialLabel": entry["officialLabel"],
-                "featured": entry["featured"],
-                "sortOrder": entry["sortOrder"],
-                "accountsTotal": accounts_total,
-                "detectable": detectable,
-                "done": done,
-                "todo": todo,
-                "inProgress": in_progress,
-                "manual": manual,
-                "unavailable": unavailable,
-                "notDetected": not_detected,
-                "actionable": actionable,
-                "allDone": all_done,
-                "status": status,
-                "periodStart": min(period_starts) if period_starts else None,
-                "periodEnd": max(period_ends) if period_ends else None,
-            }
-        )
+        counts = {name: 0 for name in _CAMPAIGN_BUCKETS}
+        for item in items:
+            counts[_item_bucket(item)] += 1
+        campaigns.append(_campaign_row(entry, accounts_total, counts, periods))
     campaigns.extend(_uncatalogued_campaigns(accounts, platform_counts))
 
     # 未收录活动永远排在已收录活动之后，避免一个上游新 key 抢走主推位。
@@ -2674,7 +2939,7 @@ def _uncatalogued_campaigns(
                 "manual": int(slot["manual"]),
                 "unavailable": int(slot["unavailable"]),
                 "notDetected": not_detected,
-                "actionable": int(slot["todo"]) + int(slot["inProgress"]),
+                "actionable": int(slot["todo"]),
                 "allDone": accounts_total > 0 and int(slot["done"]) == accounts_total,
                 "status": CAMPAIGN_UNCATALOGUED,
                 "periodStart": None,

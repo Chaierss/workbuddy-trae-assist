@@ -54,6 +54,7 @@ import {
   type UsageTurnBrief,
 } from "../api";
 import { localeTag, t, type MessageKey } from "../lib/i18n";
+import { useOverlayDismiss } from "../lib/overlay";
 import { scopedPath } from "../stores/app";
 
 const PLATFORM_LABEL: Record<string, string> = {
@@ -886,6 +887,13 @@ const shownDrawerMessages = computed(() =>
 function closeDrawer(): void {
   drawer.value = null;
 }
+
+const drawerPanel = ref<HTMLElement | null>(null);
+useOverlayDismiss({
+  isOpen: () => Boolean(drawer.value),
+  onClose: closeDrawer,
+  panel: drawerPanel,
+});
 
 /** 摘要 → 对话气泡：本机只索引到请求/回答摘要时，也把这两条展示出来。 */
 function briefMessages(brief: UsageTurnBrief | null): ConversationMessage[] {
@@ -2283,9 +2291,15 @@ onMounted(() => {
     </div>
 
     <!-- ================= 对话抽屉 ================= -->
-    <div v-if="drawer" class="fixed inset-0 z-[var(--z-modal)] flex justify-end">
-      <div class="absolute inset-0 bg-black/25" @click="closeDrawer" />
-      <aside class="relative flex h-full w-full max-w-[620px] flex-col border-l border-line bg-canvas shadow-xl">
+    <div v-if="drawer" class="fixed inset-0 z-[var(--z-drawer)] flex justify-end">
+      <div class="absolute inset-0" @click="closeDrawer" />
+      <aside
+        ref="drawerPanel"
+        role="dialog"
+        aria-modal="true"
+        tabindex="-1"
+        class="relative flex h-full w-full max-w-[620px] flex-col border-l border-line bg-canvas shadow-xl"
+      >
         <header class="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
           <div class="min-w-0">
             <div class="truncate text-title font-semibold text-ink">{{ drawer.title }}</div>

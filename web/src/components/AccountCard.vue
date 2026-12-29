@@ -35,6 +35,7 @@ import {
   type SyncAccountStatus,
 } from "../api";
 import { t, type MessageKey } from "../lib/i18n";
+import { BAND_LABEL, BAND_TONE, reasonLabel, type Band } from "../lib/poolBands";
 
 /** 卡片上的风险筛选口径，与号池页顶部的健康度卡片一致。 */
 export type RiskKey = "credential" | "expiring" | "low";
@@ -61,6 +62,12 @@ const props = defineProps<{
   isolation?: IsolationItem | null;
   /** 号池里同号记录的总条数（含自己）：>1 时显示「同号 ×N」角标。 */
   duplicateCount?: number;
+  /** 可调度分档：null = 洞察还没拉到，不占位（不冒充任何一档）。 */
+  band?: Band | null;
+  /** 可调度分：徽标里带出来，省得用户再点一次洞察面板。 */
+  score?: number | null;
+  /** 扣分原因 code：tooltip 里逐条说明「为什么不是主力」。 */
+  bandReasons?: string[];
   /** 本机是否有可读取的桌面客户端：服务端部署时没有，隐藏「从客户端导入」。 */
   clientImportable?: boolean;
 }>();
@@ -152,6 +159,20 @@ const loginMap: Record<
 };
 
 const loginInfo = computed(() => loginMap[props.account.loginState] ?? null);
+
+/**
+ * 分档徽标说明：分数 + 每条扣分原因。
+ * 只写「观察档」而不写为什么，用户只能猜；这里把后端的 reason code 翻出来。
+ */
+const bandTitle = computed(() => {
+  if (!props.band) return "";
+  const head = t("accounts.band.tooltip", {
+    band: t(BAND_LABEL[props.band]),
+    score: props.score ?? 0,
+  });
+  const reasons = (props.bandReasons ?? []).map(reasonLabel);
+  return reasons.length ? `${head}\n${reasons.join(" / ")}` : head;
+});
 
 /** 今日活动行始终可点：点进活动页，由那边统一执行。 */
 const activityHint = computed(() =>
@@ -570,6 +591,15 @@ function formatCredits(value: number | null): string {
             class="shrink-0 rounded-full bg-line-soft px-1.5 py-[1px] text-micro font-medium leading-none text-ink-soft"
           >
             {{ platformLabel }}
+          </span>
+          <!-- 可调度分档：与网关选号同一判定，紧凑视图也留着（这是「能不能用」的主结论） -->
+          <span
+            v-if="band"
+            class="shrink-0 rounded-full px-1.5 py-[1px] text-micro font-medium leading-none"
+            :class="BAND_TONE[band]"
+            :title="bandTitle"
+          >
+            {{ t(BAND_LABEL[band]) }}<template v-if="score !== null && score !== undefined"> {{ score }}</template>
           </span>
           <span
             v-if="subscriptionLabel"

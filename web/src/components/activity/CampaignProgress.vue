@@ -22,6 +22,7 @@ const segments = computed(() => {
   const rows = [
     { key: "done", count: props.campaign.done, class: "bg-brand" },
     { key: "actionable", count: props.campaign.actionable, class: "bg-warn" },
+    { key: "inProgress", count: props.campaign.inProgress, class: "bg-info" },
     { key: "manual", count: props.campaign.manual, class: "bg-line-strong" },
     { key: "unavailable", count: props.campaign.unavailable, class: "bg-danger/60" },
     { key: "notDetected", count: props.campaign.notDetected, class: "bg-line" },
@@ -52,6 +53,9 @@ const segments = computed(() => {
     <div class="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-caption">
       <span v-if="campaign.actionable" class="text-warn">
         {{ t("activity.officialActionable", { count: campaign.actionable }) }}
+      </span>
+      <span v-if="campaign.inProgress" class="text-info">
+        {{ t("activity.officialInProgressCount", { count: campaign.inProgress }) }}
       </span>
       <span v-if="campaign.manual" class="text-muted">
         {{ t("activity.officialManualCount", { count: campaign.manual }) }}

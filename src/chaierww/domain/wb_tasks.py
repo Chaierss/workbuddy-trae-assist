@@ -864,12 +864,20 @@ class GrowthTaskRunner:
     def close(self) -> None:
         self._client.close()
 
-    def run_all(self, credential: dict[str, Any]) -> dict[str, Any]:
-        """对该账号执行全部可自动的成长任务。幂等：已完成的自动跳过。"""
-        with self._lock:
-            return self._run_all_locked(credential)
+    def run_all(
+        self, credential: dict[str, Any], *, codes: set[str] | None = None
+    ) -> dict[str, Any]:
+        """对该账号执行可自动的成长任务。幂等：已完成的自动跳过。
 
-    def _run_all_locked(self, credential: dict[str, Any]) -> dict[str, Any]:
+        ``codes`` 只跑指定的任务码（活动页把任务拆成独立卡片后，单卡执行走这里）；
+        ``None`` 表示整张任务列表全跑。
+        """
+        with self._lock:
+            return self._run_all_locked(credential, codes)
+
+    def _run_all_locked(
+        self, credential: dict[str, Any], codes: set[str] | None = None
+    ) -> dict[str, Any]:
         started = time.monotonic()
 
         def budget_left() -> float:
@@ -892,7 +900,20 @@ class GrowthTaskRunner:
         idle: list[GrowthTask] = []
 
         for task in tasks:
+            if codes is not None and task.code not in codes:
+                continue
             if task.locked or task.claimed:
+                # 单任务卡执行时，已领取也要给一条明确结论：否则界面只能看到
+                # 「没有这项任务」，把「已经做完了」错说成「上游没有」。
+                if codes is not None:
+                    outcomes.append(
+                        TaskRunOutcome(
+                            task.code,
+                            task.title,
+                            "skipped",
+                            "任务已领取或已锁定，无需重复执行",
+                        )
+                    )
                 continue
             entry = ACTIONS.get(task.code)
             if entry is None:

@@ -1,17 +1,26 @@
-﻿<script setup lang="ts">
-import { computed } from "vue";
+<script setup lang="ts">
+import { computed, ref } from "vue";
 import { Check, Copy, Gauge, KeyRound, Pencil, SlidersHorizontal, X } from "lucide-vue-next";
 import ConfirmDialog from "../../components/ConfirmDialog.vue";
 import SectionCard from "../../components/SectionCard.vue";
 import StatusPill from "../../components/StatusPill.vue";
 import { formatTime, type GatewayKey } from "../../api";
 import { t } from "../../lib/i18n";
+import { useOverlayDismiss } from "../../lib/overlay";
 import KeyLimitFields from "./KeyLimitFields.vue";
 import ModelScopePicker from "./ModelScopePicker.vue";
 import { compact, useGateway } from "./useGateway";
 
 /** Key 管理：签发（三段式模型范围）、改范围（无需重签）、吊销 / 恢复 / 删除、用量。 */
 const store = useGateway();
+
+// 编辑模型范围的弹窗：Esc 与点空白都是取消编辑，与「取消」按钮同一个动作。
+const panel = ref<HTMLElement | null>(null);
+useOverlayDismiss({
+  isOpen: () => Boolean(store.editing),
+  onClose: () => (store.editing = null),
+  panel,
+});
 
 const catalogModels = computed(() => store.status?.catalog.models ?? []);
 
@@ -326,11 +335,15 @@ const confirmMessage = computed(() => {
     <Teleport to="body">
       <div
         v-if="store.editing"
-        class="fixed inset-0 z-[var(--z-modal)] grid place-items-center bg-black/25 p-4"
+        class="fixed inset-0 z-[var(--z-modal)] grid place-items-center p-4 sm:p-6"
         @click.self="store.editing = null"
       >
         <div
-          class="max-h-[calc(100vh-2rem)] w-full max-w-[min(560px,calc(100vw-2rem))] overflow-y-auto rounded-card border border-line bg-surface p-5"
+          ref="panel"
+          role="dialog"
+          aria-modal="true"
+          tabindex="-1"
+          class="max-h-[calc(100vh-2rem)] w-full max-w-[min(560px,calc(100vw-2rem))] overflow-y-auto rounded-card border border-line bg-surface p-5 shadow-float"
         >
           <h3 class="text-title font-semibold text-ink">{{ t("gateway.keys.editScopeTitle") }}</h3>
           <p class="mt-1 text-body-sm text-muted">

@@ -92,10 +92,14 @@ body,
 
   --header-height: 56px;
 
-  /* 层级：浮层要压在侧栏之上、模态之下 */
+  /* 层级：浮层要压在侧栏之上、模态之下。
+     抽屉用 --z-drawer，居中弹窗用 --z-modal，叠在弹窗里的确认框用
+     --z-modal-nested —— 新加浮层只从这三档里挑，别再写裸数字。 */
   --z-sidebar: 200;
   --z-dropdown: 900;
+  --z-drawer: 1000;
   --z-modal: 1001;
+  --z-modal-nested: 1002;
 }
 
 /* ---------- 深色主题 ----------

@@ -178,6 +178,18 @@ def _auth_keys(data: dict) -> dict[str, object]:
     return {k: v for k, v in data.items() if str(k).startswith(AUTH_PREFIX)}
 
 
+def _auth_key_shape(data: dict) -> dict[str, object]:
+    """登录态 key 的名字与类型（值全部清空）。
+
+    结构指纹只关心「有哪几个登录 key」，不需要把信封内容或设置值带出去。
+    """
+    return {
+        str(key): {} if isinstance(value, dict) else ""
+        for key, value in data.items()
+        if str(key).startswith(AUTH_PREFIX)
+    }
+
+
 def parse_identity(raw: bytes) -> tuple[str, str, dict[str, str]]:
     """从 storage.json 里取出账号标识与可展示名称。
 
@@ -467,11 +479,14 @@ class TraeAdapter:
     # ---------- 上游兼容雷达（只读，不含任何凭据值） ----------
 
     def probe_client(self) -> ClientProbe:
-        """读客户端版本与 storage.json 的**结构**指纹。
+        """读客户端版本与**登录态**的结构指纹。
 
-        storage.json 里大量是用户界面设置，只有 `iCubeAuthInfo*` 与登录相关；
-        但结构指纹只关心「键路径有没有变」，因此不需要挑字段，也不会泄露设置值。
-        登录态是加密信封，外层键不会随信封内部字段变化，所以解密后的结构也一并纳入。
+        storage.json 里绝大多数是 IDE 设置（窗口、工作区、活动弹窗计数），它们随
+        日常使用不断变化，却与登录态无关；算进指纹只会把「结构未变」刷成假报警
+        （实测 2.3.60198：多开一个窗口、多看一次活动弹窗就多出几条路径）。
+        因此只取两层：``iCubeAuthInfo*`` 这几个 key 的名字（含设备身份 key）与
+        解密后的信封结构 —— 上游改登录字段、增删登录 key 仍然会变，用户多开窗口
+        则不会。值仍然一律不参与。
         """
         storage = self._paths.storage_file
         missing: list[str] = []
@@ -497,9 +512,9 @@ class TraeAdapter:
                 # 本次不计入指纹（避免写入瞬间被当成“新结构”），只把情况挂到 detail 上。
                 detail = detail or "登录信封暂时读不出，本次不计入结构指纹"
             else:
-                # 只算 storage.json 外层会漏掉信封内部的变化（例如账号合并的 uidFusionInfo，
-                # 外层键一个都没变）。把解密后的信封结构一起算进来，值仍然不参与。
-                composite = {"storage": document, "auth": auth}
+                # 只算登录态这一层：登录 key 的名字 + 解密后的信封结构。
+                # （信封内部例如账号合并的 uidFusionInfo 变化仍然能被发现。）
+                composite = {"stateKeys": _auth_key_shape(document), "auth": auth}
                 fingerprint = fingerprint_of(composite)
                 paths = tuple(structure_paths(composite))
         return ClientProbe(

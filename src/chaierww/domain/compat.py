@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -33,6 +34,15 @@ FINGERPRINT_LENGTH = 16
 MAX_PATHS = 4000
 #: 手动「立即探测」的去重窗口（秒），防止连点把上游/磁盘刷爆。
 MANUAL_PROBE_INTERVAL = 300.0
+#: 键名里内嵌的「值」：uid（16~19 位）、毫秒时间戳（13 位）、设备号、UUID。
+#: 它们按账号 / 窗口分叉，每多一个就多一条路径；不归一的话指纹会随日常使用
+#: 天天变化，「结构未变」被刷成假报警，真正的结构变化反而被淹掉。
+_DYNAMIC_ID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d{12,}",
+    re.IGNORECASE,
+)
+#: 归一后的占位符：提示里看到它，表示这一层是按账号 / 窗口分叉的。
+DYNAMIC_ID_PLACEHOLDER = "<id>"
 
 COMPAT_COMPATIBLE = "compatible"
 COMPAT_CHANGED = "changed"
@@ -81,6 +91,9 @@ def structure_paths(document: Any, *, max_paths: int = MAX_PATHS) -> list[str]:
 
     列表只贡献一层 ``[]`` 标记并继续深入元素：既不会因为账号条数变化而误报
     结构变化，也能感知「列表元素的键变了」这种真实变更。
+
+    键名里内嵌的账号 ID / 时间戳 / 设备号按 ``<id>`` 归一：它们是值，不是结构，
+    否则每多一个账号或窗口都会算出一份「新结构」。
     """
     found: set[str] = set()
 
@@ -89,7 +102,8 @@ def structure_paths(document: Any, *, max_paths: int = MAX_PATHS) -> list[str]:
             return
         if isinstance(node, dict):
             for key in node:
-                path = f"{prefix}.{key}" if prefix else str(key)
+                name = _DYNAMIC_ID.sub(DYNAMIC_ID_PLACEHOLDER, str(key))
+                path = f"{prefix}.{name}" if prefix else name
                 found.add(f"{path}:dict" if isinstance(node[key], dict) else path)
                 walk(node[key], path)
         elif isinstance(node, list):

@@ -12,6 +12,7 @@ import base64
 import json
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -333,6 +334,28 @@ def test_wb_tasks_summarizes_unclaimed_and_marks_automatable():
     assert item.manual_reason == ""
 
 
+def test_wb_tasks_keeps_full_task_list_including_claimed():
+    """明细视图要「全部任务」：已领取的也留在清单里，并标清能不能自动做。"""
+    tasks = [
+        _wb_task("chat_5", "claimed", 100, "和 AI 聊天 5 次", 5, 5),
+        _wb_task("template_5", "not_accepted", 100, "使用 5 个模板", 2, 5),
+        _wb_task("expert_chat", "not_accepted", 80, "和专家对话", None, None),
+    ]
+    item = parse_wb_tasks(tasks)
+    rows = {row["code"]: row for row in item.tasks}
+    assert list(rows) == ["chat_5", "template_5", "expert_chat"]
+    assert rows["chat_5"]["status"] == "claimed"
+    assert rows["chat_5"]["automatable"] is True
+    assert rows["template_5"]["status"] == "pending"
+    assert rows["template_5"]["progressText"] == "2/5"
+    # 没有动作表覆盖的任务：不可自动，且带手动族分类供界面标「待接入」
+    assert rows["expert_chat"]["automatable"] is False
+    assert rows["expert_chat"]["category"] == "expert"
+    assert rows["expert_chat"]["reward"] == 80.0
+    # 汇总字段不受影响：只领了 1 项，还差 2 项
+    assert item.progress_text == "1/3 已领取"
+
+
 def test_wb_tasks_lists_each_manual_item_with_deep_link():
     """手动项要逐条列出来：标题 + 上游深链，客户端协议原样保留。"""
     tasks = [
@@ -401,28 +424,49 @@ def test_wb_streak_reports_progress_and_items():
     item = parse_wb_streak(_wb_streak(days=4, cards=0))
     assert item.state == STATE_IN_PROGRESS
     assert item.progress_text == "4/7 天"
-    assert item.automatable is False
+    # 连签链（礼包/补偿/补签/兑换/抽奖）本工具都能代做；只是今天没东西可拿。
+    assert item.automatable is True
+    assert item.actionable is False
     assert "补签卡 0/4 张" in item.note
     assert "距 7d 档还差 3 天" in item.note
 
 
-def test_wb_streak_with_makeup_card_is_todo_and_automatable():
+def test_wb_streak_with_makeup_card_only_is_not_todo():
+    """补签卡囤着不算待办：昨天没漏签时它不会被消耗，点灯会让号永远待做。
+
+    回归点：以前 `card_balance > 0` 就标 todo，一键执行完「待做 N」不回落，
+    因为执行只会得到一串「昨日没有漏签」的跳过。
+    """
     item = parse_wb_streak(_wb_streak(days=4, cards=1))
-    assert item.state == STATE_TODO
-    # 有补签卡 ⇒ 本工具能代做（补签/兑换/抽奖），不再是纯手动项
+    assert item.state == STATE_IN_PROGRESS
     assert item.automatable is True
-    assert item.manual_reason == ""
+    assert item.actionable is False
+    assert "补签卡待用" in item.note
 
 
 def test_wb_streak_with_claimable_tier_is_todo():
     item = parse_wb_streak(_wb_streak(days=7, cards=0, tier_status="claimable"))
     assert item.state == STATE_TODO
+    assert item.actionable is True
     assert "可领档位：7d" in item.note
+
+
+def test_wb_streak_tier_marked_claimable_but_days_short_is_not_todo():
+    """状态写着「可领」但天数不够的档位不算待办 —— 执行侧本来就会跳过它。
+
+    回归点：检测只读状态、执行还要求天数够，两者判据不一致时，这类号会永远
+    显示「可执行」，每轮执行只得到一句「没有可兑换的档位」（一直有 N 项待做）。
+    """
+    item = parse_wb_streak(_wb_streak(days=4, tier_status="claimable"))
+    assert item.state == STATE_IN_PROGRESS
+    assert item.actionable is False
+    assert "可领档位" not in item.note
 
 
 def test_wb_streak_counts_lottery_chances():
     item = parse_wb_streak(_wb_streak(days=4), chances=3)
     assert item.state == STATE_TODO
+    assert item.actionable is True
     assert "抽奖 3 次" in item.note
 
 
@@ -487,10 +531,43 @@ def test_summarize_separates_actionable_from_manual():
     summary = summarize([account])
     assert summary["accounts"] == 1
     assert summary["detectable"] == 1
-    # 签到 + 连签（有补签卡可代做）都可以自动执行
-    assert summary["actionable"] == 2
+    # 只有签到是「现在能做」的；连签手里有补签卡但今天没东西可领 → 进行中
+    assert summary["actionable"] == 1
+    assert summary["inProgress"] == 1
     assert summary["done"] == 1
     assert summary["manual"] == 0
+
+
+def test_activity_pulse_matches_summary_actionable():
+    """速览与页面汇总必须对得上：同一份检测结果，两个数字不能各算一遍。"""
+    from chaierww.domain.activities import AccountActivities, activity_pulse
+
+    account = AccountActivities(
+        account_id="a1",
+        display_name="甲",
+        platform="workbuddy",
+        scope="workbuddy-cn",
+        detectable=True,
+        items=(
+            parse_wb_checkin(_wb_checkin(done=False)),
+            parse_wb_tasks([_wb_task("x", "claimed", 100, "任务")]),
+        ),
+    )
+    blank = AccountActivities(
+        account_id="a2",
+        display_name="乙",
+        platform="workbuddy",
+        scope="workbuddy-cn",
+        detectable=False,
+        error="凭据不可读",
+    )
+    summary = summarize([account, blank])
+    pulse = activity_pulse([account, blank])
+    assert pulse["activityActionable"] == summary["actionable"] == 1
+    assert pulse["activityActionableAccounts"] == 1
+    assert pulse["activityDone"] == summary["done"] == 1
+    # 不可查的号不进分母，和活动页展示一致
+    assert pulse["activityTotal"] == 2
 
 
 def test_summarize_briefs_matches_pool_card_counts():
@@ -570,13 +647,16 @@ def test_detect_caches_until_forced(monkeypatch):
 
 def test_run_skips_already_checked_in_without_writing(monkeypatch):
     urls = _fake_calls(monkeypatch, status=(200, {"code": 0, "data": _wb_checkin(done=True)}, ""))
-    service = ActivitiesService(_FakeRepo(_wb_credential()))
+    repo = _FakeRepo(_wb_credential())
+    service = ActivitiesService(repo)
     report = service.run([_FakeAccount()])
     item = report["results"][0]
     assert item["status"] == RESULT_SKIPPED
     assert item["message"] == "今日 +100"
     # 已签到 ⇒ 绝不能发写请求
     assert not any(url.endswith(mod.WB_CHECKIN_PATH) for url in urls)
+    # 「今天已经做完了」要作为原因落库：健康中心据此把当天的失败结论收口。
+    assert repo.runs[0]["reason"] == mod.REASON_DONE
     service.close()
 
 
@@ -837,6 +917,12 @@ def test_api_activities_returns_items_and_summary(client, monkeypatch):
     assert activity["state"] == STATE_TODO
     assert activity["automatable"] is True
     assert activity["key"] == "workbuddy.daily_checkin"
+    # 侧栏「今日活动 / 待做」与活动页同一口径：执行完由前端直接回写，
+    # 不会再出现「执行过了侧栏还挂着待做」。
+    assert body["pulse"]["activityActionable"] == 1
+    assert body["pulse"]["activityActionableAccounts"] == 1
+    assert body["pulse"]["activityDone"] == 0
+    assert body["pulse"]["activityTotal"] == 1
 
 
 # ---------- 活动目录 ----------
@@ -991,6 +1077,35 @@ def test_run_travel_stage_claim_mid_flight_is_skipped_with_reason(monkeypatch):
     assert result["status"] == RESULT_SKIPPED
     assert "路上" in result["message"]
     service.close()
+
+
+def test_detect_travel_mid_flight_is_automatable():
+    """猫在路上仍是「本工具能代做」：以前漏标 automatable，卡片会写成「需手动」。"""
+
+    def call(method, url, headers, body=None):  # noqa: ANN001, ANN202
+        if url.endswith("/travel/config"):
+            return 200, {"code": 0, "data": {"enabled": True, "locations": []}}
+        if url.endswith("/travel/status"):
+            return 200, {
+                "code": 0,
+                "data": {"state": "traveling", "location": {"name": "京都"}},
+            }
+        raise AssertionError(url)
+
+    extra = extras.detect_travel(call, "https://api.example", {})
+    assert extra.state == STATE_IN_PROGRESS
+    assert extra.automatable is True
+    assert "京都" in extra.note
+
+
+def test_detect_black_cat_absent_reports_not_open_instead_of_silent():
+    """任务列表里没有夜猫子时也要给结论：静默不占位会让卡片显示成「未检测」。"""
+    extra = extras.detect_black_cat(
+        [{"task_code": "chat_5", "accept_status": "not_accepted"}]
+    )
+    assert extra.state == STATE_NOT_STARTED
+    assert extra.automatable is False
+    assert "未开放" in extra.note
 
 
 def test_run_travel_stage_ignores_non_workbuddy_accounts(monkeypatch):
@@ -1222,3 +1337,57 @@ def test_gateway_444_is_retryable_and_explained(monkeypatch):
     assert status == 444
     assert payload is None
     assert "HTTP 444" in error and "限流" in error
+
+
+class _FlakyClient:
+    """先抛网络异常、之后正常返回：验证连接层瞬断会原地重试一次。"""
+
+    def __init__(self, errors: list[Exception], response: _FakeResponse) -> None:
+        self._errors = list(errors)
+        self._response = response
+        self.calls = 0
+
+    def request(self, *_args: Any, **_kwargs: Any) -> _FakeResponse:
+        self.calls += 1
+        if self._errors:
+            raise self._errors.pop(0)
+        return self._response
+
+
+def test_dns_blip_is_retried_once_and_explained(monkeypatch):
+    """DNS 抖动会自愈：原图重试一次；仍失败时给中文原因，不甩 errno 原文。"""
+    monkeypatch.setattr(mod.time, "sleep", lambda _seconds: None)
+
+    recovered = _FlakyClient(
+        [httpx.ConnectError("[Errno 11004] getaddrinfo failed")],
+        _FakeResponse(200, {"ok": 1}),
+    )
+    status, payload, error = mod._call(recovered, "GET", "https://example.test/x", {})
+    assert recovered.calls == 2
+    assert (status, payload, error) == (200, {"ok": 1}, "")
+
+    broken = _FlakyClient(
+        [
+            httpx.ConnectError("[Errno 11004] getaddrinfo failed"),
+            httpx.ConnectError("[Errno 11004] getaddrinfo failed"),
+        ],
+        _FakeResponse(200, {"ok": 1}),
+    )
+    status, payload, error = mod._call(broken, "GET", "https://example.test/x", {})
+    assert status == 0
+    assert payload is None
+    assert "域名解析失败" in error
+    assert "11004" not in error
+
+
+def test_read_timeout_is_not_retried(monkeypatch):
+    """读超时不重试：上游慢的时候再等一次只会把失败时间翻倍。"""
+    monkeypatch.setattr(mod.time, "sleep", lambda _seconds: None)
+    client = _FlakyClient(
+        [httpx.ReadTimeout("The read operation timed out")],
+        _FakeResponse(200, {"ok": 1}),
+    )
+    status, _payload, error = mod._call(client, "GET", "https://example.test/x", {})
+    assert client.calls == 1
+    assert status == 0
+    assert "连接超时" in error

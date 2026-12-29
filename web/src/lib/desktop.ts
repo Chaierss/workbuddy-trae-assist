@@ -94,9 +94,12 @@ export interface DesktopBridge {
     /** 订阅「该弹更新弹窗」事件，返回取消订阅函数。 */
     onPrompt: (handler: (payload: { kind: string }) => void) => () => void;
   };
-  /** 内嵌登录窗口：桌面端把官方授权页放进自己的窗口，浏览器端为 null。 */
+  /** 应用内小窗：把官方页（扫码登录 / 活动 / 官网）放进自己的窗口，浏览器端为 null。 */
   webLogin: {
-    open: (url: string) => Promise<{ ok: boolean; error?: string }>;
+    open: (
+      url: string,
+      options?: { title?: string; size?: "login" | "page" },
+    ) => Promise<{ ok: boolean; error?: string }>;
     close: () => Promise<boolean>;
     /** 打开内置 WorkBuddy 网页版，登录态独立保存，可手动做活动。 */
     openApp: () => Promise<{ ok: boolean; error?: string }>;
@@ -139,3 +142,34 @@ export const isDesktop: boolean = desktop !== null;
  */
 export const customTitlebar: boolean =
   desktop !== null && (desktop.platform === "win32" || desktop.platform === "darwin");
+
+export type InAppWindowSize = "login" | "page";
+
+/**
+ * 在应用内小窗打开一个外部页面（扫码登录 / 活动页 / 官网）。
+ *
+ * 桌面端优先用自己的窗口，用户不跳出应用；地址不在主进程白名单里，或者
+ * 直接跑在浏览器里时，回退到新标签页。返回 false 说明被浏览器拦截，调用方
+ * 可以提示用户手动打开。
+ */
+export async function openInAppWindow(
+  url: string,
+  titleOrOptions: string | { title?: string; size?: InAppWindowSize } = {},
+): Promise<boolean> {
+  if (!url) return false;
+  const options = typeof titleOrOptions === "string" ? { title: titleOrOptions } : titleOrOptions;
+  // `workbuddy://` 这类深链只能交给系统拉起客户端，塞进小窗只会是一张白页。
+  if (desktop?.webLogin && /^https?:\/\//i.test(url)) {
+    try {
+      const res = await desktop.webLogin.open(url, options);
+      if (res.ok) return true;
+    } catch {
+      // 主进程拒绝或窗口没开起来：落到下面的浏览器兜底。
+    }
+  }
+  // 不用 noopener 才能拿到返回值：null 代表被浏览器拦截。
+  const win = window.open(url, "_blank");
+  if (!win) return false;
+  win.opener = null;
+  return true;
+}

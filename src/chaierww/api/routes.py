@@ -28,6 +28,7 @@ from chaierww.domain.activities import (
     OFFICIAL_DISCLAIMER,
     SKIP_REASONS,
     ActivityBusyError,
+    activity_pulse,
     activity_run_group,
     activity_run_keys,
     activity_run_title,
@@ -37,6 +38,7 @@ from chaierww.domain.activities import (
     classify_skip,
     coverage_report,
     drop_ended,
+    root_key,
     summarize,
     summarize_briefs,
     summarize_campaigns,
@@ -75,6 +77,14 @@ from chaierww.domain.ops_summary import (
     database_bytes,
     log_errors,
 )
+from chaierww.domain.pool_audit import (
+    ACTION_GROUP,
+    ACTION_MERGE,
+    ACTION_NOTE,
+    snapshot,
+    undo_entry,
+)
+from chaierww.domain.pool_insight import STRATEGIES, STRATEGY_BALANCED
 from chaierww.domain.preferences import (
     clean_global_parts,
     clean_onboarding_steps,
@@ -354,10 +364,15 @@ class AccountBundleRequest(BaseModel):
 
 
 class AccountMergeRequest(BaseModel):
-    """一键合并同一个号的多个条目：保留一条，其余进回收站。"""
+    """一键合并同一个号的多个条目：保留一条，其余进回收站。
+
+    ``fields`` 是字段级选择：``{"note": "<accountId>", "groupName": "<accountId>"}``
+    表示这一项的取值从哪条记录拿。省略 = 走默认规则（保留条为空才继承）。
+    """
 
     scope: str
     accountIds: list[str] = Field(default_factory=list)
+    fields: dict[str, str] = Field(default_factory=dict)
 
 
 class AccountRefreshRequest(BaseModel):
@@ -514,6 +529,30 @@ class PoolCheckupRequest(BaseModel):
 
     accountIds: list[str] | None = None
     fix: bool = False
+
+
+class PoolGroupRequest(BaseModel):
+    """批量改分组：整批一条审计，回滚时按当时的 before/after 写回。"""
+
+    accountIds: list[str] = Field(default_factory=list)
+    group: str = Field(default="")
+
+
+class PlaybookRequest(BaseModel):
+    """保存一条批量策略；带 id = 覆盖同名条目。"""
+
+    id: str = Field(default="", max_length=24)
+    name: str = Field(default="", max_length=40)
+    filter: dict[str, Any] = Field(default_factory=dict)
+    action: str = Field(default="probe", max_length=16)
+    group: str = Field(default="", max_length=24)
+
+
+class PlaybookScheduleRequest(BaseModel):
+    """把策略挂到计划任务：enabled=false 只摘掉这一条策略。"""
+
+    enabled: bool = True
+    times: list[str] = Field(default_factory=list)
 
 
 # ---------- 基础 ----------
@@ -730,6 +769,25 @@ def pool_health(request: Request) -> dict[str, Any]:
 
 
 @router.get(
+    "/pool/insight",
+    summary="号池洞察：可调度分 / 额度耗尽预测 / 补号计划 / 到期日历",
+    tags=["号池"],
+)
+def pool_insight(
+    request: Request, strategy: str = STRATEGY_BALANCED, days: int = 30
+) -> dict[str, Any]:
+    """只读聚合。可调度分与网关选号共用 `GatewayRelay.state_map` 的四态判定。"""
+    if strategy not in STRATEGIES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"strategy 只支持 {'、'.join(STRATEGIES)}",
+        )
+    if days not in (7, 30, 90):
+        raise HTTPException(status_code=400, detail="days 只支持 7 / 30 / 90")
+    return request.app.state.pool_insight.insight(strategy, horizon_days=days)
+
+
+@router.get(
     "/pool/stability",
     summary="账号稳定度：切换成功率 / 登录失效 / 续期失败 / 网关失败",
     tags=["号池"],
@@ -786,6 +844,166 @@ def release_isolation(
         return request.app.state.isolation.release(body.accountId)
     except LookupError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post(
+    "/pool/group",
+    summary="批量改分组（整批一条审计，支持一键回滚）",
+    tags=["号池"],
+)
+def pool_group(request: Request, body: PoolGroupRequest) -> dict[str, Any]:
+    """一次写一批，只记一条审计。
+
+    前端原来逐个调 ``PATCH /accounts/{id}/group``，200 个号就是 200 次请求、
+    200 条审计，回滚时还得一条条点。整批写既快，回滚语义也清楚。
+    """
+    service = _service(request)
+    ids = list(dict.fromkeys(str(item) for item in body.accountIds if str(item)))
+    if not ids:
+        raise HTTPException(status_code=400, detail="没有选择要改分组的账号")
+    try:
+        existing = {item.id: item for item in service.list_merged(
+            [scope.key for scope in all_scopes() if scope.implemented]
+        )}
+        targets = [existing[item] for item in ids if item in existing]
+        if not targets:
+            raise HTTPException(status_code=400, detail="这些账号都不在号池里")
+        before = [snapshot(item) for item in targets]
+        updated: list[Account] = []
+        after: list[dict[str, Any]] = []
+        for account in targets:
+            changed = service.set_group(account.id, body.group)
+            updated.append(changed)
+            after.append(snapshot(changed))
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise _handle(exc) from exc
+    audit = request.app.state.pool_audit.record(
+        ACTION_GROUP,
+        account_ids=[item.id for item in targets],
+        before=before,
+        after=after,
+        note=f"批量改分组 → {body.group.strip() or '未分组'}",
+    )
+    return {
+        "updated": len(updated),
+        "group": body.group.strip(),
+        "auditId": audit["id"],
+        "accounts": _accounts_payload(request, updated),
+    }
+
+
+@router.get(
+    "/pool/audit",
+    summary="号池操作审计（最近 N 条，可回滚项带 reversible）",
+    tags=["号池"],
+)
+def pool_audit_entries(request: Request, limit: int = 50) -> dict[str, Any]:
+    return {"items": request.app.state.pool_audit.entries(limit)}
+
+
+@router.post(
+    "/pool/audit/{audit_id}/undo",
+    summary="按审计条目回滚（改分组 / 改备注 / 合并找回）",
+    tags=["号池"],
+)
+def pool_audit_undo(request: Request, audit_id: str) -> dict[str, Any]:
+    audit = request.app.state.pool_audit
+    entry = audit.get(audit_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="没有这条审计记录")
+    if not entry.get("reversible"):
+        raise HTTPException(status_code=400, detail="这条操作不支持回滚")
+    if entry.get("undoneAt"):
+        raise HTTPException(status_code=400, detail="这条操作已经回滚过了")
+    try:
+        result = undo_entry(request.app.state.repository, entry)
+    except Exception as exc:  # noqa: BLE001
+        raise _handle(exc) from exc
+    audit.mark_undone(audit_id)
+    return {"action": entry.get("action"), **result, "undoneAt": now_iso()}
+
+
+# ---------- 批量策略 ----------
+
+
+@router.get("/pool/playbooks", summary="批量策略列表", tags=["号池"])
+def list_playbooks(request: Request) -> dict[str, Any]:
+    return {"items": request.app.state.playbooks.list()}
+
+
+@router.post("/pool/playbooks", summary="新建 / 覆盖一条批量策略", tags=["号池"])
+def save_playbook(request: Request, body: PlaybookRequest) -> dict[str, Any]:
+    return request.app.state.playbooks.save(
+        name=body.name,
+        filter=body.filter,
+        action=body.action,
+        group=body.group,
+        playbook_id=body.id,
+    )
+
+
+@router.delete("/pool/playbooks/{playbook_id}", summary="删除一条批量策略", tags=["号池"])
+def delete_playbook(request: Request, playbook_id: str) -> dict[str, Any]:
+    if not request.app.state.playbooks.delete(playbook_id):
+        raise HTTPException(status_code=404, detail="策略不存在")
+    return {"deleted": playbook_id}
+
+
+@router.post(
+    "/pool/playbooks/{playbook_id}/preview",
+    summary="策略匹配预览（不执行）",
+    tags=["号池"],
+)
+def preview_playbook(request: Request, playbook_id: str) -> dict[str, Any]:
+    try:
+        return request.app.state.playbooks.preview(playbook_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post(
+    "/pool/playbooks/{playbook_id}/run",
+    summary="执行批量策略（白名单动作）",
+    tags=["号池"],
+)
+def run_playbook(request: Request, playbook_id: str) -> dict[str, Any]:
+    try:
+        return request.app.state.playbooks.run(playbook_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise _handle(exc) from exc
+
+
+@router.post(
+    "/pool/playbooks/{playbook_id}/schedule",
+    summary="把策略挂到计划任务（摘掉时只动这一条）",
+    tags=["号池"],
+)
+def schedule_playbook(
+    request: Request, playbook_id: str, body: PlaybookScheduleRequest
+) -> dict[str, Any]:
+    if request.app.state.playbooks.get(playbook_id) is None:
+        raise HTTPException(status_code=404, detail="策略不存在")
+    scheduler = request.app.state.scheduler
+    token = f"pb:{playbook_id}"
+    try:
+        spec = scheduler.get("pool_playbook")
+        tokens = [item for item in spec.activity_keys if item != token]
+        if body.enabled:
+            tokens.append(token)
+        scheduler.update(
+            "pool_playbook",
+            enabled=body.enabled,
+            times=body.times or list(spec.times),
+            activity_keys=tokens,
+        )
+        spec = scheduler.get("pool_playbook")
+    except SchedulerError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"playbookId": playbook_id, "scheduled": body.enabled, **spec.payload()}
 
 
 @router.get(
@@ -1834,16 +2052,39 @@ def merge_accounts(request: Request, body: AccountMergeRequest) -> dict[str, Any
 
     保留哪一条由后端按「最近使用 → 最近更新」统一决定，和体检里显示的一致；
     其余条目软删除（可找回），其活动流水 / 续期探测 / 会话同步缓存改挂到保留条。
+    ``fields`` 非空时按用户逐字段选的来源覆盖保留条（目前只开放备注 / 分组）。
     """
+    repository = request.app.state.repository
     try:
+        originals = [snapshot(repository.get(item)) for item in body.accountIds]
         keeper, merged = _service(request).merge_accounts(body.scope, body.accountIds)
+        fused: dict[str, str] = {}
+        members = set(body.accountIds)
+        for field, source_id in body.fields.items():
+            if source_id not in members or field not in ("note", "groupName"):
+                continue
+            source = repository.get(source_id)
+            if field == "note":
+                keeper = repository.update_note(keeper.id, source.note)
+            else:
+                keeper = repository.update_group(keeper.id, source.group_name)
+            fused[field] = source_id
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
+    request.app.state.pool_audit.record(
+        ACTION_MERGE,
+        account_ids=[keeper.id, *(item.id for item in merged)],
+        before=originals,
+        after=[snapshot(keeper)],
+        note=f"合并同号 {len(merged) + 1} 条 → {keeper.display_name}",
+        extra={"trashed": [item.id for item in merged], "fused": fused},
+    )
     return {
         "scope": keeper.scope,
         "keepId": keeper.id,
         "merged": len(merged),
         "trashed": [item.id for item in merged],
+        "fused": fused,
         "account": _account_payload(keeper),
     }
 
@@ -1989,6 +2230,9 @@ def list_activities(
         "accounts": [item.payload() for item in detected],
         "summary": summarize(detected),
         "campaigns": summarize_campaigns(detected),
+        # 与概览侧栏同一口径的速览：执行完 / 重新检测后前端直接回写，
+        # 不必再打一次 overview，也就不会出现「执行过了侧栏还挂着待做 N」。
+        "pulse": activity_pulse(detected),
         "detectedAt": datetime.now(UTC).isoformat(timespec="seconds"),
     }
 
@@ -1998,15 +2242,20 @@ def _activity_key_filter(payload: ActivityRunRequest | None) -> set[str] | None:
 
     已结束的活动同样拒绝执行：``endsAt`` 过了以后上游不再发奖励，继续代做
     只会得到一串业务失败，还会让它继续出现在页面上。
+
+    ``workbuddy.growth_tasks.<code>`` 这类任务级子 key 是合法的：先并回父活动
+    做目录/有效期校验，再原样保留，让执行侧能精确到那一项任务。
     """
     if payload is None or payload.keys is None:
         return None
     if not payload.keys:
         raise HTTPException(status_code=400, detail="keys 不能为空列表；省略表示全部活动")
-    unknown = sorted(set(payload.keys) - ACTIVITY_KEYS)
+    unknown = sorted(key for key in set(payload.keys) if root_key(key) not in ACTIVITY_KEYS)
     if unknown:
         raise HTTPException(status_code=400, detail=f"未知活动 key：{'、'.join(unknown)}")
-    ended = sorted(set(payload.keys) - available_keys())
+    ended = sorted(
+        key for key in set(payload.keys) if root_key(key) not in available_keys()
+    )
     if ended:
         raise HTTPException(
             status_code=400, detail=f"活动已结束，不再提供运行：{'、'.join(ended)}"
@@ -2614,18 +2863,34 @@ def _recycle_days_left(deleted_at: str | None, limit: int) -> int:
 @router.patch("/accounts/{account_id}/note", summary="修改账号备注", tags=["账号"])
 def update_note(request: Request, account_id: str, body: NoteRequest) -> dict[str, Any]:
     try:
+        before = snapshot(request.app.state.repository.get(account_id))
         account = _service(request).set_note(account_id, body.note)
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
+    request.app.state.pool_audit.record(
+        ACTION_NOTE,
+        account_ids=[account_id],
+        before=[before],
+        after=[snapshot(account)],
+        note="修改备注",
+    )
     return _account_payload(account)
 
 
 @router.patch("/accounts/{account_id}/group", summary="修改账号分组", tags=["账号"])
 def update_group(request: Request, account_id: str, body: GroupRequest) -> dict[str, Any]:
     try:
+        before = snapshot(request.app.state.repository.get(account_id))
         account = _service(request).set_group(account_id, body.group)
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
+    request.app.state.pool_audit.record(
+        ACTION_GROUP,
+        account_ids=[account_id],
+        before=[before],
+        after=[snapshot(account)],
+        note=f"改分组 → {body.group.strip() or '未分组'}",
+    )
     return _account_payload(account)
 
 
@@ -3577,7 +3842,9 @@ def overview_actionables(request: Request) -> dict[str, Any]:
         activities_future = pool.submit(activities.detect, accounts, force=False)
         credits_future = pool.submit(credits.query_many, accounts)
         clients = clients_future.result()
-        detected = activities_future.result()
+        # 与活动页同一形态：已下架活动不再计入「今日活动」的分子分母，
+        # 否则侧栏总数会比活动页的完成进度多出一截，看起来像两个系统。
+        detected = drop_ended(activities_future.result())
         credit_map = credits_future.result()
 
     items: list[dict[str, Any]] = []
@@ -3873,20 +4140,8 @@ def overview_actionables(request: Request) -> dict[str, Any]:
     gateway_store = request.app.state.gateway
     gateway_stats = gateway_store.stats()
     pulse = {
-        "accounts": len(accounts),
-        "detectable": sum(1 for item in detected if item.detectable),
-        "activityActionable": sum(
-            1 for item in detected for entry in item.items if entry.actionable
-        ),
-        #: 与号池「今日待做」对齐的口径：还有 ≥1 项可自动完成的账号数。
-        #: `activityActionable` 是项数，两个数字一起展示才不会自相矛盾。
-        "activityActionableAccounts": sum(
-            1 for item in detected if any(entry.actionable for entry in item.items)
-        ),
-        "activityDone": sum(
-            1 for item in detected for entry in item.items if entry.state == "done"
-        ),
-        "activityTotal": sum(len(item.items) for item in detected if item.detectable),
+        # 活动部分与活动页 /api/activities 的 pulse 同一口径。
+        **activity_pulse(detected),
         "credits": sum(
             info.credits or 0
             for info in credit_map.values()

@@ -237,6 +237,78 @@ def _preferences_summary(app: FastAPI) -> dict[str, Any]:
     }
 
 
+def _pool_stats(app: FastAPI) -> dict[str, Any]:
+    """号池摘要：只有计数与状态分布，**不含**账号 id / 昵称 / 备注 / 凭据。
+
+    数据来源与号池页完全一致（``pool_health`` + ``pool_insight``），
+    所以维护者拿到的结论不会和用户在界面上看到的两套口径。
+    """
+    state = app.state
+    result: dict[str, Any] = {}
+    try:
+        health = state.pool_health.health()
+        result["health"] = {
+            key: health.get(key)
+            for key in (
+                "accounts",
+                "healthyAccounts",
+                "expiring24h",
+                "cooling",
+                "excluded",
+                "creditsDays",
+                "successRate24h",
+            )
+        }
+    except Exception as exc:  # noqa: BLE001 - 诊断包绝不能因为一块读不到就失败
+        result["health"] = {"error": type(exc).__name__}
+    try:
+        insight = state.pool_insight.insight()
+        rows = insight.get("accounts") or []
+        logins: dict[str, int] = {}
+        for row in rows:
+            key = str(row.get("loginState") or "unknown")
+            logins[key] = logins.get(key, 0) + 1
+        supply = insight.get("supply") or {}
+        calendar = insight.get("calendar") or {}
+        result["bands"] = dict(insight.get("bands") or {})
+        result["loginStates"] = logins
+        result["supply"] = {
+            "minHealthy": supply.get("minHealthy"),
+            "healthyNow": supply.get("healthyNow"),
+            "needed": supply.get("needed"),
+            "daysUntil": supply.get("daysUntil"),
+        }
+        result["credentials"] = {
+            "expiring7d": calendar.get("week"),
+            "expiring30d": calendar.get("month"),
+            "expired": len(calendar.get("expired") or []),
+        }
+    except Exception as exc:  # noqa: BLE001
+        result["insightError"] = type(exc).__name__
+    try:
+        overview = state.compat.overview()
+        result["compat"] = [
+            {
+                "platform": item.get("platform"),
+                "state": item.get("state"),
+                "clientVersion": (item.get("current") or {}).get("version"),
+            }
+            for item in overview.get("items") or []
+        ]
+    except Exception as exc:  # noqa: BLE001
+        result["compatError"] = type(exc).__name__
+    try:
+        entries = state.pool_audit.entries(limit=200)
+        result["auditEntries"] = len(entries)
+        result["lastActions"] = [
+            {"action": item.get("action"), "at": item.get("at")}
+            for item in entries[:10]
+        ]
+    except Exception:  # noqa: BLE001 - 审计只是附加信息
+        result["auditEntries"] = None
+    return result
+
+
 def build_health(app: FastAPI) -> dict[str, Any]:
     settings = app.state.settings
     started_at = getattr(app.state, "started_at", time.monotonic())
@@ -266,6 +338,7 @@ def build_health(app: FastAPI) -> dict[str, Any]:
         },
         "database": database,
         "config": config,
+        "pool": _pool_stats(app),
         "backups": _backup_stats(app),
         "runtime": runtime,
         "schedules": _schedule_summary(app),

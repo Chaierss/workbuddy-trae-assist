@@ -104,6 +104,8 @@ class AccountDuplicates:
                             "accountId": item.id,
                             "displayName": item.display_name,
                             "externalId": item.external_id,
+                            "note": item.note,
+                            "groupName": item.group_name,
                             "lastUsedAt": item.last_used_at,
                             "createdAt": item.created_at,
                         }

@@ -447,6 +447,124 @@ def test_activity_failure_survives_later_skip(tmp_path):
         conn.close()
 
 
+def test_done_skip_settles_failed_event(tmp_path):
+    """失败后上游回了「今天已经做完了」：活动已达成，事件要自己收口。
+
+    真实场景：签到撞上 DNS 抖动记了失败，下一轮状态接口回「今日 +100」
+    （reason=done）——活动其实已经完成，再挂一整天告警只会让人白查一遍。
+    """
+    service, repo, conn = _service(tmp_path)
+    try:
+        account = _account(repo)
+
+        def run(attempt: int, status: str, message: str, at: str, reason: str = ""):
+            return {
+                "accountId": account.id,
+                "key": "workbuddy.daily_checkin",
+                "day": "2026-11-16",
+                "attempt": attempt,
+                "status": status,
+                "message": message,
+                "reason": reason,
+                "at": at,
+            }
+
+        repo.record_activity_runs(
+            [
+                run(
+                    1,
+                    RESULT_FAILED,
+                    "网络请求失败：域名解析失败，请检查本机网络或 DNS 设置",
+                    "2026-11-16T01:00:00+00:00",
+                ),
+                run(
+                    2,
+                    RESULT_SKIPPED,
+                    "今日 +100",
+                    "2026-11-16T08:00:00+00:00",
+                    reason="done",
+                ),
+            ]
+        )
+
+        assert service.snapshot()["summary"]["open"] == 0
+    finally:
+        conn.close()
+
+
+def test_local_network_failures_merge_into_one_event(tmp_path):
+    """本机网络 / DNS 故障不逐号刷屏：合并成一条，一次重跑带上全部组合。"""
+    activities = FakeActivities()
+    service, repo, conn = _service(tmp_path, activities=activities)
+    try:
+        first = _account(repo, "甲")
+        second = _account(repo, "乙")
+        message = "网络请求失败：域名解析失败，请检查本机网络或 DNS 设置"
+
+        def run(account, key: str, at: str):
+            return {
+                "accountId": account.id,
+                "key": key,
+                "day": "2026-11-16",
+                "attempt": 1,
+                "status": RESULT_FAILED,
+                "message": message,
+                "at": at,
+            }
+
+        repo.record_activity_runs(
+            [
+                run(first, "workbuddy.daily_checkin", "2026-11-16T01:00:00+00:00"),
+                run(first, "workbuddy.growth_tasks", "2026-11-16T01:00:00+00:00"),
+                run(second, "workbuddy.daily_checkin", "2026-11-16T01:00:00+00:00"),
+            ]
+        )
+
+        items = service.snapshot()["items"]
+        assert len(items) == 1
+        assert items[0]["severity"] == "warn"
+        assert items[0]["evidence"]["reason"] == "network"
+        assert "2 个账号" in items[0]["detail"]
+        assert len(items[0]["evidence"]["pairs"]) == 3
+
+        service.act(items[0]["id"], "rerun_activity")
+        assert sorted(activities.pairs) == sorted(
+            [
+                (first.id, "workbuddy.daily_checkin"),
+                (first.id, "workbuddy.growth_tasks"),
+                (second.id, "workbuddy.daily_checkin"),
+            ]
+        )
+    finally:
+        conn.close()
+
+
+def test_single_account_network_failure_stays_its_own_event(tmp_path):
+    """只有一项网络失败时不合并：单号单活动的事件仍要能精确「重跑这一项」。"""
+    service, repo, conn = _service(tmp_path)
+    try:
+        account = _account(repo)
+        repo.record_activity_runs(
+            [
+                {
+                    "accountId": account.id,
+                    "key": "workbuddy.daily_checkin",
+                    "day": "2026-11-16",
+                    "attempt": 1,
+                    "status": RESULT_FAILED,
+                    "message": "网络请求失败：连接超时，请检查本机网络",
+                    "at": "2026-11-16T01:00:00+00:00",
+                }
+            ]
+        )
+        items = service.snapshot()["items"]
+        assert len(items) == 1
+        assert items[0]["evidence"]["key"] == "workbuddy.daily_checkin"
+        assert "本机网络" in items[0]["evidence"]["nextStep"]
+    finally:
+        conn.close()
+
+
 def test_auto_rerun_success_writes_back_and_resolves(tmp_path):
     """补跑成功就把事件直接置为已解决，并留下「第几次补跑」的审计。"""
     activities = FakeActivities()
@@ -700,7 +818,7 @@ def test_v9_health_tables_are_idempotent(tmp_path):
     path = tmp_path / "v9.db"
     conn = open_database(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 11
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
         tables = {
             row["name"]
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -718,6 +836,17 @@ def test_v9_health_tables_are_idempotent(tmp_path):
 
     reopened = open_database(path)
     try:
-        assert reopened.execute("PRAGMA user_version").fetchone()[0] == 11
+        assert reopened.execute("PRAGMA user_version").fetchone()[0] == 12
     finally:
         reopened.close()
+
+
+def test_v12_records_activity_reason_column(tmp_path):
+    """v12 给活动流水加 reason：区分「今天已完成」与「这轮没做成」。"""
+    conn = open_database(tmp_path / "v12.db")
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(activity_runs)")}
+        assert "reason" in columns
+    finally:
+        conn.close()

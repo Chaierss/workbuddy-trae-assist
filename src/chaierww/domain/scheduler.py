@@ -84,6 +84,8 @@ TASK_KEYS: tuple[str, ...] = (
     "upstream_watch",
     "pool_supply",
     "health_auto",
+    # 批量策略：`activity_keys` 里用 `pb:<id>` 承载策略 id，见 `domain/pool_playbook.py`。
+    "pool_playbook",
 )
 
 #: 抖动的可选半径（分钟）。实际偏移在 `[-n, +n]` 内确定性派生。
@@ -107,7 +109,9 @@ _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _DEFAULT_TIMES: dict[str, tuple[str, ...]] = {
     "keepalive": ("09:00",),
     "checkin": ("09:10",),
-    "activity_run": ("09:20",),
+    # 活动一天两档：白天跑签到/成长任务/旅行，深夜补一档覆盖「夜猫子」
+    # （23:00–08:00 才开放），否则那一项永远撞不上窗口、只能靠人半夜点。
+    "activity_run": ("09:20", "23:30"),
     # 派出放在签到/活动之后；回领留到下午，给猫留出在路上的时间。
     "travel_depart": ("09:30",),
     "travel_claim": ("15:30",),
@@ -121,6 +125,8 @@ _DEFAULT_TIMES: dict[str, tuple[str, ...]] = {
     "upstream_watch": ("07:30",),
     # 自动处置一天两轮：早班补昨天遗留，晚班再兜一次；做不做由偏好开关决定。
     "health_auto": ("09:40", "20:40"),
+    # 批量策略默认 09:45：排在签到 / 活动之后，此时账号状态最接近「今天真实状态」。
+    "pool_playbook": ("09:45",),
     # 供给聚合每 30 分钟一次；纯本地计算，不打上游。
     "pool_supply": (
         "00:30", "01:00", "01:30", "02:00", "02:30", "03:00", "03:30", "04:00",
@@ -238,8 +244,14 @@ _DEFAULT_ENABLED: tuple[str, ...] = (
 #: 默认值版本。老存档里 `enabled` 是逐任务落盘的，改 `_DEFAULT_ENABLED` 对
 #: 已安装用户不生效；这里用一次性的版本号把「后来才决定默认开」的任务补开。
 #: rev 2：活动从「默认关」改为「默认开」（用户仍可手动关）。
-DEFAULTS_REV = 2
+#: rev 3：活动补一个 23:30 的夜间档，覆盖夜猫子窗口。
+DEFAULTS_REV = 3
 _REV2_ENABLED: tuple[str, ...] = ("activity_run",)
+
+#: rev3 要补的时点，以及「上一版默认时点」——只有还停在老默认的配置才补，
+#: 用户自己改过时点的（包括只留 09:20 的）一律不动。
+_REV3_TIMES: dict[str, tuple[str, ...]] = {"activity_run": ("09:20", "23:30")}
+_REV3_PREV_TIMES: dict[str, tuple[str, ...]] = {"activity_run": ("09:20",)}
 
 
 def _default_tasks() -> dict[str, TaskSpec]:
@@ -325,15 +337,23 @@ class Scheduler:
             # 时点里若有非法项，读盘时直接丢弃，避免一条坏数据让整个调度器停摆。
             safe_times = _safe_times(tasks[key].times)
             tasks[key] = replace(tasks[key], times=safe_times or _DEFAULT_TIMES[key])
-        # 一次性把 rev2 起才默认开的任务补开；已经存在但用户自己关掉的任务不动。
+        # 默认值版本：老存档按版本号逐级补齐，已补齐的不再回改。
         try:
             rev = int(raw.get("defaultsRev") or 1)
         except (TypeError, ValueError):
             rev = 1
-        if rev < DEFAULTS_REV:
+        # rev2：把「后来才决定默认开」的任务补开；用户自己关掉的任务不动。
+        if rev < 2:
             for key in _REV2_ENABLED:
                 if key in tasks:
                     tasks[key] = replace(tasks[key], enabled=True)
+        # rev3：给活动补夜间档。只动仍停在上一版默认时点的配置，
+        # 用户自己改过时点（哪怕只是删掉一档）的一律保留原样。
+        if rev < 3:
+            for key, times in _REV3_TIMES.items():
+                spec = tasks.get(key)
+                if spec is not None and spec.times == _REV3_PREV_TIMES.get(key):
+                    tasks[key] = replace(spec, times=times)
         return tasks
 
     def _write(self) -> None:

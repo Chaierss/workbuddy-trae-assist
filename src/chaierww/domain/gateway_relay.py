@@ -424,19 +424,35 @@ class GatewayRelay:
         `usable` / `cooling` / `exhausted` / `excluded` / `unavailable`
         （`unavailable` = 需重新登录或凭据结构性解不开）。
         """
-        if account.id in self.excluded_ids():
-            return "excluded"
-        if (
-            account.credential_state is CredentialState.RELOGIN_REQUIRED
-            or account.id in self._broken
-            or self._login_states([account.id]).get(account.id) in ("invalid", "blocked")
-        ):
-            return "unavailable"
-        if self.credits_exhausted(account.id):
-            return "exhausted"
-        if self.cooldown(account.id) > 0:
-            return "cooling"
-        return "usable"
+        return self.state_map([account]).get(account.id, "unavailable")
+
+    def state_map(self, accounts: list[Account]) -> dict[str, str]:
+        """批量四态：一次读排除集与登录态，避免逐个号重复读盘。
+
+        号池页面（``pool_insight``）与网关选号共用这一份判定，卡片上的
+        「主力 / 冷却」和网关实际跳过谁才不会各说各话。
+        """
+        if not accounts:
+            return {}
+        excluded = self.excluded_ids()
+        logins = self._login_states([account.id for account in accounts])
+        result: dict[str, str] = {}
+        for account in accounts:
+            if account.id in excluded:
+                result[account.id] = "excluded"
+            elif (
+                account.credential_state is CredentialState.RELOGIN_REQUIRED
+                or account.id in self._broken
+                or logins.get(account.id) in ("invalid", "blocked")
+            ):
+                result[account.id] = "unavailable"
+            elif self.credits_exhausted(account.id):
+                result[account.id] = "exhausted"
+            elif self.cooldown(account.id) > 0:
+                result[account.id] = "cooling"
+            else:
+                result[account.id] = "usable"
+        return result
 
     def cooldown(self, account_id: str) -> float:
         """剩余冷却秒数（0 表示可用）。"""
