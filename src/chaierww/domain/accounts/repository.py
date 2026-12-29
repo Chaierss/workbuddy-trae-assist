@@ -16,6 +16,16 @@ from chaierww.infra.secrets import SecretBox
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
+#: 「网络类失败」的 SQL 判定（``activity_failures`` 用）。这类失败只是本机 / 网关
+#: 临时不通，同一天拿到过 ``done`` / ``upstream`` 的确定结论后就不该再挂着告警。
+_NETWORK_FAILURE_SQL = (
+    "message LIKE '%网络请求失败%' OR message LIKE '%连接超时%' "
+    "OR message LIKE '%连接被拒绝%' OR message LIKE '%连接被中断%' "
+    "OR message LIKE '%域名解析%' OR message LIKE '%getaddrinfo%' "
+    "OR message LIKE '%timed out%' OR message LIKE '%上游网关%' "
+    "OR message LIKE '%上游限流%' OR message LIKE '%上游服务异常%'"
+)
+
 
 class AccountNotFound(LookupError):
     pass
@@ -762,40 +772,73 @@ class AccountRepository:
         重跑列表（后续检测被网关掐断，不代表活动没做成）。
 
         ``skipped`` 一般不推翻失败：失败后再跑一轮，往往因为「今天已经试过」被跳过，
-        把它当成「已恢复」会让自动补跑彻底失效。唯一例外是 ``reason='done'`` 的跳过 ——
-        那是上游明确回了「今天已经做完了」（例如签到已领 +100），活动本身已经达成，
-        再报失败只会让用户整天盯着一批查无实据的告警。只有这两种才算恢复。
+        把它当成「已恢复」会让自动补跑彻底失效。例外有两种：
+
+        - ``reason='done'`` 的跳过 —— 上游明确回了「今天已经做完了」（例如签到已领
+          +100），活动本身已经达成；
+        - 当天只有网络类失败，且拿到过 ``done`` / ``upstream`` 的确定结论 —— 网络抖动
+          只让「重复校验」失败，活动本就没有可做项（例如成长任务回「没有可自动执行的
+          成长任务」），再挂一整天告警只会让人白查一遍。
+
+        业务 / 凭据类失败不享受第二条：它们重跑后仍然失败，跳过不能当恢复。
 
         判定在 SQL 里一次算完（窗口函数），不再把当天流水全读进 Python：
         号多时一天能有上千条，读回来再取「每组最新」既慢，也容易被调用方
         顺手加个 ``LIMIT`` 截断，把真正的失败项漏掉。
         """
         rows = self._conn.execute(
-            """
+            f"""
+            WITH flagged AS (
+                SELECT account_id, activity_key, status, message, reason, at, rowid,
+                       CASE
+                           WHEN status = 'failed' AND ({_NETWORK_FAILURE_SQL}) THEN 1
+                           ELSE 0
+                       END AS network_fail,
+                       CASE
+                           WHEN status = 'failed' AND NOT ({_NETWORK_FAILURE_SQL}) THEN 1
+                           ELSE 0
+                       END AS other_fail,
+                       CASE
+                           WHEN status = 'skipped' AND reason IN ('done', 'upstream') THEN 1
+                           ELSE 0
+                       END AS benign_skip
+                  FROM activity_runs
+                 WHERE day = ?
+            ),
+            ranked AS (
+                SELECT account_id, activity_key, status, message, at,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY account_id, activity_key
+                           ORDER BY CASE WHEN status = 'failed' THEN 0 ELSE 1 END,
+                                    at DESC, rowid DESC
+                       ) AS rn,
+                       SUM(
+                           CASE
+                               WHEN status = 'ok'
+                                 OR (status = 'skipped' AND reason = 'done') THEN 1
+                               ELSE 0
+                           END
+                       ) OVER (
+                           PARTITION BY account_id, activity_key
+                       ) AS ok_seen,
+                       SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) OVER (
+                           PARTITION BY account_id, activity_key
+                       ) AS failed_seen,
+                       MAX(network_fail) OVER (
+                           PARTITION BY account_id, activity_key
+                       ) AS network_seen,
+                       MAX(other_fail) OVER (
+                           PARTITION BY account_id, activity_key
+                       ) AS other_seen,
+                       MAX(benign_skip) OVER (
+                           PARTITION BY account_id, activity_key
+                       ) AS benign_seen
+                  FROM flagged
+            )
             SELECT account_id, activity_key, message, at
-              FROM (
-                    SELECT account_id, activity_key, status, message, at,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY account_id, activity_key
-                               ORDER BY CASE WHEN status = 'failed' THEN 0 ELSE 1 END,
-                                        at DESC, rowid DESC
-                           ) AS rn,
-                           SUM(
-                               CASE
-                                   WHEN status = 'ok'
-                                     OR (status = 'skipped' AND reason = 'done') THEN 1
-                                   ELSE 0
-                               END
-                           ) OVER (
-                               PARTITION BY account_id, activity_key
-                           ) AS ok_seen,
-                           SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) OVER (
-                               PARTITION BY account_id, activity_key
-                           ) AS failed_seen
-                      FROM activity_runs
-                     WHERE day = ?
-              )
+              FROM ranked
              WHERE rn = 1 AND ok_seen = 0 AND failed_seen > 0
+               AND NOT (network_seen = 1 AND other_seen = 0 AND benign_seen = 1)
              ORDER BY activity_key, account_id
             """,
             (day,),

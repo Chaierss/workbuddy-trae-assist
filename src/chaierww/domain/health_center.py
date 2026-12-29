@@ -29,8 +29,12 @@ from chaierww.domain.activities import (
     FAILURE_BUSINESS,
     FAILURE_CREDENTIAL,
     FAILURE_NETWORK,
+    FAILURE_UPSTREAM,
+    REASON_DONE,
+    REASON_UPSTREAM,
     RESULT_FAILED,
     RESULT_OK,
+    RESULT_SKIPPED,
     classify_failure,
 )
 from chaierww.domain.credential_lifecycle import (
@@ -554,7 +558,7 @@ class HealthCenterService:
         # 否则健康中心会被同一句「连不上」刷满屏，还让人以为号全坏了。
         signals: list[Signal] = []
         if len(offline) > 1:
-            signals.append(self._offline_signal(offline, today))
+            signals.append(self._offline_signal(offline, names, today))
         else:
             signals.extend(
                 self._activity_signal(item, names, scopes, today) for item in offline
@@ -606,9 +610,15 @@ class HealthCenterService:
             dedupe_key=f"activity:{account_id}:{key}:{today}",
         )
 
-    def _offline_signal(self, items: list[dict[str, str]], today: str) -> Signal:
+    def _offline_signal(
+        self, items: list[dict[str, str]], names: dict[str, str], today: str
+    ) -> Signal:
         """把「一批号同时因为本机网络失败」收成一条事件，一次重跑就全补上。"""
-        account_ids = {str(item.get("accountId") or "") for item in items}
+        account_ids: list[str] = []
+        for item in items:
+            account_id = str(item.get("accountId") or "")
+            if account_id and account_id not in account_ids:
+                account_ids.append(account_id)
         titles: list[str] = []
         for item in items:
             key = str(item.get("key") or "")
@@ -621,6 +631,15 @@ class HealthCenterService:
             for item in items
             if item.get("accountId") and item.get("key")
         ]
+        # 事件卡上的「账号」写清是哪几个号：只写「6 个账号」等于没说，
+        # 用户还得自己去号池比对。超过 3 个再省略成「等 N 个」。
+        shown = [
+            names.get(account_id) or f"账号 {account_id[-8:]}"
+            for account_id in account_ids[:3]
+        ]
+        account_label = "、".join(shown)
+        if len(account_ids) > 3:
+            account_label += f" 等 {len(account_ids)} 个"
         message = next(
             (str(item.get("message") or "") for item in items if item.get("message")),
             "",
@@ -633,11 +652,10 @@ class HealthCenterService:
             title="活动执行失败（本机网络异常）",
             detail=(
                 f"本机网络 / DNS 暂时不可用，{len(account_ids)} 个账号的 "
-                f"{len(items)} 项活动（{label}）没有跑成；与账号本身无关，"
-                "网络恢复后会自动补跑"
+                f"{len(items)} 项活动（{label}）没有跑成；与账号本身无关"
             ),
             evidence={
-                "accountName": f"{len(account_ids)} 个账号",
+                "accountName": account_label,
                 "title": "、".join(titles),
                 "day": today,
                 "message": message,
@@ -1271,7 +1289,13 @@ class HealthCenterService:
                 raise HealthCenterError("这个事件没有可重跑的活动")
             report = self._activities.rerun_failed(self._accounts(), pairs)
             summary = report.get("summary") or {}
-            return f"重跑完成：成功 {summary.get('ok', 0)}，失败 {summary.get('failed', 0)}"
+            parts = [
+                f"成功 {summary.get('ok', 0)}",
+                f"失败 {summary.get('failed', 0)}",
+            ]
+            if summary.get("skipped"):
+                parts.append(f"跳过 {summary['skipped']}")
+            return "重跑完成：" + "，".join(parts)
         if kind == "schedule_run":
             if self._scheduler is None:
                 raise HealthCenterError("调度器不可用")
@@ -1365,11 +1389,11 @@ class HealthCenterService:
     @staticmethod
     def _rerun_outcome(
         results: list[dict[str, Any]], account_id: str, key: str
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, str]:
         """从补跑结果里取这一项（账号 + 活动）的结论。
 
-        返回 ``(status, note)``：只有 ``ok`` 才算解决；跳过 / 失败 / 结果里没这一项
-        都保留事件，并把上游原话当作下一条审计的说明。
+        返回 ``(status, note, reason)``：``reason`` 是跳过的分类（done / upstream /
+        prereq / detect / other），自动处置据此判断「网络类失败是否已经收口」。
         """
         matched = [
             item
@@ -1378,7 +1402,7 @@ class HealthCenterService:
             and _same_activity(str(item.get("key") or ""), key)
         ]
         if not matched:
-            return "", "补跑结果里没有这一项，按未解决处理"
+            return "", "补跑结果里没有这一项，按未解决处理", ""
         if any(str(item.get("status") or "") == RESULT_OK for item in matched):
             message = next(
                 (
@@ -1388,11 +1412,30 @@ class HealthCenterService:
                 ),
                 "",
             )
-            return RESULT_OK, message or "已成功"
+            return RESULT_OK, message or "已成功", ""
         first = matched[0]
         message = str(first.get("message") or "").strip()
         status = str(first.get("status") or "") or RESULT_FAILED
-        return status, message or f"状态 {status}"
+        reason = str(first.get("reason") or "")
+        return status, message or f"状态 {status}", reason
+
+    @staticmethod
+    def _rerun_recovered(outcome: tuple[str, str, str], failure_reason: str) -> bool:
+        """补跑结果算不算「这次失败已经收口」。
+
+        网络 / 上游类失败只是临时不通：补跑拿到 ``ok``，或拿到确定结论
+        （``done`` 今天已完成 / ``upstream`` 上游暂无）都算收口 —— 否则一句
+        「没有可自动执行的成长任务」会让事件在「未解决」里挂一整天。
+        凭据 / 业务类失败仍必须真成功，跳过不算。
+        """
+        status, _note, reason = outcome
+        if status == RESULT_OK:
+            return True
+        return (
+            failure_reason in (FAILURE_NETWORK, FAILURE_UPSTREAM)
+            and status == RESULT_SKIPPED
+            and reason in (REASON_DONE, REASON_UPSTREAM)
+        )
 
     def actions(self, event_id: str, limit: int = 20) -> list[dict[str, Any]]:
         rows = self._conn.execute(
@@ -1449,7 +1492,7 @@ class HealthCenterService:
         ).fetchall()
         refreshed = 0
         rerun_pairs: list[tuple[str, str]] = []
-        rerun_plan: list[tuple[str, list[tuple[str, str]]]] = []
+        rerun_plan: list[tuple[str, list[tuple[str, str]], str]] = []
         for row in rows:
             actions = _json_loads(row["actions"], [])
             kinds = {str(item.get("kind")) for item in actions if isinstance(item, dict)}
@@ -1497,10 +1540,10 @@ class HealthCenterService:
                     continue
                 pairs = self._evidence_pairs(evidence, row)
                 # 整条事件的所有组合要么一起补跑、要么等下一轮：只跑一半会让
-                # 「全部成功才算解决」的判定失真。
+                # 「这一项是否还失败」的判定失真。
                 if pairs and len(rerun_pairs) + len(pairs) <= AUTO_RERUN_LIMIT:
                     rerun_pairs.extend(pairs)
-                    rerun_plan.append((str(row["id"]), pairs))
+                    rerun_plan.append((str(row["id"]), pairs, reason))
 
         rerun_result: dict[str, Any] | None = None
         if rerun_pairs and self._activities is not None:
@@ -1511,14 +1554,16 @@ class HealthCenterService:
                     item for item in (report.get("results") or []) if isinstance(item, dict)
                 ]
                 resolved = 0
-                for event_id, pairs in rerun_plan:
-                    # 聚合事件带着多条组合：全部成功才算这一条事件解决，
+                for event_id, pairs, failure_reason in rerun_plan:
+                    # 聚合事件带着多条组合：全部收口才算这一条事件解决，
                     # 只要还有一项没成，就保留事件并写清是哪一项。
                     outcomes = [self._rerun_outcome(results, *pair) for pair in pairs]
                     attempts = self._auto_attempts(event_id, "auto:activity_rerun") + 1
-                    if all(status == RESULT_OK for status, _ in outcomes):
+                    if all(
+                        self._rerun_recovered(item, failure_reason) for item in outcomes
+                    ):
                         resolved += 1
-                        note = next((text for _, text in outcomes if text), "已成功")
+                        note = next((text for _, text, _ in outcomes if text), "已成功")
                         self._audit(
                             event_id,
                             "auto:activity_rerun",
@@ -1529,9 +1574,9 @@ class HealthCenterService:
                     else:
                         note = next(
                             (
-                                text
-                                for status, text in outcomes
-                                if status != RESULT_OK and text
+                                item[1]
+                                for item in outcomes
+                                if not self._rerun_recovered(item, failure_reason) and item[1]
                             ),
                             "补跑结果里没有这一项，按未解决处理",
                         )
@@ -1549,7 +1594,7 @@ class HealthCenterService:
                 summary["resolved"] = resolved
                 rerun_result = summary
             except Exception as exc:  # noqa: BLE001
-                for event_id, _ in rerun_plan:
+                for event_id, _, _failure_reason in rerun_plan:
                     self._audit(
                         event_id,
                         "auto:activity_rerun",

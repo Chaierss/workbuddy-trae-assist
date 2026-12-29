@@ -697,6 +697,7 @@ const EVIDENCE_FIELDS: Array<{ key: string; labelKey: MessageKey }> = [
   { key: "clientVersion", labelKey: "health.evidence.version" },
   { key: "taskKey", labelKey: "health.evidence.task" },
   { key: "title", labelKey: "health.evidence.activity" },
+  { key: "at", labelKey: "health.evidence.at" },
   { key: "healthyAccounts", labelKey: "health.evidence.healthy" },
   { key: "creditsDays", labelKey: "health.evidence.creditsDays" },
   { key: "reason", labelKey: "health.evidence.failureReason" },
@@ -719,6 +720,7 @@ function evidenceRows(event: HealthEvent): Array<{ label: string; value: string 
     if (raw === null || raw === undefined || raw === "") continue;
     let value = String(raw);
     if (field.key === "expiresAt") value = formatTime(value);
+    if (field.key === "at") value = formatTime(value);
     if (field.key === "reason") {
       const key = FAILURE_REASON_TEXT[value];
       value = key ? t(key) : value;
@@ -1224,7 +1226,13 @@ onMounted(() => {
                     {{ stateLabel(event.state) }}
                   </StatusPill>
                   <span class="text-caption text-muted">
-                    {{ formatTime(event.lastSeenAt) }}
+                    {{
+                      formatTime(
+                        event.state === "resolved"
+                          ? (event.resolvedAt ?? event.lastSeenAt)
+                          : event.firstSeenAt,
+                      )
+                    }}
                   </span>
                 </div>
                 <h3 class="mt-1.5 text-body font-semibold text-ink">{{ event.title }}</h3>

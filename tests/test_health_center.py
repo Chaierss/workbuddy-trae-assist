@@ -66,11 +66,14 @@ class FakeLifecycle:
 
 
 class FakeActivities:
-    def __init__(self, status: str = RESULT_OK, message: str = "签到成功") -> None:
+    def __init__(
+        self, status: str = RESULT_OK, message: str = "签到成功", reason: str = ""
+    ) -> None:
         self.pairs: list[tuple[str, str]] = []
         self.calls = 0
         self.status = status
         self.message = message
+        self.reason = reason
 
     def rerun_failed(self, accounts: list[object], pairs: list[tuple[str, str]] | None = None):
         self.calls += 1
@@ -81,6 +84,7 @@ class FakeActivities:
                 "key": key,
                 "status": self.status,
                 "message": self.message,
+                "reason": self.reason,
             }
             for account_id, key in self.pairs
         ]
@@ -89,6 +93,7 @@ class FakeActivities:
             "summary": {
                 "ok": sum(1 for item in results if item["status"] == RESULT_OK),
                 "failed": sum(1 for item in results if item["status"] == RESULT_FAILED),
+                "skipped": sum(1 for item in results if item["status"] == RESULT_SKIPPED),
             },
         }
 
@@ -492,6 +497,148 @@ def test_done_skip_settles_failed_event(tmp_path):
         conn.close()
 
 
+def test_network_failure_settles_when_upstream_has_nothing_to_do(tmp_path):
+    """网络抖动后上游回「没有可自动执行的任务」：失败要自己收口，不挂一整天。
+
+    真实场景：成长任务撞上本机 DNS 故障记了失败，网络恢复后重跑回
+    「没有可自动执行的成长任务」（reason=upstream）——本来就没有可做项，
+    继续报失败只会让人以为漏做了活动。
+    """
+    service, repo, conn = _service(tmp_path)
+    try:
+        account = _account(repo)
+        key = "workbuddy.growth_tasks"
+        repo.record_activity_runs(
+            [
+                {
+                    "accountId": account.id,
+                    "key": key,
+                    "day": "2026-11-16",
+                    "attempt": 1,
+                    "status": RESULT_FAILED,
+                    "message": "成长任务：网络请求失败：[Errno 11004] getaddrinfo failed",
+                    "at": "2026-11-16T01:00:00+00:00",
+                },
+                {
+                    "accountId": account.id,
+                    "key": key,
+                    "day": "2026-11-16",
+                    "attempt": 2,
+                    "status": RESULT_SKIPPED,
+                    "message": "没有可自动执行的成长任务",
+                    "reason": "upstream",
+                    "at": "2026-11-16T08:00:00+00:00",
+                },
+            ]
+        )
+
+        assert service.snapshot()["summary"]["open"] == 0
+    finally:
+        conn.close()
+
+
+def test_business_failure_survives_upstream_skip(tmp_path):
+    """业务类失败不享受「上游暂无」这条收口规则：跳过不能冒充修复。"""
+    service, repo, conn = _service(tmp_path)
+    try:
+        account = _account(repo)
+        repo.record_activity_runs(
+            [
+                {
+                    "accountId": account.id,
+                    "key": "workbuddy.streak.gift",
+                    "day": "2026-11-16",
+                    "attempt": 1,
+                    "status": RESULT_FAILED,
+                    "message": "前置条件未满足：还没有 Buddy",
+                    "at": "2026-11-16T01:00:00+00:00",
+                },
+                {
+                    "accountId": account.id,
+                    "key": "workbuddy.streak.gift",
+                    "day": "2026-11-16",
+                    "attempt": 2,
+                    "status": RESULT_SKIPPED,
+                    "message": "没有可兑换的档位",
+                    "reason": "upstream",
+                    "at": "2026-11-16T08:00:00+00:00",
+                },
+            ]
+        )
+
+        assert service.snapshot()["summary"]["open"] == 1
+    finally:
+        conn.close()
+
+
+def test_auto_rerun_upstream_skip_resolves_network_event(tmp_path):
+    """自动处置：网络类失败补跑回「上游暂无」也算收口，不再记成「补跑未成功」。"""
+    activities = FakeActivities(
+        status=RESULT_SKIPPED,
+        message="没有可自动执行的成长任务",
+        reason="upstream",
+    )
+    service, repo, conn = _service(tmp_path, activities=activities)
+    try:
+        account = _account(repo)
+        repo.record_activity_runs(
+            [
+                {
+                    "accountId": account.id,
+                    "key": "workbuddy.growth_tasks",
+                    "day": "2026-11-16",
+                    "attempt": 1,
+                    "status": RESULT_FAILED,
+                    "message": "成长任务：网络请求失败：[Errno 11004] getaddrinfo failed",
+                    "at": "2026-11-16T01:00:00+00:00",
+                }
+            ]
+        )
+        service.snapshot()
+        outcome = service.auto_dispose()
+        assert outcome["rerunPairs"] == 1
+        assert outcome["rerunSummary"]["resolved"] == 1
+
+        row = conn.execute("SELECT id, state FROM health_events").fetchone()
+        assert row["state"] == "resolved"
+        messages = [item["message"] for item in service.actions(row["id"])]
+        assert any("事件已解决" in text for text in messages)
+        assert all("补跑未成功" not in text for text in messages)
+    finally:
+        conn.close()
+
+
+def test_auto_rerun_unrelated_skip_keeps_event(tmp_path):
+    """跳过原因是 other（例如「今天已尝试」）时不算收口：事件与 24 小时冷却都保留。"""
+    activities = FakeActivities(
+        status=RESULT_SKIPPED,
+        message="今日已尝试",
+        reason="other",
+    )
+    service, repo, conn = _service(tmp_path, activities=activities)
+    try:
+        account = _account(repo)
+        repo.record_activity_runs(
+            [
+                {
+                    "accountId": account.id,
+                    "key": "workbuddy.growth_tasks",
+                    "day": "2026-11-16",
+                    "attempt": 1,
+                    "status": RESULT_FAILED,
+                    "message": "成长任务：网络请求失败：[Errno 11004] getaddrinfo failed",
+                    "at": "2026-11-16T01:00:00+00:00",
+                }
+            ]
+        )
+        service.snapshot()
+        outcome = service.auto_dispose()
+        assert outcome["rerunSummary"]["resolved"] == 0
+        assert service.snapshot()["summary"]["open"] == 1
+    finally:
+        conn.close()
+
+
 def test_local_network_failures_merge_into_one_event(tmp_path):
     """本机网络 / DNS 故障不逐号刷屏：合并成一条，一次重跑带上全部组合。"""
     activities = FakeActivities()
@@ -525,6 +672,9 @@ def test_local_network_failures_merge_into_one_event(tmp_path):
         assert items[0]["severity"] == "warn"
         assert items[0]["evidence"]["reason"] == "network"
         assert "2 个账号" in items[0]["detail"]
+        # 账号列写清是哪两个号：只写「2 个账号」等于没说。
+        assert "甲" in items[0]["evidence"]["accountName"]
+        assert "乙" in items[0]["evidence"]["accountName"]
         assert len(items[0]["evidence"]["pairs"]) == 3
 
         service.act(items[0]["id"], "rerun_activity")
