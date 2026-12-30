@@ -690,6 +690,30 @@ class CredentialLifecycleService:
         platform = _platform_of(account.scope)
         expiry = token_expiry(kind, credential) or parse_expiry(stored)
         now = self._now()
+        if not force and platform == "workbuddy" and self._reconcile is not None:
+            # 客户端优先：WorkBuddy 的 refreshToken 是一次性轮转的 —— 客户端换新一次，
+            # 我们手里那份立刻作废，我们再去换就是 invalid_grant（真机：上午刚登录，
+            # 下午巡检就整条链断掉）。所以只要现在这份还能用，就绝不主动打续期端点，
+            # 换新交给客户端，我们每轮把它的最新会话对账收回来即可。
+            try:
+                # 对账已在 sweep 入口对整批做过（含两个 scope），这里只读它的结果。
+                self.invalidate(account.id)
+                current_kind, current = self._repo.credential_record(account.id)
+            except Exception:  # noqa: BLE001 - 读不到就按老路走，不阻断巡检
+                current_kind, current = kind, credential
+            from chaierww.domain.login_health import LOGIN_EXPIRING, LOGIN_VALID
+
+            if _probe_login_state(platform, current) in (LOGIN_VALID, LOGIN_EXPIRING):
+                if account.credential_state is not CredentialState.USABLE:
+                    self._set_state(account.id, CredentialState.USABLE)
+                    self._repo.clear_probe(account.id)
+                return self._result(
+                    account,
+                    RESULT_NOOP,
+                    "客户端优先：当前令牌仍可用，不主动续期（避免与客户端互相顶掉）",
+                    _iso(expiry),
+                )
+            kind, credential = current_kind, current
         if not force and account.credential_state is CredentialState.RELOGIN_REQUIRED:
             # 被判「需重新登录」的号也要定期只读复检：上游风控解除或改版修好后，
             # 旧令牌往往还能用。不这样做，这类号会永远停在红卡上等人工扫码。

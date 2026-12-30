@@ -598,6 +598,32 @@ def test_check_mode_401_on_activity_endpoint_keeps_account_when_probe_says_valid
     assert repo.get(account.id).credential_state is CredentialState.USABLE
 
 
+def test_workbuddy_client_first_never_refreshes_while_token_still_works(repo, monkeypatch):
+    """WorkBuddy 号一律客户端优先：令牌还能用就绝不主动续期（否则互相顶掉成 invalid_grant）。"""
+    account = _oauth_account(repo, expires_at=(datetime.now(UTC) + timedelta(hours=1)).isoformat())
+    reconciled: list[int] = []
+
+    def _reconcile(accounts):
+        reconciled.append(len(accounts))
+
+    def _boom(platform):  # 续期端点绝不能被调用
+        raise AssertionError("客户端优先时不该打续期端点")
+
+    monkeypatch.setattr("chaierww.domain.credential_lifecycle.refresher_for", _boom)
+    monkeypatch.setattr(
+        "chaierww.domain.credential_lifecycle._probe_login_state",
+        lambda platform, credential: "valid",
+    )
+    service = CredentialLifecycleService(repo, reconcile=_reconcile)
+
+    results = service.sweep([account], mode=MODE_DUE)
+
+    assert results[0].status == RESULT_NOOP
+    assert "客户端优先" in results[0].detail
+    assert reconciled and all(count == 1 for count in reconciled)
+    assert repo.get(account.id).credential_state is CredentialState.USABLE
+
+
 def test_due_mode_retries_refresh_for_flagged_account_far_from_expiry(repo, monkeypatch):
     """已被上游 401 打红的号，JWT 里的 exp 不可信（真机写着 25 天后仍然全 401）。
 

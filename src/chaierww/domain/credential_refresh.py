@@ -194,8 +194,18 @@ def _message_of(payload: Any) -> str:
         for key in ("msg", "message", "error_description", "detail"):
             value = payload.get(key)
             if isinstance(value, str) and value.strip():
-                return value.strip()
+                return _friendly(value.strip())
     return ""
+
+
+def _friendly(message: str) -> str:
+    """把上游的原始英文错误翻成用户能照做的提示。"""
+    if "invalid_grant" in message:
+        return (
+            "令牌已在别处被替换（invalid_grant）：多半是客户端或网页版重新登录顶掉了旧会话。"
+            "请在客户端登录该号后点「从客户端导入」，或重新扫码登录"
+        )
+    return message
 
 
 def _merge(
