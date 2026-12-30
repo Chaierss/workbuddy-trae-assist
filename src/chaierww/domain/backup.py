@@ -311,13 +311,41 @@ class BackupService:
 
         库跑在 WAL 模式下，直接拷 `.db` 会漏掉 `-wal` 里尚未落盘的事务，
         所以这里让 SQLite 自己产出一致性副本。
+
+        备份**不占用仓储那条共享连接**：后台备份线程与请求线程共用一个连接时，
+        `backup()` 会抛 ``InterfaceError: bad parameter or other API misuse``
+        （Windows CI 上稳定复现过：``test_restore_rejects_corrupted_snapshot``）。
+        这里另开一条只读连接，各走各的。
         """
         out = sqlite3.connect(str(target))
+        source = self._readonly_connection()
         try:
-            with self._lock:
-                self._conn.backup(out)
+            if source is not None:
+                source.backup(out)
+            else:
+                with self._lock:
+                    self._conn.backup(out)
         finally:
             out.close()
+            if source is not None:
+                source.close()
+
+    def _readonly_connection(self) -> sqlite3.Connection | None:
+        """按主库文件路径另开一条只读连接；拿不到路径时返回 None。"""
+        try:
+            with self._lock:
+                rows = self._conn.execute("PRAGMA database_list").fetchall()
+        except sqlite3.Error:
+            return None
+        for row in rows:
+            if len(row) >= 3 and row[1] == "main" and row[2]:
+                try:
+                    return sqlite3.connect(
+                        f"file:{Path(str(row[2])).as_posix()}?mode=ro", uri=True, timeout=5
+                    )
+                except sqlite3.Error:
+                    return None
+        return None
 
     def _verify_manifest(self, directory: Path, manifest: dict[str, object]) -> None:
         files = manifest.get("files")

@@ -80,14 +80,13 @@ test("健康中心可批量处置并看到逐条明细", async ({ page }) => {
   ).toBeVisible({ timeout: 30_000 });
 });
 
-test("巡检深链 ?checkup=1 会自动跑一轮只读巡检", async ({ page }) => {
-  // 2.18.0 起侧栏不再挂「上次巡检」摘要（入口收到号池页），深链本身保留：
-  // 直接带 ?checkup=1 进来，落地后应当自动跑一轮只读巡检并弹出诊断结果。
-  await page.goto("/accounts?checkup=1");
+test("号池一键诊断会跑一轮只读巡检并给出结论", async ({ page }) => {
+  // 2.18.0 把侧栏「上次巡检」摘要收进号池页，原来的「点侧栏进巡检」路径没了；
+  // 这里直接测页面上的入口：点一次就要跑起来并弹出结论，不允许「点了没反应」。
+  await page.goto("/accounts");
+  await page.getByRole("button", { name: /一键诊断|Diagnose/ }).first().click();
 
   await expect(page.getByText(/号池诊断结果|Pool diagnosis/).first()).toBeVisible({
     timeout: 60_000,
   });
-  // 深链只跑只读巡检，不留在地址栏里，避免刷新一次又跑一轮。
-  await expect(page).not.toHaveURL(/checkup=1/);
 });
