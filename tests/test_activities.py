@@ -222,14 +222,16 @@ class _FakeRepo:
 
 
 class _StubLifecycle:
-    """401 复检桩：只记录被调用次数并返回预设结论。"""
+    """401 复检桩：只记录被调用次数/是否允许改状态，并返回预设结论。"""
 
     def __init__(self, state: str) -> None:
         self.state = state
         self.calls = 0
+        self.apply_flags: list[bool] = []
 
-    def verify_after_auth_failure(self, account: Any) -> dict[str, str]:
+    def verify_after_auth_failure(self, account: Any, *, apply: bool = True) -> dict[str, str]:
         self.calls += 1
+        self.apply_flags.append(apply)
         return {"state": self.state, "detail": "stub"}
 
 
@@ -1240,6 +1242,22 @@ def test_401_with_valid_probe_keeps_credential(monkeypatch):
 
     assert body["results"][0]["status"] == RESULT_FAILED
     assert lifecycle.calls == 1
+    # 检测/活动没有判死权：复检必须是只读的（apply=False），状态由凭据巡检改。
+    assert lifecycle.apply_flags == [False]
+    assert repo.states == {}
+    service.close()
+
+
+def test_401_with_invalid_probe_does_not_condemn_from_activity_path(monkeypatch):
+    """整池同时 401 是上游风控（一小时后照样 200）：活动路径不许据此把号打红。"""
+    _sequence_calls(monkeypatch, [(401, {"code": 401, "msg": "unauthorized"}, "")])
+    repo = _FakeRepo(_wb_credential())
+    lifecycle = _StubLifecycle("invalid")
+    service = ActivitiesService(repo, lifecycle=lifecycle)
+    body = service.run([_FakeAccount()], include_growth=False)
+
+    assert body["results"][0]["status"] == RESULT_FAILED
+    assert lifecycle.apply_flags == [False]
     assert repo.states == {}
     service.close()
 

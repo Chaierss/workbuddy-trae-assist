@@ -196,7 +196,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if account is None:
                 return
             try:
-                outcome = lifecycle.verify_after_auth_failure(account)
+                # 只读复检，不在这里判死/续期：网关 401 也可能来自上游对同出口的
+                # 成批风控（真机上整池同时 401、一小时后照样 200），定性交给凭据巡检。
+                outcome = lifecycle.verify_after_auth_failure(account, apply=False)
             except Exception:  # noqa: BLE001 - 自救失败不影响本次转发
                 logger.exception("401 后凭据自救异常：%s", account_id)
                 return

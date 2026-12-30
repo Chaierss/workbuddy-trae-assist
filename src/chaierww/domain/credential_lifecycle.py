@@ -962,13 +962,19 @@ class CredentialLifecycleService:
         logger.info("只读复检通过，恢复可用：%s", account.id)
         return True
 
-    def verify_after_auth_failure(self, account: Account) -> dict[str, Any]:
+    def verify_after_auth_failure(
+        self, account: Account, *, apply: bool = True
+    ) -> dict[str, Any]:
         """上游刚返回 401/403 时的复检：先收回客户端新凭据，再用最新凭据只读验活。
 
         单次 401 不等于号废了 —— 客户端轮换了令牌、边缘节点抖动、WAF 误判都会返回
         401；直接把号标成「需重新登录」，用户看到的是一晚上都红着的掉线卡，而下一轮
         只读巡检又自己恢复。这里先复检再定性：
         ``valid`` / ``expiring`` 保持原状，只有复检也失效才落「需重新登录」。
+
+        ``apply=False`` 时只做只读复检、**不改任何账号状态、不续期**：真机取证过整池
+        同时 401（上游对同一出口成批请求的风控），一小时后令牌照样 200 —— 高频的页面
+        检测不该有判死权，定性交给低频的凭据巡检。
 
         返回 ``{"state": ..., "detail": ...}``，state 取登录四态或 ``unreadable``。
         """
@@ -994,6 +1000,8 @@ class CredentialLifecycleService:
 
         state = _probe_login_state(_platform_of(account.scope), credential)
         if state in (LOGIN_VALID, LOGIN_EXPIRING):
+            if not apply:
+                return {"state": state, "detail": "复检有效，保持可用"}
             self._repo.clear_probe(account.id)
             self._set_state(account.id, CredentialState.USABLE)
             self._repo.set_login_probe(
@@ -1002,6 +1010,13 @@ class CredentialLifecycleService:
             self.invalidate(account.id)
             logger.info("活动 401 后复检有效，保持可用：%s", account.display_name)
             return {"state": state, "detail": "复检有效，保持可用"}
+        if not apply:
+            if state in (LOGIN_INVALID, LOGIN_BLOCKED):
+                logger.info(
+                    "活动请求 401 且只读复检失效，但本轮不改凭据状态（交给凭据巡检定性）：%s",
+                    account.display_name,
+                )
+            return {"state": state, "detail": "只读复检未通过，本轮不判死"}
         if state == LOGIN_INVALID and refreshable(kind, credential):
             # 最后一道自救：refreshToken 还活着时，一次强制续期就能把号救回来，
             # 用户不会看到「掉线」。续期失败由 `_refresh` 自己落需重登并记一次失败。

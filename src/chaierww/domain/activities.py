@@ -354,7 +354,7 @@ TRANSIENT_HTTP_STATUSES = frozenset({408, 425, 429, 444})
 #: `_call` 内部的单次重试间隔。比批量重试短，专门救「读状态时被网关掐断」这种瞬时错误。
 HTTP_RETRY_DELAY_SECONDS = 1.5
 #: 并发检测的账号数上限。上游对单账号有风控，但对不同账号并发是安全的。
-DETECT_WORKERS = 4
+DETECT_WORKERS = 2
 
 #: WorkBuddy 判「今天已经签过了」的业务码。上游正常返回，不算失败。
 WB_ALREADY_CHECKED_IN = 10001
@@ -2406,7 +2406,10 @@ class ActivitiesService:
                 outcome = cached[1]
             else:
                 try:
-                    outcome = self._lifecycle.verify_after_auth_failure(account)
+                    # apply=False：检测/活动是高频动作，只做只读复检，不判死、不续期。
+                    # 真机取证：整池同时 401（上游对同出口成批请求的风控），一小时后
+                    # 令牌照样 200；让页面检测有判死权，号池就会「一用全掉」。
+                    outcome = self._lifecycle.verify_after_auth_failure(account, apply=False)
                 except Exception:  # noqa: BLE001 - 复检失败不改状态，由下一轮巡检处理
                     logger.exception("401 后复检失败，暂不改凭据状态：%s", account.id)
                     return

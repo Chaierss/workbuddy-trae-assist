@@ -751,6 +751,30 @@ def test_auth_failure_marks_relogin_only_after_probe_fails(repo, monkeypatch):
     assert repo.login_probes([account.id])[account.id]["state"] == "invalid"
 
 
+def test_auth_failure_without_apply_never_changes_state(repo, monkeypatch):
+    """apply=False（页面检测/活动路径）：只读复检，不许改状态、不许续期。
+
+    真机取证：整池同时 401 是上游对同出口成批请求的风控，一小时后同一份令牌照样 200。
+    高频动作没有判死权，否则号池会「一用就全掉」。
+    """
+    account = _oauth_account(repo)
+    stub = _StubRefresher(RefreshOutcome(status=STATUS_REFRESHED, credential={}))
+    monkeypatch.setattr(
+        "chaierww.domain.credential_lifecycle.refresher_for", lambda platform: stub
+    )
+    monkeypatch.setattr(
+        "chaierww.domain.credential_lifecycle._probe_login_state",
+        lambda platform, credential: "invalid",
+    )
+
+    outcome = _service(repo).verify_after_auth_failure(account, apply=False)
+
+    assert outcome["state"] == "invalid"
+    assert stub.calls == 0
+    assert repo.get(account.id).credential_state is CredentialState.UNVERIFIED
+    assert repo.login_probes([account.id])[account.id]["state"] == "unknown"
+
+
 def test_auth_failure_tries_force_refresh_before_marking_relogin(repo, monkeypatch):
     """复检失效但 refreshToken 还有效：先强制续期救回来，不必等用户重新登录。"""
     account = _oauth_account(repo)
