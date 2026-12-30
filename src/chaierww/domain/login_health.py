@@ -20,6 +20,7 @@ from typing import Any
 
 import httpx
 
+from chaierww.domain import request_pacer
 from chaierww.domain.accounts.models import CredentialState
 from chaierww.domain.credits import TRAE_ENTITLEMENT_PATH
 from chaierww.domain.platform_api import (
@@ -81,6 +82,7 @@ def probe_workbuddy_login(
         return _result(LOGIN_INVALID, str(exc))
     url = f"{workbuddy_origin(domain)}{WB_SUMMARY_PATH}"
     try:
+        request_pacer.pace(uid)
         response = client.post(url, json={}, headers=workbuddy_headers(token, uid, domain))
     except httpx.HTTPError as exc:
         # 网络错误不改变登录态：这一轮探测不下结论，留给下一轮。
@@ -115,6 +117,7 @@ def probe_trae_login(client: httpx.Client, credential: dict[str, Any]) -> LoginP
         )
     url = f"{(host or TRAE_ACCOUNT_BASE).rstrip('/')}{TRAE_ENTITLEMENT_PATH}"
     try:
+        request_pacer.pace(device_id)
         response = client.post(
             url,
             json={"require_usage": True, "full_data": True},

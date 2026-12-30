@@ -61,6 +61,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from chaierww.domain import request_pacer
 from chaierww.domain.accounts.models import Account, CredentialState
 from chaierww.domain.accounts.repository import AccountNotFound
 from chaierww.domain.platform_api import (
@@ -342,10 +343,13 @@ DONE_TODAY_MESSAGE = "今日已完成过，本轮不再重复调用接口"
 #: 不能因为「今天成功过一次」就跳过，豁免项照常执行。
 DEDUPE_EXEMPT_KEYS = frozenset({"workbuddy.travel"})
 
-CACHE_TTL_SECONDS = 120.0
+#: 检测结果的复用窗口（秒）。打开活动页不再每次都全量打上游 —— 成批请求正是
+#: 触发上游风控（整池 401）的直接原因；要看最新就点「刷新」（force=True）。
+CACHE_TTL_SECONDS = 300.0
 #: 401 复检结论的复用窗口（秒）：同一轮批量活动里同一个号会连撞几次 401，
 #: 没必要每次都真打一次只读探活。
 AUTH_VERIFY_TTL = 120.0
+#: 账号之间的固定间隔（秒）。真正的节流在 request_pacer 里（全局 + 单号两道闸）。
 ACCOUNT_GAP_SECONDS = 0.8
 #: 失败重试前的退避（秒）。上游 5xx / 网络抖动往往几秒内就恢复，但立刻重打只会再失败一次。
 RETRY_BACKOFF_SECONDS = 3.0
@@ -1025,6 +1029,8 @@ def _call(
     连接层的瞬断（DNS / 握手 / 连接被重置）同样重试一次。
     """
     for attempt in range(2):
+        # 上行节流：整池请求排队通过，避免短时间成批打到上游触发风控（见 request_pacer）。
+        request_pacer.pace(str(headers.get("X-User-Id") or ""))
         try:
             response = client.request(method, url, headers=headers, json=body)
         except httpx.HTTPError as exc:
