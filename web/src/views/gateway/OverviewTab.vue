@@ -387,6 +387,12 @@ function bucketLabel(bucket: string): string {
         </div>
 
         <p class="mt-2 text-caption leading-relaxed text-ink-soft">{{ quota.last.reason }}</p>
+        <p
+          v-if="quota.last.detail && quota.last.detail !== quota.last.reason"
+          class="mt-1 text-caption leading-relaxed text-muted"
+        >
+          {{ quota.last.detail }}
+        </p>
 
         <div
           v-if="quota.last.exhausted.length || quota.last.warnings.length"
@@ -421,6 +427,9 @@ function bucketLabel(bucket: string): string {
           >
             <span class="tabular-nums">{{ formatTime(entry.at) }}</span>
             <span class="text-ink-soft">{{ entry.reason }}</span>
+            <span v-if="entry.detail && entry.detail !== entry.reason" class="text-muted">
+              · {{ entry.detail }}
+            </span>
             <span v-if="entry.actions.length">· {{ entry.actions.join("；") }}</span>
           </li>
         </ul>

@@ -1133,8 +1133,8 @@ def test_api_conversation_messages_returns_transcript(client, monkeypatch):
 
 
 def test_schedules_lists_all_tasks(client):
-    """十一个任务：保活 / 签到 / 全部活动 / 派猫猫派出 / 派猫猫回领 / 凭据续期 /
-    会话镜像 / 上游雷达 / 供给聚合 / 健康自动处置 / 批量策略。"""
+    """十个任务：保活 / 签到 / 全部活动 / 派猫猫派出 / 派猫猫回领 / 凭据续期 /
+    会话镜像 / 上游雷达 / 供给聚合 / 健康自动处置。"""
     tasks = client.get("/api/schedules").json()["tasks"]
     assert [item["key"] for item in tasks] == [
         "keepalive",
@@ -1147,7 +1147,6 @@ def test_schedules_lists_all_tasks(client):
         "upstream_watch",
         "pool_supply",
         "health_auto",
-        "pool_playbook",
     ]
     assert {"enabled", "times", "jitterMinutes", "accountIds", "lastRunAt", "nextRunAt"} <= set(
         tasks[0]

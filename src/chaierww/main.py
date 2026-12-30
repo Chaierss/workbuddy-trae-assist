@@ -52,11 +52,8 @@ from chaierww.domain.isolation import IsolationService
 from chaierww.domain.login_health import LoginProbeService
 from chaierww.domain.metrics import MetricsStore
 from chaierww.domain.oauth import build_oauth
-from chaierww.domain.pool_audit import PoolAuditService
 from chaierww.domain.pool_checkup import PoolCheckupService
 from chaierww.domain.pool_health import PoolHealthService
-from chaierww.domain.pool_insight import PoolInsightService
-from chaierww.domain.pool_playbook import PoolPlaybookService
 from chaierww.domain.pool_refresh import PoolRefreshService
 from chaierww.domain.preferences import PreferencesStore
 from chaierww.domain.quota_guard import (
@@ -173,13 +170,48 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # 成功一次也说明账号没坏：隔离计数清零。
         isolation.record_success(account_id)
 
+    #: 网关 401 触发的凭据自救：同一号 10 分钟内只跑一次，避免抖动时连环打上游。
+    auth_recheck_at: dict[str, float] = {}
+
+    def _pool_on_auth_failure(account_id: str, status: int) -> None:
+        """网关 401：照常隔离，同时在后台做一次「收凭据 → 只读复检 → 强制续期」。
+
+        以前网关只隔离不续期，令牌被上游吊销后会一直 401，直到凭据自然到期（JWT 里
+        可能还写着几十天后）或人工重登 —— 用户看到的就是「号老掉、天天掉」。
+        续期成功会把隔离清掉，号自己回到池子里；救不回来才停在需重登。
+        """
+        isolation.record_failure(account_id, status)
+        now = time.monotonic()
+        last = auth_recheck_at.get(account_id)
+        if last is not None and now - last < 600:
+            return
+        auth_recheck_at[account_id] = now
+
+        def _recheck() -> None:
+            try:
+                account = repository.get(account_id)
+            except Exception:  # noqa: BLE001 - 号码可能刚被删掉
+                logger.debug("401 自救时读账号失败：%s", account_id, exc_info=True)
+                return
+            if account is None:
+                return
+            try:
+                outcome = lifecycle.verify_after_auth_failure(account)
+            except Exception:  # noqa: BLE001 - 自救失败不影响本次转发
+                logger.exception("401 后凭据自救异常：%s", account_id)
+                return
+            if str(outcome.get("state") or "") in ("valid", "expiring", "refreshed"):
+                isolation.record_success(account_id)
+
+        threading.Thread(target=_recheck, name="gateway-auth-recheck", daemon=True).start()
+
     gateway_relay = GatewayRelay(
         repository,
         excluded=lambda: gateway.excluded_accounts() | isolation.active_ids(),
         credits=credits.cached,
         on_failure=_pool_on_failure,
         on_success=_pool_on_success,
-        on_auth_failure=isolation.record_failure,
+        on_auth_failure=_pool_on_auth_failure,
     )
     gateway_runtime = GatewayRuntime(gateway)
     # 号池供给：纯本地聚合（登录态 / 到期 / 熔断 / 冷却 / 积分账本 / 网关日志）。
@@ -190,18 +222,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         preferences=preferences,
         isolation=isolation,
     )
-    # 号池洞察：可调度分 / 耗尽预测 / 补号计划 / 到期日历（只读，与选号同一套四态）。
-    pool_insight = PoolInsightService(
-        repository,
-        gateway,
-        relay=gateway_relay,
-        preferences=preferences,
-        isolation=isolation,
-        credits=credits,
-        scopes=tuple(item.key for item in all_scopes() if item.implemented),
-    )
-    # 号池审计：批量写前快照 + 一键回滚（只记本工具发起的写操作）。
-    pool_audit = PoolAuditService(resolved.home, lock=repository.lock)
     # 账号稳定度：只看本地已落盘的切换 / 登录 / 续期 / 网关记录。
     stability = StabilityService(
         repository,
@@ -267,6 +287,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     lifecycle = CredentialLifecycleService(
         repository, reconcile=reconcile_client_credential
     )
+    # 活动遇 401 时先复检再定性：复用巡检同一份复检逻辑，避免号池被瞬时 401 打红。
+    activities.attach_lifecycle(lifecycle)
 
     def scheduled_accounts(account_ids: tuple[str, ...]) -> list[Any]:
         implemented = [scope.key for scope in all_scopes() if scope.implemented]
@@ -335,35 +357,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 f"补跑 {outcome.get('rerunPairs', 0)} 项活动",
                 {"ok": 1, "skipped": 0, "failed": 0},
             )
-        if key == "pool_playbook":
-            # 批量策略：每个 `pb:<id>` 一条，各自按自己的筛选实时匹配（不看 account_ids）。
-            service = runtime.get("playbooks")
-            if service is None:
-                return "策略服务尚未就绪，本轮跳过", {
-                    "ok": 0,
-                    "skipped": 0,
-                    "failed": 0,
-                }
-            lines: list[str] = []
-            failed = 0
-            for token in activity_keys:
-                if not token.startswith("pb:"):
-                    continue
-                try:
-                    outcome = service.run_token(token)
-                except Exception:  # noqa: BLE001 - 单条策略失败不阻断其它策略
-                    logger.exception("计划任务执行批量策略失败：%s", token)
-                    failed += 1
-                    continue
-                if outcome is None:
-                    continue
-                lines.append(str(outcome.get("detail") or ""))
-            if not lines:
-                return (
-                    "没有可执行的批量策略（可能已在号池页删掉）",
-                    {"ok": 0, "skipped": 0, "failed": failed},
-                )
-            return "；".join(lines), {"ok": len(lines), "skipped": 0, "failed": failed}
         if key == "pool_supply":
             # 纯本地聚合，不打上游；告警是否展示由前端按现状实时计算。
             health = pool_health.health()
@@ -393,6 +386,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "failed": 0,
                 }
             lines: list[str] = []
+            failed = 0
             for scope_key in ("workbuddy-cn", "trae-cn"):
                 adapter = adapters.get(scope_key)
                 if adapter is None:
@@ -428,13 +422,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     lines.append(f"{scope_key}：客户端登录的是回收站里的号，跳过")
                     continue
                 report = sync_engine.capture(scope_key, account.id)
+                if report.state == "failed":
+                    failed += 1
                 lines.append(
                     f"{scope_key}：{report.state}，镜像 {report.counts.get('captured', 0)} 条"
                 )
             return "；".join(lines) or "没有可同步的账号", {
-                "ok": 1,
+                # 采集真的失败（会话库读不到）不能报成「正常」，否则计划任务日志
+                # 与号池状态会各说各话，也不会触发当日补跑。
+                "ok": 1 if not failed else 0,
                 "skipped": 0,
-                "failed": 0,
+                "failed": failed,
+                "retryable": failed,
             }
         if key == "credential_refresh":
             # 巡检前先对账客户端当前登录的号，再按提前窗口续期；大部分轮次是空跑。
@@ -551,19 +550,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         health=runtime["health"],
         dedupe=duplicates,
     )
-    # 批量策略：筛选只在这里实现一份（手动跑与计划任务共用），动作走既有白名单。
-    playbooks = PoolPlaybookService(
-        resolved.home,
-        insight=pool_insight,
-        repository=repository,
-        login_probes=login_probes,
-        lifecycle=lifecycle,
-        checkup=pool_checkup,
-        audit=pool_audit,
-        scopes=tuple(item.key for item in all_scopes() if item.implemented),
-    )
-    runtime["playbooks"] = playbooks
-
     # 积分到期自动轮换（默认关闭，设置里手动开）：判定走 `domain/rotation.py`，
     # 这里只提供两个回调 —— 取快照（账号库 + 积分 + 客户端状态）与执行切换。
     def rotation_snapshot(scope: str) -> RotationSnapshot:
@@ -826,9 +812,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.compat = compat
     app.state.login_probes = login_probes
     app.state.pool_health = pool_health
-    app.state.pool_insight = pool_insight
-    app.state.pool_audit = pool_audit
-    app.state.playbooks = playbooks
     app.state.stability = stability
     app.state.isolation = isolation
     app.state.health = runtime["health"]

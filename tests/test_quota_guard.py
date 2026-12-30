@@ -102,6 +102,19 @@ def test_relogin_required_account_is_not_a_target():
     assert plan.target is None
 
 
+def test_excluded_current_says_why_instead_of_claiming_worse_credits():
+    """当前号余额更高但被移出网关：原因必须写「被移出网关」，不能只报一个反直觉的数字对比。"""
+    plan = plan_quota(
+        [
+            _account("a", 4072, current=True, excluded=True),
+            _account("b", 3532),
+        ]
+    )
+    assert plan.target is not None and plan.target.account_id == "b"
+    assert "移出网关" in plan.reason
+    assert "4072" in plan.reason
+
+
 def _service(tmp_path, accounts, *, client_running: bool = False, now=_at):
     store = QuotaStore(tmp_path)
     excluded: list[str] = []
@@ -139,7 +152,7 @@ def test_service_excludes_exhausted_and_switches_when_client_idle(tmp_path):
 
 
 def test_service_does_not_hot_switch_while_client_running(tmp_path):
-    service, _store, excluded, switched = _service(
+    service, store, excluded, switched = _service(
         tmp_path,
         [_account("a", 0, current=True), _account("b", 700)],
         client_running=True,
@@ -150,6 +163,10 @@ def test_service_does_not_hot_switch_while_client_running(tmp_path):
     assert excluded == ["a"]  # 出池照做
     assert switched == []  # 但不热切
     assert "客户端运行中" in result["detail"]
+    # 台账要留下「为什么没切」，否则界面只能反复显示同一句「要切到 X」。
+    state = store.payload()
+    assert state["last"]["detail"] == result["detail"]
+    assert state["history"][-1]["detail"] == result["detail"]
 
 
 def test_service_honours_cooldown_between_switches(tmp_path):

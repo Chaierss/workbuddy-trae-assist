@@ -27,6 +27,7 @@ from chaierww import __version__
 from chaierww.domain.activities import OFFICIAL_CATALOG_VERSION
 from chaierww.domain.preferences import FILENAME as PREFERENCES_FILENAME
 from chaierww.domain.scheduler import FILENAME as SCHEDULES_FILENAME
+from chaierww.domain.scopes import all_scopes
 from chaierww.infra.db import quick_check
 from chaierww.infra.fsutil import scan_corrupt_files
 from chaierww.infra.startup import read_startup_error
@@ -240,7 +241,7 @@ def _preferences_summary(app: FastAPI) -> dict[str, Any]:
 def _pool_stats(app: FastAPI) -> dict[str, Any]:
     """号池摘要：只有计数与状态分布，**不含**账号 id / 昵称 / 备注 / 凭据。
 
-    数据来源与号池页完全一致（``pool_health`` + ``pool_insight``），
+    数据来源为 ``pool_health`` 与账号库的登录探测结论，
     所以维护者拿到的结论不会和用户在界面上看到的两套口径。
     """
     state = app.state
@@ -262,29 +263,19 @@ def _pool_stats(app: FastAPI) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - 诊断包绝不能因为一块读不到就失败
         result["health"] = {"error": type(exc).__name__}
     try:
-        insight = state.pool_insight.insight()
-        rows = insight.get("accounts") or []
+        ids = [
+            item.id
+            for item in state.repository.list_all(
+                [scope.key for scope in all_scopes() if scope.implemented]
+            )
+        ]
         logins: dict[str, int] = {}
-        for row in rows:
-            key = str(row.get("loginState") or "unknown")
+        for row in state.repository.login_probes(ids).values():
+            key = str(row.get("state") or "unknown")
             logins[key] = logins.get(key, 0) + 1
-        supply = insight.get("supply") or {}
-        calendar = insight.get("calendar") or {}
-        result["bands"] = dict(insight.get("bands") or {})
         result["loginStates"] = logins
-        result["supply"] = {
-            "minHealthy": supply.get("minHealthy"),
-            "healthyNow": supply.get("healthyNow"),
-            "needed": supply.get("needed"),
-            "daysUntil": supply.get("daysUntil"),
-        }
-        result["credentials"] = {
-            "expiring7d": calendar.get("week"),
-            "expiring30d": calendar.get("month"),
-            "expired": len(calendar.get("expired") or []),
-        }
     except Exception as exc:  # noqa: BLE001
-        result["insightError"] = type(exc).__name__
+        result["loginStatesError"] = type(exc).__name__
     try:
         overview = state.compat.overview()
         result["compat"] = [
@@ -297,15 +288,6 @@ def _pool_stats(app: FastAPI) -> dict[str, Any]:
         ]
     except Exception as exc:  # noqa: BLE001
         result["compatError"] = type(exc).__name__
-    try:
-        entries = state.pool_audit.entries(limit=200)
-        result["auditEntries"] = len(entries)
-        result["lastActions"] = [
-            {"action": item.get("action"), "at": item.get("at")}
-            for item in entries[:10]
-        ]
-    except Exception:  # noqa: BLE001 - 审计只是附加信息
-        result["auditEntries"] = None
     return result
 
 

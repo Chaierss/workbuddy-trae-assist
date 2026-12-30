@@ -753,7 +753,11 @@ class CredentialLifecycleService:
             else:
                 remaining = expiry - now
                 window = _refresh_window(token_lifetime(kind, credential))
-                if remaining > window:
+                # 已被上游判定失效的号不再看「还有多少天到期」：令牌可能早被服务端吊销，
+                # JWT 里的 exp 照样写着几十天后（真机：三个号 exp 还有 25 天，请求全 401）。
+                # 这种号要在每轮巡检里都尝试一次续期自救，救不回来才保持需重登。
+                stale_session = account.credential_state is CredentialState.RELOGIN_REQUIRED
+                if remaining > window and not stale_session:
                     return self._result(
                         account,
                         RESULT_NOOP,
@@ -958,6 +962,70 @@ class CredentialLifecycleService:
         logger.info("只读复检通过，恢复可用：%s", account.id)
         return True
 
+    def verify_after_auth_failure(self, account: Account) -> dict[str, Any]:
+        """上游刚返回 401/403 时的复检：先收回客户端新凭据，再用最新凭据只读验活。
+
+        单次 401 不等于号废了 —— 客户端轮换了令牌、边缘节点抖动、WAF 误判都会返回
+        401；直接把号标成「需重新登录」，用户看到的是一晚上都红着的掉线卡，而下一轮
+        只读巡检又自己恢复。这里先复检再定性：
+        ``valid`` / ``expiring`` 保持原状，只有复检也失效才落「需重新登录」。
+
+        返回 ``{"state": ..., "detail": ...}``，state 取登录四态或 ``unreadable``。
+        """
+        from chaierww.domain.login_health import (
+            LOGIN_BLOCKED,
+            LOGIN_EXPIRING,
+            LOGIN_INVALID,
+            LOGIN_VALID,
+        )
+
+        if self._reconcile is not None:
+            # 客户端会自行轮换 refreshToken：先把它手里那份最新会话收回来，
+            # 否则复检用的还是已经作废的旧令牌，怎么查都是 401。
+            try:
+                self._reconcile([account])
+                self.invalidate(account.id)
+            except Exception:  # noqa: BLE001 - 对账只是增益，失败不影响复检
+                logger.debug("401 后收回客户端凭据失败：%s", account.id, exc_info=True)
+        try:
+            kind, credential = self._repo.credential_record(account.id)
+        except (AccountNotFound, ValueError):
+            return {"state": "unreadable", "detail": "凭据不可读取，只能重新登录"}
+
+        state = _probe_login_state(_platform_of(account.scope), credential)
+        if state in (LOGIN_VALID, LOGIN_EXPIRING):
+            self._repo.clear_probe(account.id)
+            self._set_state(account.id, CredentialState.USABLE)
+            self._repo.set_login_probe(
+                account.id, state, "活动请求返回 401，但只读复检有效（按瞬时失败处理）"
+            )
+            self.invalidate(account.id)
+            logger.info("活动 401 后复检有效，保持可用：%s", account.display_name)
+            return {"state": state, "detail": "复检有效，保持可用"}
+        if state == LOGIN_INVALID and refreshable(kind, credential):
+            # 最后一道自救：refreshToken 还活着时，一次强制续期就能把号救回来，
+            # 用户不会看到「掉线」。续期失败由 `_refresh` 自己落需重登并记一次失败。
+            try:
+                stored = self._repo.credential_expiries([account.id]).get(account.id)
+                outcome = self._refresh(account, kind, credential, force=True, stored=stored)
+            except Exception:  # noqa: BLE001 - 续期异常按未判定处理，交给下一轮巡检
+                logger.exception("401 后强制续期异常：%s", account.id)
+                outcome = None
+            if outcome is not None and outcome.status in (RESULT_REFRESHED, RESULT_OK):
+                self._set_state(account.id, CredentialState.USABLE)
+                self._repo.set_login_probe(
+                    account.id, "valid", "活动请求返回 401 后强制续期成功，已恢复可用"
+                )
+                self.invalidate(account.id)
+                logger.info("活动 401 后强制续期成功，已恢复可用：%s", account.display_name)
+                return {"state": "refreshed", "detail": "强制续期成功"}
+        if state in (LOGIN_INVALID, LOGIN_BLOCKED):
+            self._set_state(account.id, CredentialState.RELOGIN_REQUIRED)
+            self._repo.set_login_probe(account.id, state, "活动请求返回 401，只读复检同样失效")
+            self.invalidate(account.id)
+            return {"state": state, "detail": "复检确认失效"}
+        return {"state": state, "detail": "复检未能判定，保持原状态"}
+
     def _verify(
         self, account: Account, credential: dict[str, Any]
     ) -> tuple[str, str]:
@@ -998,9 +1066,27 @@ class CredentialLifecycleService:
             if code == 10085:
                 # WAF 指纹拦截：不是令牌失效。
                 return RESULT_FAILED, "上游 WAF 拦截（code=10085），本次未判定"
-            self._set_state(account.id, CredentialState.RELOGIN_REQUIRED)
-            self.invalidate(account.id)
-            return RESULT_RELOGIN_REQUIRED, "验活返回 401/403，请重新登录"
+            # 单次 401 不足以判死：活动/签到接口有自己的风控与频控，曾在完全可用的号上
+            # 返回 401（同一时刻用同一个号走网关转发是 200）。一次误判就会把好号从号池
+            # 摘掉，用户看到的是「明明能用却显示需重新登录」。所以再用**另一个**只读端点
+            # （登录态探活：计费摘要 / 权益包）复核一次，两边都说失效才落需重登。
+            from chaierww.domain.login_health import (
+                LOGIN_BLOCKED,
+                LOGIN_EXPIRING,
+                LOGIN_INVALID,
+                LOGIN_VALID,
+            )
+
+            confirm = self._confirm_login(account, credential)
+            if confirm in (LOGIN_VALID, LOGIN_EXPIRING):
+                self._set_state(account.id, CredentialState.USABLE)
+                self.invalidate(account.id)
+                return RESULT_OK, "验活接口返回 401，但登录态探测有效（按瞬时失败处理）"
+            if confirm in (LOGIN_INVALID, LOGIN_BLOCKED):
+                self._set_state(account.id, CredentialState.RELOGIN_REQUIRED)
+                self.invalidate(account.id)
+                return RESULT_RELOGIN_REQUIRED, "验活接口与登录态探测都返回失效，请重新登录"
+            return RESULT_FAILED, "验活接口返回 401，登录态探测未判定，稍后再试"
 
         if resp.status_code == 200 and (code in (None, 0, 200)):
             self._set_state(account.id, CredentialState.USABLE)
@@ -1075,21 +1161,10 @@ def _probe_login_state(platform: str, credential: dict[str, Any]) -> str:
     抽成模块级函数是为了可替换：测试不必真的打上游。
     """
     try:
-        from chaierww.domain.login_health import (
-            LOGIN_UNKNOWN,
-            PROBE_TIMEOUT_SECONDS,
-            probe_trae_login,
-            probe_workbuddy_login,
-        )
+        from chaierww.domain.login_health import probe_login_state
     except Exception:  # noqa: BLE001 - 复检不可用时不下结论
         return "unknown"
-    try:
-        with httpx.Client(timeout=PROBE_TIMEOUT_SECONDS, trust_env=False) as client:
-            if platform == "trae":
-                return probe_trae_login(client, credential).state
-            return probe_workbuddy_login(client, credential).state
-    except Exception:  # noqa: BLE001 - 复检本身失败不下结论
-        return LOGIN_UNKNOWN
+    return probe_login_state(platform, credential)
 
 
 def _human_delta(delta: timedelta) -> str:

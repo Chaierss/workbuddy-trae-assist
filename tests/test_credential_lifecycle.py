@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -540,6 +541,9 @@ def test_check_mode_401_marks_relogin(repo, monkeypatch):
         def post(self, *args, **kwargs):
             return _Resp()
 
+        def get(self, *args, **kwargs):
+            return _Resp()
+
     service = _service(repo)
     monkeypatch.setattr(
         "chaierww.domain.credential_lifecycle.httpx.Client", lambda **kwargs: _Client()
@@ -548,6 +552,84 @@ def test_check_mode_401_marks_relogin(repo, monkeypatch):
     assert results[0].status == RESULT_RELOGIN_REQUIRED
     assert repo.get(account.id).credential_state is CredentialState.RELOGIN_REQUIRED
 
+
+def test_check_mode_401_on_activity_endpoint_keeps_account_when_probe_says_valid(
+    repo, monkeypatch
+):
+    """签到接口 401、但登录态探测（另一个只读端点）有效：不许把好号标成需重登。
+
+    真机现场：同一时刻同一个号走网关转发是 200，只有活动接口返回 401。
+    一次误判就会把可用的号从号池里摘掉，用户看到的是「明明能用却显示凭据问题」。
+    """
+    account = _oauth_account(repo)
+    from chaierww.domain.activities import WB_CHECKIN_STATUS_PATH
+    from chaierww.domain.login_health import WB_SUMMARY_PATH
+
+    class _Resp:
+        def __init__(self, status: int, code: int) -> None:
+            self.status_code = status
+            self._code = code
+
+        def json(self):
+            return {"code": self._code}
+
+    class _Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, **kwargs):
+            if str(url).endswith(WB_SUMMARY_PATH):
+                return _Resp(200, 0)
+            if str(url).endswith(WB_CHECKIN_STATUS_PATH):
+                return _Resp(401, 401)
+            raise AssertionError(f"未预期的请求：{url}")
+
+    service = _service(repo)
+    monkeypatch.setattr(
+        "chaierww.domain.credential_lifecycle.httpx.Client", lambda **kwargs: _Client()
+    )
+    results = service.sweep([account], mode=MODE_CHECK)
+
+    assert results[0].status == RESULT_OK
+    assert "登录态探测有效" in results[0].detail
+    assert repo.get(account.id).credential_state is CredentialState.USABLE
+
+
+def test_due_mode_retries_refresh_for_flagged_account_far_from_expiry(repo, monkeypatch):
+    """已被上游 401 打红的号，JWT 里的 exp 不可信（真机写着 25 天后仍然全 401）。
+
+    巡检必须照常尝试一次续期自救，而不是用「还有 25 天到期」把它一路跳过。
+    """
+    expires = (datetime.now(UTC) + timedelta(days=25)).replace(microsecond=0).isoformat()
+    account = _oauth_account(repo, expires_at=expires)
+    repo.set_credential_state(account.id, CredentialState.RELOGIN_REQUIRED)
+    account = repo.get(account.id)
+    stub = _StubRefresher(
+        RefreshOutcome(
+            status=STATUS_REFRESHED,
+            credential={
+                "format": "oauth-token",
+                "accessToken": "new-access",
+                "refreshToken": "new-refresh",
+                "uid": "u-1",
+            },
+            expires_at=expires,
+        )
+    )
+    monkeypatch.setattr(
+        "chaierww.domain.credential_lifecycle.refresher_for", lambda platform: stub
+    )
+    service = _service(repo)
+    monkeypatch.setattr(service, "_verify", lambda target, credential: (RESULT_OK, "登录态有效"))
+
+    results = service.sweep([account], mode=MODE_DUE)
+
+    assert results[0].status == RESULT_REFRESHED
+    assert stub.calls == 1
+    assert repo.get(account.id).credential_state is CredentialState.USABLE
 
 def test_summary_counts_each_outcome(repo, monkeypatch):
     due = _oauth_account(
@@ -639,6 +721,106 @@ def test_relogin_account_recovers_on_next_due_sweep(repo, monkeypatch):
     )
     _service(repo).sweep([account], mode=MODE_DUE)
     assert repo.get(account.id).credential_state is CredentialState.USABLE
+
+
+def test_auth_failure_keeps_usable_when_probe_still_valid(repo, monkeypatch):
+    """活动刚返回 401，但只读复检仍有效：保持可用，不把号池打红。"""
+    account = _oauth_account(repo)
+    monkeypatch.setattr(
+        "chaierww.domain.credential_lifecycle._probe_login_state",
+        lambda platform, credential: "valid",
+    )
+    outcome = _service(repo).verify_after_auth_failure(account)
+
+    assert outcome["state"] == "valid"
+    assert repo.get(account.id).credential_state is CredentialState.USABLE
+    assert repo.login_probes([account.id])[account.id]["state"] == "valid"
+
+
+def test_auth_failure_marks_relogin_only_after_probe_fails(repo, monkeypatch):
+    """复检也失效才算真掉线：这时才落「需重新登录」，并留下探测结论。"""
+    account = _oauth_account(repo)
+    monkeypatch.setattr(
+        "chaierww.domain.credential_lifecycle._probe_login_state",
+        lambda platform, credential: "invalid",
+    )
+    outcome = _service(repo).verify_after_auth_failure(account)
+
+    assert outcome["state"] == "invalid"
+    assert repo.get(account.id).credential_state is CredentialState.RELOGIN_REQUIRED
+    assert repo.login_probes([account.id])[account.id]["state"] == "invalid"
+
+
+def test_auth_failure_tries_force_refresh_before_marking_relogin(repo, monkeypatch):
+    """复检失效但 refreshToken 还有效：先强制续期救回来，不必等用户重新登录。"""
+    account = _oauth_account(repo)
+    stub = _StubRefresher(
+        RefreshOutcome(
+            status=STATUS_REFRESHED,
+            credential={"format": "oauth-token", "accessToken": "new", "refreshToken": "r2"},
+        )
+    )
+    monkeypatch.setattr(
+        "chaierww.domain.credential_lifecycle.refresher_for", lambda platform: stub
+    )
+    monkeypatch.setattr(
+        "chaierww.domain.credential_lifecycle._probe_login_state",
+        lambda platform, credential: "invalid",
+    )
+    service = _service(repo)
+    monkeypatch.setattr(
+        service, "_verify", lambda target, credential: (RESULT_OK, "登录态有效")
+    )
+    outcome = service.verify_after_auth_failure(account)
+
+    assert outcome["state"] == "refreshed"
+    assert stub.calls == 1
+    assert repo.get(account.id).credential_state is CredentialState.USABLE
+
+
+def test_login_probe_valid_clears_unverified_state(repo, monkeypatch):
+    """只读探活有效 = 凭据可用：号池与健康中心读同一份状态，不该一直挂「凭证问题」。"""
+    from chaierww.domain import login_health as mod
+
+    repo.upsert(
+        scope="workbuddy-cn",
+        external_id="wb-probe-1",
+        display_name="甲",
+        credential={"access_token": "t", "refresh_token": "r"},
+        source="oauth_login",
+    )
+    account = repo.list_accounts("workbuddy-cn")[0]
+    assert repo.get(account.id).credential_state is CredentialState.UNVERIFIED
+
+    monkeypatch.setattr(
+        mod,
+        "probe_workbuddy_login",
+        lambda client, credential: mod.LoginProbe(
+            state="valid", detail="ok", checked_at="2026-12-30T00:00:00+00:00"
+        ),
+    )
+    service = mod.LoginProbeService(
+        repo,
+        {"workbuddy-cn": object()},
+        client_factory=lambda: contextlib.nullcontext(None),
+    )
+    service.probe([account.id])
+
+    assert repo.get(account.id).credential_state is CredentialState.USABLE
+
+
+def test_auth_failure_without_conclusion_keeps_state(repo, monkeypatch):
+    """复检没结论（网络错误 / WAF）：不改状态，留给下一轮巡检。"""
+    account = _oauth_account(repo)
+    before = repo.get(account.id).credential_state
+    monkeypatch.setattr(
+        "chaierww.domain.credential_lifecycle._probe_login_state",
+        lambda platform, credential: "unknown",
+    )
+    outcome = _service(repo).verify_after_auth_failure(account)
+
+    assert outcome["state"] == "unknown"
+    assert repo.get(account.id).credential_state is before
 
 
 def test_new_login_resets_probe_failures(repo, monkeypatch):

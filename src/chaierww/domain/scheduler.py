@@ -84,8 +84,6 @@ TASK_KEYS: tuple[str, ...] = (
     "upstream_watch",
     "pool_supply",
     "health_auto",
-    # 批量策略：`activity_keys` 里用 `pb:<id>` 承载策略 id，见 `domain/pool_playbook.py`。
-    "pool_playbook",
 )
 
 #: 抖动的可选半径（分钟）。实际偏移在 `[-n, +n]` 内确定性派生。
@@ -125,8 +123,6 @@ _DEFAULT_TIMES: dict[str, tuple[str, ...]] = {
     "upstream_watch": ("07:30",),
     # 自动处置一天两轮：早班补昨天遗留，晚班再兜一次；做不做由偏好开关决定。
     "health_auto": ("09:40", "20:40"),
-    # 批量策略默认 09:45：排在签到 / 活动之后，此时账号状态最接近「今天真实状态」。
-    "pool_playbook": ("09:45",),
     # 供给聚合每 30 分钟一次；纯本地计算，不打上游。
     "pool_supply": (
         "00:30", "01:00", "01:30", "02:00", "02:30", "03:00", "03:30", "04:00",

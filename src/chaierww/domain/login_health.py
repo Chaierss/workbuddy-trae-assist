@@ -20,6 +20,7 @@ from typing import Any
 
 import httpx
 
+from chaierww.domain.accounts.models import CredentialState
 from chaierww.domain.credits import TRAE_ENTITLEMENT_PATH
 from chaierww.domain.platform_api import (
     TRAE_ACCOUNT_BASE,
@@ -136,6 +137,21 @@ def probe_trae_login(client: httpx.Client, credential: dict[str, Any]) -> LoginP
     return _result(LOGIN_UNKNOWN, f"探测响应 HTTP {response.status_code}，本次不下结论")
 
 
+def probe_login_state(platform: str, credential: dict[str, Any]) -> str:
+    """用同一份凭据做一次只读探活，只返回四态里的状态串。
+
+    给「上游刚返回 401」这类场景用：只有复检也失效才算号废了，
+    网络错误 / 结构变化一律 ``unknown``（不下结论，也就不改号池状态）。
+    """
+    try:
+        with httpx.Client(timeout=PROBE_TIMEOUT_SECONDS, trust_env=False) as client:
+            if platform == "trae":
+                return probe_trae_login(client, credential).state
+            return probe_workbuddy_login(client, credential).state
+    except Exception:  # noqa: BLE001 - 复检本身失败不下结论
+        return LOGIN_UNKNOWN
+
+
 def _trae_device_foreign(credential: dict[str, Any]) -> bool:
     # 延迟导入：credential_refresh 依赖较重，且探测失败要能完全静默。
     try:
@@ -215,6 +231,11 @@ class LoginProbeService:
             with contextlib.suppress(Exception):
                 # 落库失败不该让本轮探测结果丢失（界面仍会拿到 items）。
                 self._repo.set_login_probe(account.id, final, probe.detail)
+                if final in (LOGIN_VALID, LOGIN_EXPIRING):
+                    # 只读探活说登录有效，凭据就不该再挂着「未验证 / 需重登」：
+                    # 号池、健康中心、体检读的是同一个字段，这里一次对齐，
+                    # 避免出现「已经处理 / 验活正常，号池还显示凭证问题」。
+                    self._repo.set_credential_state(account.id, CredentialState.USABLE)
         items = [
             {
                 "accountId": account.id,

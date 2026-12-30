@@ -393,12 +393,6 @@ export const settingsZh = {
     "全局任务中心抽屉：跟踪复检 / 续期 / 备份 / 跑活动的回执，失败可重试。",
   "settings.components.summary.stabilityDrawer":
     "号池稳定度抽屉：切换成功率、登录失效、续期失败、网关失败与隔离解除。",
-  "settings.components.summary.poolInsightPanel":
-    "号池洞察面板：可调度分分布、补号计划与凭据到期日历，点分档即筛卡片。",
-  "settings.components.summary.poolAuditDrawer":
-    "号池操作审计抽屉：批量改分组 / 改备注 / 合并的台账，可逐条回滚（后改过的不覆盖）。",
-  "settings.components.summary.poolPlaybookDrawer":
-    "批量策略抽屉：把筛选条件与白名单动作存成一条，支持预览匹配、手动执行与挂计划任务。",
   "settings.components.summary.mergeFieldsDialog":
     "逐字段合并对话框：同号多条记录时，备注与分组分别从哪条取。",
   "settings.autoActivityNotice":
@@ -817,12 +811,6 @@ export const settingsEn = {
     "Global task drawer: receipts for checks, refreshes, backups and activity runs, with retry on failure.",
   "settings.components.summary.stabilityDrawer":
     "Pool stability drawer: switch success rate, invalid logins, refresh failures, gateway failures and isolation release.",
-  "settings.components.summary.poolInsightPanel":
-    "Pool insight panel: dispatch bands, replenishment plan and credential expiry calendar; clicking a band filters the cards.",
-  "settings.components.summary.poolAuditDrawer":
-    "Pool write audit drawer: group / note / merge ledger with per-entry rollback that never overwrites later edits.",
-  "settings.components.summary.poolPlaybookDrawer":
-    "Playbook drawer: save a filter plus a whitelisted action, preview matches, run it by hand or on a schedule.",
   "settings.components.summary.mergeFieldsDialog":
     "Field-level merge dialog: choose which duplicate record supplies the note and which supplies the group.",
   "settings.autoActivityNotice":

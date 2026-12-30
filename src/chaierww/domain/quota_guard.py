@@ -149,16 +149,22 @@ def plan_quota(
         and item.account_id != current.account_id
     ]
     target = max(candidates, key=lambda item: item.credits or 0) if candidates else None
-    reason = (
-        f"当前号余额 {current.credits:g}，切到余额最高的 {target.display_name}"
-        f"（{target.credits:g}）"
-        if target is not None and current.credits is not None
-        else (
-            f"当前号余额查不到，切到余额最高的 {target.display_name}（{target.credits:g}）"
-            if target is not None
-            else "当前号不可用，但没有余额足够的替代号"
+    if target is None:
+        reason = "当前号不可用，但没有余额足够的替代号"
+    elif not current.available or current.credits is None:
+        reason = f"当前号余额查不到，切到余额最高的 {target.display_name}（{target.credits:g}）"
+    elif current.excluded:
+        # 余额还高但被人为移出网关：原因写清楚，否则「余额 4072 却要切到 3532」
+        # 读起来像算错了（实际是当前号根本不参与转发）。
+        reason = (
+            f"当前号已被移出网关（余额 {current.credits:g}），"
+            f"切到余额最高的 {target.display_name}（{target.credits:g}）"
         )
-    )
+    else:
+        reason = (
+            f"当前号余额 {current.credits:g} 已耗尽，"
+            f"切到余额最高的 {target.display_name}（{target.credits:g}）"
+        )
     return QuotaPlan(
         exhausted=exhausted,
         warnings=warnings,
@@ -202,6 +208,7 @@ class QuotaStore:
         low_threshold: float,
         actions: list[str],
         switched: bool,
+        detail: str = "",
     ) -> None:
         section = self._section()
         history = [item for item in (section.get("history") or []) if isinstance(item, dict)]
@@ -212,6 +219,9 @@ class QuotaStore:
                 "actions": actions,
                 "switched": switched,
                 "reason": plan.reason,
+                # 执行侧说明（客户端运行中 / 冷却中 / 切号结果）：只写 reason 的话，
+                # 界面会出现「要切到 X」却始终没切的死循环，看起来像功能坏了。
+                "detail": detail,
                 "exhausted": [item.account_id for item in plan.exhausted],
                 "warnings": [
                     {"accountId": item.account_id, "credits": item.credits}
@@ -245,6 +255,7 @@ class QuotaStore:
             "currentAccountId": plan.current.account_id if plan.current else None,
             "targetAccountId": plan.target.account_id if plan.target else None,
             "reason": plan.reason,
+            "detail": detail,
             "switched": switched,
         }
         if switched:
@@ -384,6 +395,7 @@ class QuotaService:
                     low_threshold=self._low,
                     actions=actions,
                     switched=switched,
+                    detail=detail,
                 )
             if actions:
                 logger.info("号池额度闭环：%s（%s）", "；".join(actions), detail)

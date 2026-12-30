@@ -77,14 +77,6 @@ from chaierww.domain.ops_summary import (
     database_bytes,
     log_errors,
 )
-from chaierww.domain.pool_audit import (
-    ACTION_GROUP,
-    ACTION_MERGE,
-    ACTION_NOTE,
-    snapshot,
-    undo_entry,
-)
-from chaierww.domain.pool_insight import STRATEGIES, STRATEGY_BALANCED
 from chaierww.domain.preferences import (
     clean_global_parts,
     clean_onboarding_steps,
@@ -532,27 +524,10 @@ class PoolCheckupRequest(BaseModel):
 
 
 class PoolGroupRequest(BaseModel):
-    """批量改分组：整批一条审计，回滚时按当时的 before/after 写回。"""
+    """批量改分组：一次写一批，省掉 N 次请求。"""
 
     accountIds: list[str] = Field(default_factory=list)
     group: str = Field(default="")
-
-
-class PlaybookRequest(BaseModel):
-    """保存一条批量策略；带 id = 覆盖同名条目。"""
-
-    id: str = Field(default="", max_length=24)
-    name: str = Field(default="", max_length=40)
-    filter: dict[str, Any] = Field(default_factory=dict)
-    action: str = Field(default="probe", max_length=16)
-    group: str = Field(default="", max_length=24)
-
-
-class PlaybookScheduleRequest(BaseModel):
-    """把策略挂到计划任务：enabled=false 只摘掉这一条策略。"""
-
-    enabled: bool = True
-    times: list[str] = Field(default_factory=list)
 
 
 # ---------- 基础 ----------
@@ -769,25 +744,6 @@ def pool_health(request: Request) -> dict[str, Any]:
 
 
 @router.get(
-    "/pool/insight",
-    summary="号池洞察：可调度分 / 额度耗尽预测 / 补号计划 / 到期日历",
-    tags=["号池"],
-)
-def pool_insight(
-    request: Request, strategy: str = STRATEGY_BALANCED, days: int = 30
-) -> dict[str, Any]:
-    """只读聚合。可调度分与网关选号共用 `GatewayRelay.state_map` 的四态判定。"""
-    if strategy not in STRATEGIES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"strategy 只支持 {'、'.join(STRATEGIES)}",
-        )
-    if days not in (7, 30, 90):
-        raise HTTPException(status_code=400, detail="days 只支持 7 / 30 / 90")
-    return request.app.state.pool_insight.insight(strategy, horizon_days=days)
-
-
-@router.get(
     "/pool/stability",
     summary="账号稳定度：切换成功率 / 登录失效 / 续期失败 / 网关失败",
     tags=["号池"],
@@ -848,15 +804,11 @@ def release_isolation(
 
 @router.post(
     "/pool/group",
-    summary="批量改分组（整批一条审计，支持一键回滚）",
+    summary="批量改分组",
     tags=["号池"],
 )
 def pool_group(request: Request, body: PoolGroupRequest) -> dict[str, Any]:
-    """一次写一批，只记一条审计。
-
-    前端原来逐个调 ``PATCH /accounts/{id}/group``，200 个号就是 200 次请求、
-    200 条审计，回滚时还得一条条点。整批写既快，回滚语义也清楚。
-    """
+    """一次写一批，省掉前端逐个 PATCH 的 N 次请求。"""
     service = _service(request)
     ids = list(dict.fromkeys(str(item) for item in body.accountIds if str(item)))
     if not ids:
@@ -868,142 +820,18 @@ def pool_group(request: Request, body: PoolGroupRequest) -> dict[str, Any]:
         targets = [existing[item] for item in ids if item in existing]
         if not targets:
             raise HTTPException(status_code=400, detail="这些账号都不在号池里")
-        before = [snapshot(item) for item in targets]
         updated: list[Account] = []
-        after: list[dict[str, Any]] = []
         for account in targets:
-            changed = service.set_group(account.id, body.group)
-            updated.append(changed)
-            after.append(snapshot(changed))
+            updated.append(service.set_group(account.id, body.group))
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
-    audit = request.app.state.pool_audit.record(
-        ACTION_GROUP,
-        account_ids=[item.id for item in targets],
-        before=before,
-        after=after,
-        note=f"批量改分组 → {body.group.strip() or '未分组'}",
-    )
     return {
         "updated": len(updated),
         "group": body.group.strip(),
-        "auditId": audit["id"],
         "accounts": _accounts_payload(request, updated),
     }
-
-
-@router.get(
-    "/pool/audit",
-    summary="号池操作审计（最近 N 条，可回滚项带 reversible）",
-    tags=["号池"],
-)
-def pool_audit_entries(request: Request, limit: int = 50) -> dict[str, Any]:
-    return {"items": request.app.state.pool_audit.entries(limit)}
-
-
-@router.post(
-    "/pool/audit/{audit_id}/undo",
-    summary="按审计条目回滚（改分组 / 改备注 / 合并找回）",
-    tags=["号池"],
-)
-def pool_audit_undo(request: Request, audit_id: str) -> dict[str, Any]:
-    audit = request.app.state.pool_audit
-    entry = audit.get(audit_id)
-    if entry is None:
-        raise HTTPException(status_code=404, detail="没有这条审计记录")
-    if not entry.get("reversible"):
-        raise HTTPException(status_code=400, detail="这条操作不支持回滚")
-    if entry.get("undoneAt"):
-        raise HTTPException(status_code=400, detail="这条操作已经回滚过了")
-    try:
-        result = undo_entry(request.app.state.repository, entry)
-    except Exception as exc:  # noqa: BLE001
-        raise _handle(exc) from exc
-    audit.mark_undone(audit_id)
-    return {"action": entry.get("action"), **result, "undoneAt": now_iso()}
-
-
-# ---------- 批量策略 ----------
-
-
-@router.get("/pool/playbooks", summary="批量策略列表", tags=["号池"])
-def list_playbooks(request: Request) -> dict[str, Any]:
-    return {"items": request.app.state.playbooks.list()}
-
-
-@router.post("/pool/playbooks", summary="新建 / 覆盖一条批量策略", tags=["号池"])
-def save_playbook(request: Request, body: PlaybookRequest) -> dict[str, Any]:
-    return request.app.state.playbooks.save(
-        name=body.name,
-        filter=body.filter,
-        action=body.action,
-        group=body.group,
-        playbook_id=body.id,
-    )
-
-
-@router.delete("/pool/playbooks/{playbook_id}", summary="删除一条批量策略", tags=["号池"])
-def delete_playbook(request: Request, playbook_id: str) -> dict[str, Any]:
-    if not request.app.state.playbooks.delete(playbook_id):
-        raise HTTPException(status_code=404, detail="策略不存在")
-    return {"deleted": playbook_id}
-
-
-@router.post(
-    "/pool/playbooks/{playbook_id}/preview",
-    summary="策略匹配预览（不执行）",
-    tags=["号池"],
-)
-def preview_playbook(request: Request, playbook_id: str) -> dict[str, Any]:
-    try:
-        return request.app.state.playbooks.preview(playbook_id)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-@router.post(
-    "/pool/playbooks/{playbook_id}/run",
-    summary="执行批量策略（白名单动作）",
-    tags=["号池"],
-)
-def run_playbook(request: Request, playbook_id: str) -> dict[str, Any]:
-    try:
-        return request.app.state.playbooks.run(playbook_id)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except Exception as exc:  # noqa: BLE001
-        raise _handle(exc) from exc
-
-
-@router.post(
-    "/pool/playbooks/{playbook_id}/schedule",
-    summary="把策略挂到计划任务（摘掉时只动这一条）",
-    tags=["号池"],
-)
-def schedule_playbook(
-    request: Request, playbook_id: str, body: PlaybookScheduleRequest
-) -> dict[str, Any]:
-    if request.app.state.playbooks.get(playbook_id) is None:
-        raise HTTPException(status_code=404, detail="策略不存在")
-    scheduler = request.app.state.scheduler
-    token = f"pb:{playbook_id}"
-    try:
-        spec = scheduler.get("pool_playbook")
-        tokens = [item for item in spec.activity_keys if item != token]
-        if body.enabled:
-            tokens.append(token)
-        scheduler.update(
-            "pool_playbook",
-            enabled=body.enabled,
-            times=body.times or list(spec.times),
-            activity_keys=tokens,
-        )
-        spec = scheduler.get("pool_playbook")
-    except SchedulerError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"playbookId": playbook_id, "scheduled": body.enabled, **spec.payload()}
 
 
 @router.get(
@@ -1282,12 +1110,14 @@ def oauth_status(request: Request, loginId: str) -> dict[str, Any]:
             # 落库有效期：没有它，自动续期永远不知道该不该动手。
             expires_at=expiry_text("oauth_token", credential),
         )
+        # 扫码登录拿到的凭据当场验活：否则号池会先挂一个「未验证」的凭证问题。
+        _verify_imported(request, [upserted.account.id])
         return {
             "done": True,
             "result": {
                 "created": upserted.created,
                 "restored": upserted.restored,
-                "account": _account_payload(upserted.account),
+                "account": _account_payload(_reload_account(request, upserted.account)),
             },
         }
     return result
@@ -1335,12 +1165,14 @@ def trae_oauth_status(request: Request, loginId: str) -> dict[str, Any]:
             # Trae 的过期时间从 JWT 的 `exp` 读；读不到留空（不猜）。
             expires_at=expiry_text("oauth_token", credential),
         )
+        # 扫码登录拿到的凭据当场验活：否则号池会先挂一个「未验证」的凭证问题。
+        _verify_imported(request, [upserted.account.id])
         return {
             "done": True,
             "result": {
                 "created": upserted.created,
                 "restored": upserted.restored,
-                "account": _account_payload(upserted.account),
+                "account": _account_payload(_reload_account(request, upserted.account)),
             },
         }
     return result
@@ -1400,6 +1232,7 @@ def import_account(request: Request, body: ImportRequest) -> dict[str, Any]:
         merged = _service(request).merge_alias_duplicates(
             scope, result.account.external_id, imported.aliases
         )
+        _verify_imported(request, [result.account.id])
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
 
@@ -1407,8 +1240,33 @@ def import_account(request: Request, body: ImportRequest) -> dict[str, Any]:
         "created": result.created,
         "restored": result.restored,
         "merged": len(merged),
-        "account": _account_payload(result.account),
+        "account": _account_payload(_reload_account(request, result.account)),
     }
+
+
+def _verify_imported(request: Request, account_ids: list[str]) -> None:
+    """导入 / 扫码登录成功后立刻只读验活，让状态落地。
+
+    号池、健康中心、凭据体检读的是同一份 ``credential_state``。导入后停在
+    「未验证」的话，用户刚重新扫码 / 从客户端导入，切回号池还会看到「凭证问题」。
+    验活失败不影响导入结果，交给下一轮巡检。
+    """
+    ids = [item for item in account_ids if item]
+    probes = getattr(request.app.state, "login_probes", None)
+    if probes is None or not ids:
+        return
+    try:
+        probes.probe(ids)
+    except Exception:  # noqa: BLE001 - 验活只是增益，失败不阻断导入
+        logger.warning("导入后验活失败，交给下一轮巡检", exc_info=True)
+
+
+def _reload_account(request: Request, account: Any) -> Any:
+    """重新读一次账号：导入后紧接着验活，返回给前端的必须是验活后的最新状态。"""
+    try:
+        return request.app.state.repository.get(account.id)
+    except Exception:  # noqa: BLE001 - 读不到就退回原对象，不影响导入结果
+        return account
 
 
 def _detail_expiry(detail: dict[str, str]) -> str | None:
@@ -2056,7 +1914,6 @@ def merge_accounts(request: Request, body: AccountMergeRequest) -> dict[str, Any
     """
     repository = request.app.state.repository
     try:
-        originals = [snapshot(repository.get(item)) for item in body.accountIds]
         keeper, merged = _service(request).merge_accounts(body.scope, body.accountIds)
         fused: dict[str, str] = {}
         members = set(body.accountIds)
@@ -2071,14 +1928,6 @@ def merge_accounts(request: Request, body: AccountMergeRequest) -> dict[str, Any
             fused[field] = source_id
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
-    request.app.state.pool_audit.record(
-        ACTION_MERGE,
-        account_ids=[keeper.id, *(item.id for item in merged)],
-        before=originals,
-        after=[snapshot(keeper)],
-        note=f"合并同号 {len(merged) + 1} 条 → {keeper.display_name}",
-        extra={"trashed": [item.id for item in merged], "fused": fused},
-    )
     return {
         "scope": keeper.scope,
         "keepId": keeper.id,
@@ -2863,34 +2712,18 @@ def _recycle_days_left(deleted_at: str | None, limit: int) -> int:
 @router.patch("/accounts/{account_id}/note", summary="修改账号备注", tags=["账号"])
 def update_note(request: Request, account_id: str, body: NoteRequest) -> dict[str, Any]:
     try:
-        before = snapshot(request.app.state.repository.get(account_id))
         account = _service(request).set_note(account_id, body.note)
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
-    request.app.state.pool_audit.record(
-        ACTION_NOTE,
-        account_ids=[account_id],
-        before=[before],
-        after=[snapshot(account)],
-        note="修改备注",
-    )
     return _account_payload(account)
 
 
 @router.patch("/accounts/{account_id}/group", summary="修改账号分组", tags=["账号"])
 def update_group(request: Request, account_id: str, body: GroupRequest) -> dict[str, Any]:
     try:
-        before = snapshot(request.app.state.repository.get(account_id))
         account = _service(request).set_group(account_id, body.group)
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
-    request.app.state.pool_audit.record(
-        ACTION_GROUP,
-        account_ids=[account_id],
-        before=[before],
-        after=[snapshot(account)],
-        note=f"改分组 → {body.group.strip() or '未分组'}",
-    )
     return _account_payload(account)
 
 

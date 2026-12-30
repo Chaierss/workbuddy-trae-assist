@@ -343,6 +343,9 @@ DONE_TODAY_MESSAGE = "今日已完成过，本轮不再重复调用接口"
 DEDUPE_EXEMPT_KEYS = frozenset({"workbuddy.travel"})
 
 CACHE_TTL_SECONDS = 120.0
+#: 401 复检结论的复用窗口（秒）：同一轮批量活动里同一个号会连撞几次 401，
+#: 没必要每次都真打一次只读探活。
+AUTH_VERIFY_TTL = 120.0
 ACCOUNT_GAP_SECONDS = 0.8
 #: 失败重试前的退避（秒）。上游 5xx / 网络抖动往往几秒内就恢复，但立刻重打只会再失败一次。
 RETRY_BACKOFF_SECONDS = 3.0
@@ -1405,15 +1408,25 @@ class ActivitiesService:
         *,
         ttl: float = CACHE_TTL_SECONDS,
         growth_runner: GrowthTaskRunner | None = None,
+        lifecycle: Any | None = None,
     ) -> None:
         self._repo = repository
         self._ttl = ttl
         self._growth_runner = growth_runner
+        #: 401 复检入口（`CredentialLifecycleService`）：有它才能区分「令牌真失效」
+        #: 与「上游瞬时拒绝」，没有时退回旧的「一次 401 直接标需重登」行为。
+        self._lifecycle = lifecycle
         self._cache: dict[str, tuple[float, AccountActivities]] = {}
+        #: 401 复检结论缓存（账号 → (时刻, 结论)），同一轮里复用。
+        self._auth_checked: dict[str, tuple[float, dict[str, Any]]] = {}
         self._lock = threading.Lock()
         self._run_lock = threading.Lock()
         # trust_env=False：两端都是国内直连端点，不该走本机环境代理。
         self._client = httpx.Client(timeout=TIMEOUT_SECONDS, trust_env=False)
+
+    def attach_lifecycle(self, lifecycle: Any) -> None:
+        """补挂 401 复检服务（生命周期服务在活动服务之后才构造）。"""
+        self._lifecycle = lifecycle
 
     # ----- 检测 -----
 
@@ -2383,15 +2396,57 @@ class ActivitiesService:
         if code == 10085:
             logger.info("活动请求被 WAF 拦截，不改凭据状态：%s", account.display_name)
             return
-        try:
-            self._repo.set_credential_state(account.id, CredentialState.RELOGIN_REQUIRED)
-        except AccountNotFound:
+        if self._lifecycle is not None:
+            # 先复检再定性：单次 401 可能只是上游瞬时拒绝或令牌刚被客户端轮换，
+            # 直接标「需重新登录」会让号池红一整晚，等下一轮巡检才自己恢复。
+            # 同一轮里同一个号可能连撞几次 401，复检结论按 2 分钟缓存复用，
+            # 避免一次批量活动把上游探成一片 401。
+            cached = self._auth_checked.get(account.id)
+            if cached is not None and time.monotonic() - cached[0] < AUTH_VERIFY_TTL:
+                outcome = cached[1]
+            else:
+                try:
+                    outcome = self._lifecycle.verify_after_auth_failure(account)
+                except Exception:  # noqa: BLE001 - 复检失败不改状态，由下一轮巡检处理
+                    logger.exception("401 后复检失败，暂不改凭据状态：%s", account.id)
+                    return
+                with self._lock:
+                    self._auth_checked[account.id] = (time.monotonic(), outcome)
+            state = str(outcome.get("state") or "")
+            if state in ("valid", "expiring", "refreshed"):
+                logger.info(
+                    "活动请求返回 %s，但复检 / 续期已确认可用，不改凭据状态：%s",
+                    status_code,
+                    account.display_name,
+                )
+                return
+            if state not in ("invalid", "blocked", "unreadable"):
+                logger.info(
+                    "活动请求返回 %s，复检未能判定，暂不改凭据状态：%s",
+                    status_code,
+                    account.display_name,
+                )
+                return
+            if state == "unreadable":
+                logger.warning(
+                    "活动请求返回 %s，凭据不可读取，需重新导入或登录：%s",
+                    status_code,
+                    account.display_name,
+                )
+                return
+            logger.info(
+                "活动请求返回 %s 且复检确认失效，凭据标记为需重新登录：%s",
+                status_code,
+                account.display_name,
+            )
             return
-        except Exception:  # noqa: BLE001 - 状态回写失败不该让本轮活动结论消失
-            logger.exception("回写凭据状态失败：%s", account.id)
-            return
-        logger.info(
-            "活动请求返回 %s，凭据标记为需重新登录：%s", status_code, account.display_name
+        # 没有挂复检服务时（单独装配本模块的场景）也**不**拿一次 401 判死：
+        # 活动接口的风控/频控会在完全可用的号上返回 401，一次误判就把号从号池摘掉。
+        # 这种情况只记日志，交给下一次验活 / 巡检去定性。
+        logger.warning(
+            "活动请求返回 %s，但未装配复检服务，暂不改凭据状态：%s",
+            status_code,
+            account.display_name,
         )
 
     def _record_runs(self, results: list[RunResult]) -> None:

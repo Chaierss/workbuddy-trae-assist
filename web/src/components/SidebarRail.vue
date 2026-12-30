@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { RouterLink, useRouter } from "vue-router";
+import { RouterLink } from "vue-router";
 import { ListChecks, Moon, Sun } from "lucide-vue-next";
 import { t } from "../lib/i18n";
 // 侧栏对桌面端与浏览器形态都显示品牌头（见模板）。
@@ -8,15 +8,12 @@ import { NAV_DESTINATIONS, SETTINGS_DESTINATION } from "../lib/nav";
 import {
   accountCount,
   activityActionable,
-  activityPulse,
   health,
   healthUnhandled,
   resolvedTheme,
   scopedPath,
   setTheme,
 } from "../stores/app";
-import { formatClock } from "../api";
-import { lastCheckup } from "../lib/poolPulse";
 import { updateBadge, updateState } from "../stores/update";
 import {
   failedCount as taskFailed,
@@ -26,7 +23,6 @@ import {
 
 const props = defineProps<{ collapsed: boolean }>();
 const emit = defineEmits<{ "update:collapsed": [value: boolean] }>();
-const router = useRouter();
 
 /**
  * 主侧栏只放高频业务（清单见 lib/nav.ts）。低频项统一收进左下角的
@@ -123,43 +119,6 @@ const updateBadgeTitle = computed(() => {
   }
   return t("update.badge.available", { version: s.version ?? "" });
 });
-
-/**
- * 侧栏「运行摘要」：今日活动进度 + 上次巡检结论。
- *
- * 桌面端没有托盘（2.10.1 起关窗即退出），这两行是「不切页面也能看一眼」的地方。
- * 数据都是只读摘要：活动进度来自概览速览，巡检结论只留计数与时间。
- */
-const activityLine = computed(() => {
-  const pulse = activityPulse.value;
-  if (!pulse) return "";
-  return t("shell.pulse.activity", {
-    done: pulse.activityDone,
-    total: pulse.activityTotal,
-    todo: pulse.activityActionable,
-  });
-});
-
-const checkupLine = computed(() => {
-  const summary = lastCheckup.value;
-  if (!summary) return "";
-  return t("shell.pulse.checkup", {
-    issues: summary.issues,
-    time: formatClock(summary.at),
-  });
-});
-
-/**
- * 摘要两行都可点：活动行去活动页，巡检行带 `?checkup=1` 去号池
- * 并自动跑一轮只读巡检。摘要只做「告诉我、带我过去」，不在侧栏里放按钮。
- */
-function openActivityPulse(): void {
-  void router.push(scopedPath("/activity"));
-}
-
-function openCheckup(): void {
-  void router.push({ path: scopedPath("/accounts"), query: { checkup: "1" } });
-}
 </script>
 
 <template>
@@ -250,31 +209,6 @@ function openCheckup(): void {
         </div>
       </template>
     </nav>
-
-    <!-- 运行摘要：今日活动进度 + 上次巡检结论；折叠时让位给图标。两行都可点，直接带到对应页面。 -->
-    <div
-      v-if="!collapsed && (activityLine || checkupLine)"
-      class="mx-2 mb-1 shrink-0 space-y-0.5 rounded-control border border-line-soft bg-surface px-2.5 py-1.5 text-micro leading-snug text-muted"
-    >
-      <button
-        v-if="activityLine"
-        type="button"
-        class="block w-full truncate rounded text-left transition-colors hover:text-ink"
-        :title="activityLine"
-        @click="openActivityPulse"
-      >
-        {{ activityLine }}
-      </button>
-      <button
-        v-if="checkupLine"
-        type="button"
-        class="block w-full truncate rounded text-left transition-colors hover:text-ink"
-        :title="checkupLine"
-        @click="openCheckup"
-      >
-        {{ checkupLine }}
-      </button>
-    </div>
 
     <!-- 左下角：设置（与主导航同构）+ 任务 / 搜索 / 主题，一行并排。折叠时都退成图标。 -->
     <div

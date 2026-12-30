@@ -429,8 +429,8 @@ class GatewayRelay:
     def state_map(self, accounts: list[Account]) -> dict[str, str]:
         """批量四态：一次读排除集与登录态，避免逐个号重复读盘。
 
-        号池页面（``pool_insight``）与网关选号共用这一份判定，卡片上的
-        「主力 / 冷却」和网关实际跳过谁才不会各说各话。
+        网关选号、号池供给与体检共用这一份判定，界面上的「能不能用」
+        和网关实际跳过谁才不会各说各话。
         """
         if not accounts:
             return {}

@@ -38,9 +38,7 @@ export type RiskKey =
   | "relogin";
 
 export type LoginFilter = "" | "valid" | "expiring" | "invalid" | "blocked";
-export type SortKey = "recent" | "name" | "credits" | "expiry" | "activity" | "score";
-/** 可调度分档筛选：空串 = 不限；其余只留这一档。 */
-export type BandFilter = "" | "primary" | "backup" | "watch" | "cooling";
+export type SortKey = "recent" | "name" | "credits" | "expiry" | "activity";
 
 /** 分组筛选里代表「未分组」的哨兵值（与界面下拉一致）。 */
 export const GROUP_NONE = "__none__";
@@ -67,10 +65,6 @@ export interface FilterContext {
   credits: Record<string, CreditsLite | undefined>;
   briefs: Record<string, BriefLite | undefined>;
   credentialIssueIds: Set<string>;
-  /** 可调度分（来自号池洞察）；没拉到时不排序也不筛，不拿 0 冒充。 */
-  scores?: Record<string, number | undefined>;
-  /** 可调度分档；同上，没拉到就当「不筛」。 */
-  bands?: Record<string, string | undefined>;
   /** 判定「6 小时内到期」用的当前时间；由调用方传入，纯函数不自己读时钟。 */
   now: number;
   locale: string;
@@ -86,8 +80,6 @@ export interface AccountFilterState {
   login: LoginFilter;
   risk: RiskKey;
   sortBy: SortKey;
-  /** 分档筛选：只留可调度分落在这一档的号。 */
-  band?: BandFilter;
 }
 
 export interface IndexedAccount {
@@ -95,9 +87,6 @@ export interface IndexedAccount {
   /** 预拼好的小写检索串：显示名 / 备注 / 分组 / 外部 id / 平台中英文。 */
   search: string;
   kinds: AbnormalKind[];
-  /** 可调度分与分档；洞察没拉到时时 -1 与空串。 */
-  score: number;
-  band: string;
 }
 
 export interface AccountIndex {
@@ -152,8 +141,6 @@ export function buildIndex(accounts: Account[], ctx: FilterContext): AccountInde
       account,
       search: searchText(account),
       kinds: abnormalKinds(account, credit?.expiringSoon === true),
-      score: ctx.scores?.[account.id] ?? -1,
-      band: ctx.bands?.[account.id] ?? "",
     };
     index.all.push(entry);
 
@@ -191,7 +178,9 @@ function matchesRisk(entry: IndexedAccount, risk: RiskKey, ctx: FilterContext): 
   const credit = ctx.credits[account.id];
   const brief = ctx.briefs[account.id];
   if (risk === "credential") return ctx.credentialIssueIds.has(account.id);
-  if (risk === "usable") return account.credentialState === "usable";
+  // 「可用」与号池页顶部健康卡同一口径：只有「需重新登录」才不算可用，
+  // 未验活（unverified）仍算可用 —— 巡检会自行确认。
+  if (risk === "usable") return account.credentialState !== "relogin_required";
   if (risk === "relogin") return account.credentialState === "relogin_required";
   if (risk === "expiring") return credit?.expiringSoon === true;
   if (risk === "low") {
@@ -258,11 +247,6 @@ function comparator(state: AccountFilterState, ctx: FilterContext) {
     const left = a.account;
     const right = b.account;
     if (state.sortBy === "name") return byName(left, right);
-    if (state.sortBy === "score") {
-      // 分数降序；没拉到洞察的号（-1）排最后，不混进前列冒充主力。
-      const diff = b.score - a.score;
-      return diff !== 0 ? diff : byName(left, right);
-    }
     if (state.sortBy === "activity") {
       const diff = todoOf(right) - todoOf(left);
       return diff !== 0 ? diff : byName(left, right);
@@ -284,7 +268,6 @@ export function filterAccounts(
   const keyword = state.keyword.trim().toLowerCase();
   const pool = candidates(index, state);
   const matched = pool.filter((entry) => {
-    if (state.band && entry.band !== state.band) return false;
     if (state.onlyAuto && !((ctx.briefs[entry.account.id]?.automated ?? 0) > 0)) return false;
     if (state.onlyAbnormal && !matchesAbnormal(entry, ctx)) return false;
     if (state.abnormalKind && !entry.kinds.includes(state.abnormalKind)) return false;

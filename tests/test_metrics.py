@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 
 from chaierww.domain import metrics as mod
 
@@ -70,9 +71,11 @@ def test_old_events_fall_outside_window(tmp_path):
 def test_corrupt_lines_are_skipped(tmp_path):
     store = mod.MetricsStore(tmp_path)
     store._dir.mkdir(parents=True, exist_ok=True)
+    # 用「昨天」而不是写死日期：写死的话测试会在某天之后自己过期。
+    recent = (datetime.now(UTC) - timedelta(days=1)).isoformat()
     store._file.write_text(
         "not json\n"
-        + json.dumps({"ts": "2026-10-01T00:00:00+08:00", "name": "app_open", "props": {}})
+        + json.dumps({"ts": recent, "name": "app_open", "props": {}})
         + "\n",
         encoding="utf-8",
     )

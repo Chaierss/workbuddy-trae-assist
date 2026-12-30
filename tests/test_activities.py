@@ -221,8 +221,19 @@ class _FakeRepo:
         return {account_id: set(keys) for account_id, keys in self.ok_keys.items()}
 
 
-def _wb_credential(token: str = "tok") -> dict[str, Any]:
-    return {
+class _StubLifecycle:
+    """401 复检桩：只记录被调用次数并返回预设结论。"""
+
+    def __init__(self, state: str) -> None:
+        self.state = state
+        self.calls = 0
+
+    def verify_after_auth_failure(self, account: Any) -> dict[str, str]:
+        self.calls += 1
+        return {"state": self.state, "detail": "stub"}
+
+
+def _wb_credential(token: str = "tok") -> dict[str, Any]:    return {
         "format": "oauth-token",
         "accessToken": token,
         "uid": "uid-1",
@@ -1205,17 +1216,42 @@ def test_run_retry_flag_off_keeps_single_attempt(monkeypatch):
     service.close()
 
 
-def test_401_marks_relogin_and_records_run(monkeypatch):
-    """活动遇 401 = 登录失效：必须回写账号状态，并落一条执行流水。"""
+def test_401_records_failed_run_without_condemning_account(monkeypatch):
+    """活动遇 401：本轮算失败并落执行流水，但单次 401 不直接改凭据状态。"""
     _sequence_calls(monkeypatch, [(401, {"code": 401, "msg": "unauthorized"}, "")])
     repo = _FakeRepo(_wb_credential())
     service = ActivitiesService(repo)
     body = service.run([_FakeAccount()], include_growth=False)
 
     assert body["results"][0]["status"] == RESULT_FAILED
-    assert repo.states["a1"] is CredentialState.RELOGIN_REQUIRED
+    assert repo.states == {}
     assert len(repo.runs) == 1
     assert repo.runs[0]["status"] == RESULT_FAILED
+    service.close()
+
+
+def test_401_with_valid_probe_keeps_credential(monkeypatch):
+    """401 先复检：复检有效就保持原状，不再一次 401 就把号标成需重登。"""
+    _sequence_calls(monkeypatch, [(401, {"code": 401, "msg": "unauthorized"}, "")])
+    repo = _FakeRepo(_wb_credential())
+    lifecycle = _StubLifecycle("valid")
+    service = ActivitiesService(repo, lifecycle=lifecycle)
+    body = service.run([_FakeAccount()], include_growth=False)
+
+    assert body["results"][0]["status"] == RESULT_FAILED
+    assert lifecycle.calls == 1
+    assert repo.states == {}
+    service.close()
+
+
+def test_401_without_lifecycle_does_not_condemn_account(monkeypatch):
+    """没装配复检服务时也不许一次 401 判死：宁可留给下一次验活定性。"""
+    _sequence_calls(monkeypatch, [(401, {"code": 401, "msg": "unauthorized"}, "")])
+    repo = _FakeRepo(_wb_credential())
+    service = ActivitiesService(repo)
+    service.run([_FakeAccount()], include_growth=False)
+
+    assert repo.states == {}
     service.close()
 
 

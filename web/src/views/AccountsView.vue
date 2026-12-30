@@ -35,9 +35,6 @@ import CredentialDiagnoseDialog from "../components/CredentialDiagnoseDialog.vue
 import CredentialHistoryDialog from "../components/CredentialHistoryDialog.vue";
 import AccountTimelineDialog from "../components/AccountTimelineDialog.vue";
 import StabilityDrawer from "../components/stability/StabilityDrawer.vue";
-import PoolInsightPanel from "../components/pool/PoolInsightPanel.vue";
-import PoolAuditDrawer from "../components/pool/PoolAuditDrawer.vue";
-import PoolPlaybookDrawer from "../components/pool/PoolPlaybookDrawer.vue";
 import MergeFieldsDialog from "../components/pool/MergeFieldsDialog.vue";
 import EmptyState from "../components/EmptyState.vue";
 import NoteDialog from "../components/NoteDialog.vue";
@@ -75,14 +72,7 @@ import {
   detection,
   loadCredits,
   loadDetection,
-  loadPoolInsight,
   loading,
-  poolInsight,
-  poolInsightById,
-  poolInsightDays,
-  poolInsightError,
-  poolInsightLoading,
-  poolInsightStrategy,
   poolRefreshedAt,
   poolRefreshing,
   refreshAll,
@@ -107,16 +97,14 @@ import {
   platformLabel,
   type AbnormalKind as AccountAbnormalKind,
   type AccountFilterState,
-  type BandFilter,
   type FilterContext,
 } from "../lib/accountFilter";
 import { pushToast, toastError, toastSuccess } from "../lib/toast";
 import { rememberCheckup } from "../lib/poolPulse";
-import { BAND_LABEL } from "../lib/poolBands";
 import { runTask } from "../stores/tasks";
 
 const keyword = ref("");
-const sortBy = ref<"recent" | "name" | "credits" | "expiry" | "activity" | "score">("recent");
+const sortBy = ref<"recent" | "name" | "credits" | "expiry" | "activity">("recent");
 const platformFilter = ref<"all" | "workbuddy" | "trae">("all");
 /** 分组筛选：空串 = 全部分组，GROUP_NONE = 未分组，其余是分组名本身。 */
 const groupFilter = ref("");
@@ -135,11 +123,6 @@ type RiskKey = "" | "credential" | "expiring" | "low" | "usable" | "today" | "re
 type FilterKey = RiskKey | "total";
 const riskFilter = ref<RiskKey>("");
 
-/**
- * 可调度分档筛选：与洞察面板同一个值，点面板上的档位就是设置它。
- * 分档来自后端洞察（与网关选号同源），前端不自己再算「能不能用」。
- */
-const bandFilter = ref<BandFilter>("");
 
 /** 只看还能自动做活动的账号：与 KPI 的「今日待做」可叠加，互不替代。 */
 const onlyAuto = ref(false);
@@ -180,7 +163,7 @@ const VIEW_KEY = "chaierww.pool-view";
 
 interface PoolViewPrefs {
   keyword: string;
-  sortBy: "recent" | "name" | "credits" | "expiry" | "activity" | "score";
+  sortBy: "recent" | "name" | "credits" | "expiry" | "activity";
   platform: "all" | "workbuddy" | "trae";
   risk: RiskKey;
   /** 只看还能自动做活动的账号。 */
@@ -191,8 +174,6 @@ interface PoolViewPrefs {
   abnormalKind: AbnormalKind | "";
   /** 分组筛选：空串 / GROUP_NONE / 分组名。 */
   group: string;
-  /** 可调度分档筛选：空串 = 不限。 */
-  band: string;
 }
 
 /** 读回上次的筛选/排序；坏数据直接忽略，不让它把页面卡住。 */
@@ -202,11 +183,8 @@ function readViewPrefs(): void {
     if (!raw) return;
     const data = JSON.parse(raw) as Partial<PoolViewPrefs>;
     if (typeof data.keyword === "string") keyword.value = data.keyword;
-    if (["recent", "name", "credits", "expiry", "activity", "score"].includes(data.sortBy ?? "")) {
+    if (["recent", "name", "credits", "expiry", "activity"].includes(data.sortBy ?? "")) {
       sortBy.value = data.sortBy as PoolViewPrefs["sortBy"];
-    }
-    if (["primary", "backup", "watch", "cooling"].includes(data.band ?? "")) {
-      bandFilter.value = data.band as BandFilter;
     }
     if (typeof data.onlyAuto === "boolean") onlyAuto.value = data.onlyAuto;
     if (typeof data.onlyAbnormal === "boolean") onlyAbnormal.value = data.onlyAbnormal;
@@ -256,7 +234,6 @@ watch(
     onlyAbnormal,
     abnormalKind,
     groupFilter,
-    bandFilter,
   ],
   () => {
     pageSize.value = PAGE_SIZE;
@@ -271,7 +248,6 @@ watch(
         onlyAbnormal: onlyAbnormal.value,
         abnormalKind: abnormalKind.value,
         group: groupFilter.value,
-        band: bandFilter.value,
       } satisfies PoolViewPrefs),
     );
   },
@@ -420,7 +396,7 @@ async function saveGroup(value: string): Promise<void> {
   if (!targets.length) return;
   groupDialog.busy = true;
   try {
-    // 整批一次写：后端只记一条审计，回滚时一次退回，不用逐个号点。
+    // 整批一次写：后端一次改完，省掉逐个号发请求。
     const result = await api.poolGroup(targets, value);
     groupDialog.open = false;
     toastSuccess(
@@ -429,7 +405,7 @@ async function saveGroup(value: string): Promise<void> {
         group: value || t("accounts.groupNone"),
       }),
     );
-    // refreshAll 已含洞察：卡片分档、顶部统计与侧栏角标同时更新，不留两套口径。
+    // 统一走 refreshAll：改完分组后卡片、顶部统计与侧栏角标一起更新，不留两套口径。
     await refreshAll();
   } catch (error) {
     toastError((error as Error).message);
@@ -769,7 +745,7 @@ async function confirmMerge(fields: Record<string, string>): Promise<void> {
       }),
     );
     mergeDialog.open = false;
-    // 合并会动账号表与回收站：卡片、统计、审计与洞察一起重读，不留旧分档。
+    // 合并会动账号表与回收站：卡片、统计与侧栏角标一起重读，不留旧数字。
     await refreshAll();
     void loadDuplicates();
     void loadRecycleBin();
@@ -1099,48 +1075,7 @@ function toggleAbnormal(kind: AbnormalKind): void {
   abnormalKind.value = abnormalKind.value === kind ? "" : kind;
 }
 
-/* ---------- 号池洞察：分档 / 分数（卡片徽标、按分排序、分档筛选共用） ---------- */
-
-/** 洞察结论按账号索引（store 里已有一份，这里只取分数与分档两个字段）。 */
-const poolScoreById = computed<Record<string, number>>(() => {
-  const map: Record<string, number> = {};
-  for (const row of poolInsight.value?.accounts ?? []) map[row.accountId] = row.score;
-  return map;
-});
-
-const poolBandById = computed<Record<string, string>>(() => {
-  const map: Record<string, string> = {};
-  for (const row of poolInsight.value?.accounts ?? []) map[row.accountId] = row.band;
-  return map;
-});
-
-/** 操作审计 / 批量策略两个抽屉：都只展示服务端存好的事实。 */
-const auditOpen = ref(false);
-const playbookOpen = ref(false);
-
-/** 改策略或窗口只重算排序，不写任何账号状态。 */
-function setInsightStrategy(strategy: typeof poolInsightStrategy.value): void {
-  if (poolInsightStrategy.value === strategy) return;
-  poolInsightStrategy.value = strategy;
-  void loadPoolInsight();
-}
-
-function setInsightDays(days: 7 | 30 | 90): void {
-  if (poolInsightDays.value === days) return;
-  poolInsightDays.value = days;
-  void loadPoolInsight();
-}
-
-function setBandFilter(band: BandFilter): void {
-  bandFilter.value = band;
-}
-
-/** 号池里出现过的分组名：策略抽屉的分组下拉直接复用，免得手打错字永不命中。 */
-const groupNames = computed(() =>
-  [...new Set(accounts.value.map((item) => item.groupName).filter(Boolean))].sort((a, b) =>
-    a.localeCompare(b, localeTag()),
-  ),
-);
+/* ---------- 筛选上下文 ---------- */
 
 /**
  * 筛选 / 排序走纯函数索引（`lib/accountFilter.ts`）：检索串、异常分型与平台 /
@@ -1151,8 +1086,6 @@ function filterContext(): FilterContext {
     credits: credits.value,
     briefs: activityBriefs.value,
     credentialIssueIds: credentialIssueIds.value,
-    scores: poolScoreById.value,
-    bands: poolBandById.value,
     now: Date.now(),
     locale: localeTag(),
   };
@@ -1170,7 +1103,6 @@ const filterState = computed<AccountFilterState>(() => ({
   login: loginFilter.value,
   risk: riskFilter.value,
   sortBy: sortBy.value,
-  band: bandFilter.value,
 }));
 
 const visible = computed(() =>
@@ -1368,7 +1300,11 @@ const TONE_TEXT: Record<HealthStat["tone"], string> = {
 };
 
 const health = computed<HealthStat[]>(() => {
-  const usable = accounts.value.filter((item) => item.credentialState === "usable").length;
+  // 「可用」= 不是「需重新登录」的号：未验活（unverified）不代表坏，巡检会自动确认，
+  // 这里按「能切、能跑」算，避免出现「总数 13、可用 12、问题 0」这种对不上的数字。
+  const usable = accounts.value.filter(
+    (item) => item.credentialState !== "relogin_required",
+  ).length;
   return [
     {
       key: "total",
@@ -1532,7 +1468,6 @@ function resetFilters(): void {
   onlyAbnormal.value = false;
   onlyAuto.value = false;
   abnormalKind.value = "";
-  bandFilter.value = "";
 }
 
 /** 客户端检测：已登录但不在号池的账号（按平台分别判定，避免同 uid 跨平台误判）。 */
@@ -1693,7 +1628,7 @@ function toggleDensity(): void {
 
 const sortOptions = computed<
   Array<{
-    value: "recent" | "credits" | "expiry" | "name" | "activity" | "score";
+    value: "recent" | "credits" | "expiry" | "name" | "activity";
     label: string;
   }>
 >(() => [
@@ -1702,7 +1637,6 @@ const sortOptions = computed<
   { value: "expiry", label: t("accounts.sort.expiry") },
   { value: "name", label: t("accounts.sort.name") },
   { value: "activity", label: t("accounts.sort.activity") },
-  { value: "score", label: t("accounts.sort.score") },
 ]);
 let refreshTimer: number | null = null;
 
@@ -2505,24 +2439,6 @@ const confirmText = computed(() => {
       </div>
     </SectionCard>
 
-    <!-- 号池洞察：可调度分布 / 补号计划 / 到期日历。判定与网关选号同源，
-         点某一档即按这一档筛卡片，面板数字与列表条数必须对得上。 -->
-    <PoolInsightPanel
-      class="mt-4"
-      :insight="poolInsight"
-      :strategy="poolInsightStrategy"
-      :days="poolInsightDays"
-      :loading="poolInsightLoading"
-      :error="poolInsightError"
-      :band="bandFilter"
-      @strategy="setInsightStrategy"
-      @days="setInsightDays"
-      @band="setBandFilter"
-      @refresh="loadPoolInsight"
-      @audit="auditOpen = true"
-      @playbook="playbookOpen = true"
-    />
-
     <!-- 批量操作条：选中后出现在工具栏上方，跟着内容走，不浮在视口底部挡卡片 -->
     <div
       v-if="selectedCount"
@@ -2850,19 +2766,6 @@ const confirmText = computed(() => {
       </button>
     </div>
 
-    <!-- 分档筛选：与洞察面板同一口径，这里只负责告诉用户「现在筛的是哪一档」 -->
-    <div v-if="bandFilter" class="mt-2 flex items-center gap-2 text-body-sm text-ink-soft">
-      <span>{{ t("accounts.health.filterActive") }}</span>
-      <button
-        type="button"
-        class="inline-flex items-center gap-1 rounded-full border border-brand/30 bg-brand-soft px-2.5 py-0.5 text-caption text-brand-dark"
-        @click="bandFilter = ''"
-      >
-        {{ t(BAND_LABEL[bandFilter]) }}
-        <X :size="11" :stroke-width="2.4" />
-      </button>
-    </div>
-
     <EmptyState
       v-if="!visible.length"
       class="mt-6 rounded-card border border-dashed border-line bg-surface"
@@ -2937,9 +2840,6 @@ const confirmText = computed(() => {
           :sync="syncRows[account.id] ?? null"
           :stability="stabilityRows[account.id] ?? null"
           :isolation="isolationRows[account.id] ?? null"
-          :band="poolInsightById[account.id]?.band ?? null"
-          :score="poolInsightById[account.id]?.score ?? null"
-          :band-reasons="(poolInsightById[account.id]?.reasons ?? []).map((item) => item.code)"
           :duplicate-count="duplicateCountById[account.id] ?? 0"
           :client-importable="!serverlessHost"
           :density="density"
@@ -3053,21 +2953,6 @@ const confirmText = computed(() => {
       @close="stabilityOpen = false"
       @days="setStabilityDays"
       @refresh="loadStability"
-    />
-
-    <!-- 操作审计：批量改分组 / 改备注 / 合并都能从这里一键退回 -->
-    <PoolAuditDrawer
-      :open="auditOpen"
-      @close="auditOpen = false"
-      @changed="refreshAll"
-    />
-
-    <!-- 批量策略：筛选 + 动作存一条，手动跑或挂计划任务 -->
-    <PoolPlaybookDrawer
-      :open="playbookOpen"
-      :groups="groupNames"
-      @close="playbookOpen = false"
-      @changed="refreshAll"
     />
 
     <!-- 逐字段合并同号：备注取 A、分组取 B 都行 -->
