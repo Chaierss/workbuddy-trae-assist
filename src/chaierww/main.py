@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import socket
 import threading
 import time
 from collections.abc import AsyncIterator
@@ -26,6 +27,7 @@ from chaierww.api.guard import (
     install_security_headers,
 )
 from chaierww.api.logs import build_logs_router
+from chaierww.api.remote import router as remote_router
 from chaierww.api.routes import router
 from chaierww.api.swagger import mount_swagger
 from chaierww.config import Settings, default_home, load_settings
@@ -65,6 +67,7 @@ from chaierww.domain.quota_guard import (
     QuotaSnapshot,
     QuotaStore,
 )
+from chaierww.domain.remote import RemoteStore, RemoteSyncService, RemoteSyncWorker
 from chaierww.domain.restore import apply_pending_restore
 from chaierww.domain.rotation import Candidate as RotationCandidate
 from chaierww.domain.rotation import (
@@ -120,6 +123,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     box = default_box()
     repository = AccountRepository(conn, box)
+    # 远程同步：两台机器只交换号池名册（谁拥有哪些号），不交换任何凭据。
+    # 仓储只在号池结构变化时喊一声，具体推什么由同步服务决定 —— 仓储不认识同步协议。
+    remote_store = RemoteStore(conn, box, repository.lock)
+    remote = RemoteSyncService(repository, remote_store, host_name=socket.gethostname())
+    remote_worker = RemoteSyncWorker(remote)
+    repository.set_change_listener(remote.on_local_change)
     sync_repository = SyncRepository(conn, repository.lock)
     # 合并重复条目时同步缓存要跟着走，所以同步仓储必须先于账号服务构造。
     accounts = AccountService(repository, sync=sync_repository)
@@ -773,12 +782,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         catalog_refresher.start()
         # 自动备份线程始终运行：开关关着时每轮只读一次偏好就返回。
         auto_backup.start()
+        # 远程同步线程始终运行：未配对时每轮只读一次通道就返回。
+        remote_worker.start()
         logger.info("chaierww 已启动，数据目录 %s", resolved.home)
         try:
             yield
         finally:
             startup_stop.set()
             startup_thread.join(timeout=2.0)
+            remote_worker.stop()
             auto_backup.stop()
             catalog_refresher.stop()
             quota_runner.stop()
@@ -809,6 +821,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.box = box
     app.state.accounts = accounts
     app.state.repository = repository
+    app.state.remote = remote
+    app.state.remote_store = remote_store
+    app.state.remote_worker = remote_worker
     app.state.backups = backups
     app.state.adapters = adapters
     app.state.compat = compat
@@ -863,6 +878,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(build_auth_router(resolved, token))
     app.include_router(diagnostics_router)
     app.include_router(router)
+    # 远程同步：本机界面接口走常规守卫，机器间接口（pair/ingest/pull）由路由自行鉴权。
+    app.include_router(remote_router)
     # 网关接口：/api/gateway/*（界面）与 /v1/*（OpenAI 兼容客户端）。
     # /v1/* 挂在主服务上是为了「未启用时给客户端一个可读的 503」，而不是 SPA 兜底页；
     # 启用后另有独立端口的网关应用（build_gateway_app）承接同样的路由。

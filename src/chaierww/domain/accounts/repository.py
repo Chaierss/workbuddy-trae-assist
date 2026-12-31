@@ -2,17 +2,26 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 import sqlite3
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
 
-from chaierww.domain.accounts.models import Account, CredentialState, UpsertResult
+from chaierww.domain.accounts.models import (
+    Account,
+    CredentialState,
+    SyncRole,
+    UpsertResult,
+)
 from chaierww.domain.scopes import require_implemented
 from chaierww.infra.db import now_iso, transaction
 from chaierww.infra.secrets import SecretBox
+
+logger = logging.getLogger("chaierww")
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -36,6 +45,14 @@ class AccountNotInTrash(RuntimeError):
 
     不复用 ``AccountNotFound``：那个语义是「这个 id 不存在」，映射 404；
     「存在但不该删」是状态冲突，应该映射 409。
+    """
+
+
+class HostedAccountError(RuntimeError):
+    """该账号归另一台机器，本机只有一张只读占位卡。
+
+    占位卡没有凭据，任何「顺手也给它跑一次」的动作都只会得到一句
+    「无可用凭据」。所以要在入口挡住，并说清该去哪台机器操作。
     """
 
 
@@ -66,6 +83,37 @@ class AccountRepository:
         self._conn = conn
         self._box = box
         self._lock = threading.RLock()
+        #: 账号数据变化的旁听者（远程同步推送器）。仓储不认识同步协议，
+        #: 只负责说「我改了哪类数据」；谁关心谁自己注册，避免反向依赖。
+        self._listener: Callable[[str, str], None] | None = None
+        self._muted = threading.local()
+
+    def set_change_listener(self, listener: Callable[[str, str], None] | None) -> None:
+        """注册数据变化旁听者：``listener(kind, account_id)``。
+
+        kind 只有 ``structure``：号池名册（增删改）变了，配了远端就推一份新名册过去。
+        **没有**凭据类通知 —— 这一版不交换令牌，通知了也无从推送。
+        """
+        self._listener = listener
+
+    @contextmanager
+    def muted(self) -> Iterator[None]:
+        """临时期内关闭旁听：应用远端推来的数据时，不该再原样推回去。"""
+        previous = getattr(self._muted, "on", False)
+        self._muted.on = True
+        try:
+            yield
+        finally:
+            self._muted.on = previous
+
+    def _notify(self, kind: str, account_id: str) -> None:
+        """通知变化；旁听者出错绝不能影响写入本身。"""
+        if self._listener is None or getattr(self._muted, "on", False):
+            return
+        try:
+            self._listener(kind, account_id)
+        except Exception:  # noqa: BLE001 - 排队失败不该让一次导入失败
+            logger.warning("远程同步排队失败（account=%s, kind=%s）", account_id, kind)
 
     @property
     def lock(self) -> threading.RLock:
@@ -106,6 +154,12 @@ class AccountRepository:
                 (scope, external_id),
             ).fetchone()
 
+            if row is not None and row["sync_role"] == SyncRole.HOSTED.value:
+                # 在托管号上重新登录 = 收回归属：本机从现在起持有凭据，对端那张卡
+                # 会在下一轮名册交换时变成「在你这儿」。这里不做任何阻止 ——
+                # 阻止只会让用户以为「号被锁了」，而真正的冲突要靠归属互斥来表达。
+                logger.info("收回托管归属：%s", row["display_name"])
+
             if row is None:
                 account_id = uuid.uuid4().hex
                 created = True
@@ -141,6 +195,10 @@ class AccountRepository:
                            source = ?,
                            credential_state = ?,
                            credential_generation = credential_generation + 1,
+                           sync_role = 'local',
+                           sync_origin = CASE
+                               WHEN sync_role = 'hosted' THEN '' ELSE sync_origin
+                           END,
                            updated_at = ?,
                            deleted_at = NULL
                      WHERE id = ?
@@ -173,6 +231,7 @@ class AccountRepository:
             )
 
         fresh = self.get(account_id)
+        self._notify("structure", account_id)
         return UpsertResult(created=created, restored=restored, account=fresh)
 
     @_serialized
@@ -184,6 +243,7 @@ class AccountRepository:
             )
             if cursor.rowcount == 0:
                 raise AccountNotFound(account_id)
+        self._notify("structure", account_id)
         return self.get(account_id)
 
     @_serialized
@@ -196,6 +256,7 @@ class AccountRepository:
             )
             if cursor.rowcount == 0:
                 raise AccountNotFound(account_id)
+        self._notify("structure", account_id)
         return self.get(account_id)
 
     @_serialized
@@ -270,6 +331,7 @@ class AccountRepository:
                 "credential_generation = credential_generation + 1 WHERE id = ?",
                 (now, account_id),
             )
+        self._notify("credential", account_id)
 
     @_serialized
     def probe_times(self, account_ids: list[str] | tuple[str, ...]) -> dict[str, str]:
@@ -596,9 +658,7 @@ class AccountRepository:
         凭据历史读取处会过滤这两个状态，避免混进续期时间线。
         """
         stamp = now_iso()
-        log_status = (
-            "login_invalid" if state in ("invalid", "blocked") else "login_valid"
-        )
+        log_status = "login_invalid" if state in ("invalid", "blocked") else "login_valid"
         with transaction(self._conn):
             cursor = self._conn.execute(
                 """
@@ -1060,6 +1120,7 @@ class AccountRepository:
             )
             if cursor.rowcount == 0:
                 raise AccountNotFound(f"{account_id}（不存在或已在回收站）")
+        self._notify("structure", account_id)
 
     @_serialized
     def restore(self, account_id: str) -> Account:
@@ -1108,6 +1169,204 @@ class AccountRepository:
                 raise AccountNotInTrash(f"{account_id}（已被恢复，不能永久删除）")
         return Account.from_row(row)
 
+    # ---------- 号池归属（2.19.0） ----------
+
+    @_serialized
+    def apply_hosted_roster(
+        self,
+        entries: list[dict[str, str]],
+        tombstones: list[dict[str, str]],
+        *,
+        origin: str,
+    ) -> dict[str, int]:
+        """应用对端名册：对端声明「这些号归它」。
+
+        只做三件事，全部围绕同一条约束 —— 本机不能用的号要看得见，但绝不能被本机动：
+
+        1. 本机没有的号 → 建一张**占位卡**（无凭据、只读），界面显示「在另一台机器上」；
+        2. 已是占位卡的号 → 跟进对端的昵称 / 备注 / 分组；
+        3. 本机有凭据的号 → **不改归属**，只记一个冲突标记（``sync_origin``），
+           让界面提示「这个号两端都有凭据，请在其中一边移交」。
+
+        名册里消失的旧占位卡直接删行（它们本来就没有任何凭据，删掉不丢数据）；
+        对端删掉的号走墓碑，同样只删占位卡。本机「移交」出去的卡不算占位卡 ——
+        它们在等对端重新登录，不能被一次名册交换顺手抹掉。
+        """
+        added = 0
+        updated = 0
+        conflicts = 0
+        removed = 0
+        now = now_iso()
+        seen: set[tuple[str, str]] = set()
+        with transaction(self._conn):
+            for entry in entries:
+                scope = str(entry.get("scope") or "").strip()
+                external_id = str(entry.get("externalId") or "").strip()
+                if not scope or not external_id:
+                    continue
+                seen.add((scope, external_id))
+                title = str(entry.get("displayName") or "").strip() or external_id
+                note = str(entry.get("note") or "")
+                group = str(entry.get("groupName") or "")
+                row = self._conn.execute(
+                    "SELECT id, sync_role FROM accounts WHERE scope = ? AND external_id = ?",
+                    (scope, external_id),
+                ).fetchone()
+                if row is None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO accounts (
+                            id, scope, external_id, display_name, note, group_name,
+                            avatar_path, source, credential_state, last_used_at,
+                            created_at, updated_at, deleted_at, sync_role, sync_origin,
+                            sync_seen_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'remote_roster', ?, NULL,
+                                  ?, ?, NULL, ?, ?, ?)
+                        """,
+                        (
+                            uuid.uuid4().hex,
+                            scope,
+                            external_id,
+                            title,
+                            note,
+                            group,
+                            CredentialState.UNKNOWN.value,
+                            now,
+                            now,
+                            SyncRole.HOSTED.value,
+                            origin,
+                            now,
+                        ),
+                    )
+                    added += 1
+                elif row["sync_role"] == SyncRole.HOSTED.value:
+                    self._conn.execute(
+                        """
+                        UPDATE accounts
+                           SET display_name = ?,
+                               note = ?,
+                               group_name = ?,
+                               source = 'remote_roster',
+                               sync_origin = ?,
+                               sync_seen_at = ?,
+                               deleted_at = NULL,
+                               updated_at = ?
+                         WHERE id = ?
+                        """,
+                        (title, note, group, origin, now, now, row["id"]),
+                    )
+                    updated += 1
+                else:
+                    # 本机也有这个号：只留冲突标记，不动归属、不动它的展示字段。
+                    self._conn.execute(
+                        "UPDATE accounts SET sync_origin = ?, sync_seen_at = ?, updated_at = ? "
+                        "WHERE id = ?",
+                        (origin, now, now, row["id"]),
+                    )
+                    conflicts += 1
+            removed += self._drop_hosted_not_in(seen)
+            for item in tombstones:
+                scope = str(item.get("scope") or "").strip()
+                external_id = str(item.get("externalId") or "").strip()
+                if not scope or not external_id:
+                    continue
+                cursor = self._conn.execute(
+                    "DELETE FROM accounts WHERE scope = ? AND external_id = ? AND sync_role = ?",
+                    (scope, external_id, SyncRole.HOSTED.value),
+                )
+                removed += max(0, cursor.rowcount)
+        return {"added": added, "updated": updated, "conflicts": conflicts, "removed": removed}
+
+    def _drop_hosted_not_in(self, seen: set[tuple[str, str]]) -> int:
+        """删掉名册里已经消失的占位卡（调用方已持有事务）。
+
+        只删 ``source='remote_roster'`` 的卡：本机「移交」出去、对端还没登录的号
+        也是 ``hosted``，但那是用户显式的动作，不能因为对端名册里暂时没有它就消失
+        —— 那张卡正是「移交给了一台还没登录的机器」的唯一提示。
+        """
+        rows = self._conn.execute(
+            "SELECT id, scope, external_id FROM accounts "
+            "WHERE sync_role = ? AND source = 'remote_roster'",
+            (SyncRole.HOSTED.value,),
+        ).fetchall()
+        dropped = 0
+        for row in rows:
+            if (row["scope"], row["external_id"]) in seen:
+                continue
+            self._conn.execute("DELETE FROM accounts WHERE id = ?", (row["id"],))
+            dropped += 1
+        return dropped
+
+    @_serialized
+    def handoff(self, account_id: str, *, origin: str) -> Account:
+        """把账号移交给另一台机器：本机删掉凭据，只留一张只读占位卡。
+
+        为什么是「删凭据」而不是「导出凭据」：上游 refreshToken 一次性轮转，
+        复制一份出去等于给同一个号造出两条血统，谁先刷新谁把对方顶死。
+        搬家只能靠「对端重新登录」，本机就地停用 —— 这也是唯一不会掉线的搬法。
+        """
+        row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        if row is None:
+            raise AccountNotFound(account_id)
+        if row["sync_role"] == SyncRole.HOSTED.value:
+            raise HostedAccountError(f"「{row['display_name']}」已经归另一台机器")
+        now = now_iso()
+        with transaction(self._conn):
+            self._conn.execute("DELETE FROM credentials WHERE account_id = ?", (account_id,))
+            self._conn.execute("DELETE FROM credential_probes WHERE account_id = ?", (account_id,))
+            self._conn.execute(
+                """
+                UPDATE accounts
+                   SET sync_role = ?,
+                       sync_origin = ?,
+                       sync_seen_at = ?,
+                       source = 'handoff',
+                       credential_state = ?,
+                       credential_generation = credential_generation + 1,
+                       updated_at = ?
+                 WHERE id = ?
+                """,
+                (
+                    SyncRole.HOSTED.value,
+                    origin,
+                    now,
+                    CredentialState.UNKNOWN.value,
+                    now,
+                    account_id,
+                ),
+            )
+        self._notify("structure", account_id)
+        return self.get(account_id)
+
+    @_serialized
+    def roster_summary(self) -> dict[str, object]:
+        """名册概况：托管卡数量、待登录数、冲突数、最近一次对端名册到达时间。
+
+        ``pending`` = 已经从本机移交出去、但对端名册里**还没出现**的号。它和普通托管卡
+        必须分开数：那是「你现在得去那台机器登录」的待办，不是一个已经生效的状态。
+        ``conflicts`` = 本机有凭据、而对端名册也声明拥有它的号。这是唯一需要人工
+        介入的状态：两端各有一份凭据，谁先刷新谁把对方顶掉。界面据此提示「移交给一边」。
+        """
+        row = self._conn.execute(
+            """
+            SELECT COALESCE(SUM(CASE WHEN sync_role = ? THEN 1 ELSE 0 END), 0) AS hosted,
+                   COALESCE(SUM(CASE WHEN sync_role = ? AND source = 'handoff'
+                                     THEN 1 ELSE 0 END), 0) AS pending,
+                   COALESCE(SUM(CASE WHEN sync_role != ? AND sync_origin != ''
+                                     THEN 1 ELSE 0 END), 0) AS conflicts,
+                   MAX(sync_seen_at) AS seen
+              FROM accounts
+             WHERE deleted_at IS NULL
+            """,
+            (SyncRole.HOSTED.value, SyncRole.HOSTED.value, SyncRole.HOSTED.value),
+        ).fetchone()
+        return {
+            "hosted": int(row["hosted"] or 0),
+            "pending": int(row["pending"] or 0),
+            "conflicts": int(row["conflicts"] or 0),
+            "lastSeenAt": row["seen"],
+        }
+
     # ---------- 读取 ----------
 
     @_serialized
@@ -1153,21 +1412,18 @@ class AccountRepository:
         include_deleted: bool = False,
         only_deleted: bool = False,
         query: str | None = None,
+        include_hosted: bool = False,
     ) -> list[Account]:
+        """按作用域读取。
+
+        ``include_hosted=False``（默认）只返回**本机可服务**的号：托管号没有凭据，
+        任何选号 / 执行 / 统计路径拿到它都只会得到一条无解的错误。
+        只有「把号池画出来」的那一处会显式传 ``True``（多一张只读卡）。
+        """
         require_implemented(scope)
-        sql = "SELECT * FROM accounts WHERE scope = ?"
-        params: list[object] = [scope]
-        if only_deleted:
-            sql += " AND deleted_at IS NOT NULL"
-        elif not include_deleted:
-            sql += " AND deleted_at IS NULL"
-        if query:
-            sql += " AND (display_name LIKE ? OR note LIKE ? OR group_name LIKE ?)"
-            like = f"%{query}%"
-            params.extend([like, like, like])
-        sql += " ORDER BY (last_used_at IS NULL), last_used_at DESC, created_at DESC"
-        rows = self._conn.execute(sql, params).fetchall()
-        return [Account.from_row(row) for row in rows]
+        return self._list(
+            "scope = ?", [scope], include_deleted, only_deleted, query, include_hosted
+        )
 
     @_serialized
     def list_all(
@@ -1177,10 +1433,11 @@ class AccountRepository:
         include_deleted: bool = False,
         only_deleted: bool = False,
         query: str | None = None,
+        include_hosted: bool = False,
     ) -> list[Account]:
         """跨作用域读取：合并号池用。
 
-        与 list_accounts 的区别只在「按多个 scope 取」；排序规则保持一致，
+        与 list_accounts 的区别只在「按多个 scope 取」；排序与过滤规则完全一致，
         平台归属由返回行各自的 scope 字段表达，这里不做任何合并改写。
         """
         if not scopes:
@@ -1188,30 +1445,50 @@ class AccountRepository:
         for scope in scopes:
             require_implemented(scope)
         placeholders = ",".join("?" for _ in scopes)
-        sql = f"SELECT * FROM accounts WHERE scope IN ({placeholders})"
-        params: list[object] = list(scopes)
+        return self._list(
+            f"scope IN ({placeholders})",
+            list(scopes),
+            include_deleted,
+            only_deleted,
+            query,
+            include_hosted,
+        )
+
+    def _list(
+        self,
+        where: str,
+        params: list[object],
+        include_deleted: bool,
+        only_deleted: bool,
+        query: str | None,
+        include_hosted: bool,
+    ) -> list[Account]:
+        sql = f"SELECT * FROM accounts WHERE {where}"
         if only_deleted:
             sql += " AND deleted_at IS NOT NULL"
         elif not include_deleted:
             sql += " AND deleted_at IS NULL"
+        if not include_hosted:
+            sql += " AND sync_role != 'hosted'"
         if query:
             sql += " AND (display_name LIKE ? OR note LIKE ? OR group_name LIKE ?)"
             like = f"%{query}%"
-            params.extend([like, like, like])
+            params = [*params, like, like, like]
         sql += " ORDER BY (last_used_at IS NULL), last_used_at DESC, created_at DESC"
         rows = self._conn.execute(sql, params).fetchall()
         return [Account.from_row(row) for row in rows]
 
     @_serialized
     def count_by_state(self, scope: str) -> dict[CredentialState, int]:
+        """按凭据状态计数。只数本机可服务的号：托管占位卡没有凭据，算进来只是噪声。"""
         rows = self._conn.execute(
             """
             SELECT credential_state, COUNT(*) AS n
               FROM accounts
-             WHERE scope = ? AND deleted_at IS NULL
+             WHERE scope = ? AND deleted_at IS NULL AND sync_role != ?
              GROUP BY credential_state
             """,
-            (scope,),
+            (scope, SyncRole.HOSTED.value),
         ).fetchall()
         counts = {state: 0 for state in CredentialState}
         for row in rows:

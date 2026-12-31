@@ -9,7 +9,7 @@ import pytest
 from chaierww.domain.accounts.repository import AccountRepository
 from chaierww.domain.activities import RESULT_FAILED, RESULT_OK, RESULT_SKIPPED
 from chaierww.domain.health_center import HealthCenterError, HealthCenterService
-from chaierww.infra.db import open_database
+from chaierww.infra.db import SCHEMA_VERSION, open_database
 from chaierww.infra.secrets import InMemoryBox
 
 
@@ -968,7 +968,7 @@ def test_v9_health_tables_are_idempotent(tmp_path):
     path = tmp_path / "v9.db"
     conn = open_database(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         tables = {
             row["name"]
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -986,7 +986,7 @@ def test_v9_health_tables_are_idempotent(tmp_path):
 
     reopened = open_database(path)
     try:
-        assert reopened.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert reopened.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     finally:
         reopened.close()
 
@@ -995,7 +995,7 @@ def test_v12_records_activity_reason_column(tmp_path):
     """v12 给活动流水加 reason：区分「今天已完成」与「这轮没做成」。"""
     conn = open_database(tmp_path / "v12.db")
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(activity_runs)")}
         assert "reason" in columns
     finally:

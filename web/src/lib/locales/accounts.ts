@@ -187,6 +187,20 @@ export const accountsZh = {
   "accounts.credential.noExpiry": "凭据无到期时间",
   "accounts.credential.auto": "可自动续期",
   "accounts.credential.refreshNow": "立即续期这个号的凭据",
+  "accounts.sync.hosted": "托管",
+  "accounts.sync.awaitingLogin": "待对方登录",
+  "accounts.sync.hint": "归另一台机器 · 名册 {time}",
+  "accounts.sync.pendingHint":
+    "已从本机移交出去，但另一台机器还没登录这个号 —— 去那边登录后，这里会变成「托管」",
+  "accounts.sync.readonly": "该号归另一台机器，本机只有只读记录；转发 / 签到 / 续期 / 删除都要在那台机器上做",
+  "accounts.sync.refreshBlocked": "该号归另一台机器，本机不续期（否则两端互相顶号）",
+  "accounts.sync.deleteBlocked": "该号归另一台机器，请在托管它的那台机器上删除",
+  "accounts.sync.handoff": "移交给另一台机器",
+  "accounts.sync.handoffTitle": "移交给另一台机器？",
+  "accounts.sync.handoffMessage":
+    "会立刻删掉「{name}」在本机的凭据，只剩一张只读卡。凭据不能复制（两端各刷一次就互相作废），所以移交后这个号只能去另一台机器重新登录 —— 建议先到那台机器打开登录页，再回来点确认。",
+  "accounts.sync.handoffConfirm": "删除本机凭据并移交",
+  "accounts.sync.handedOff": "已移交「{name}」：请到另一台机器登录它",
   "accounts.credential.diagnose": "诊断这个号",
   "accounts.credential.history": "查看巡检历史",
   "accounts.credential.resume": "恢复自动续期",
@@ -732,6 +746,23 @@ export const accountsEn = {
   "accounts.credential.noExpiry": "No expiry known",
   "accounts.credential.auto": "auto-renews",
   "accounts.credential.refreshNow": "Renew this account's credential now",
+  "accounts.sync.hosted": "Hosted",
+  "accounts.sync.awaitingLogin": "Waiting for sign-in",
+  "accounts.sync.hint": "Owned by the other machine · roster {time}",
+  "accounts.sync.pendingHint":
+    "Handed off from this host, but the other machine has not signed in yet — once it does, this becomes “Hosted”",
+  "accounts.sync.readonly":
+    "This account belongs to the other machine; here it is a read-only record — relay, check-in, renewal and deletion all happen there",
+  "accounts.sync.refreshBlocked":
+    "Owned by the other machine: this host never renews it (two renewals void each other)",
+  "accounts.sync.deleteBlocked":
+    "This account belongs to the other machine — delete it there",
+  "accounts.sync.handoff": "Hand off to the other machine",
+  "accounts.sync.handoffTitle": "Hand off to the other machine?",
+  "accounts.sync.handoffMessage":
+    "This deletes “{name}”'s credential on this host right away and leaves a read-only card. Credentials cannot be copied (two renewals void each other), so the account can only be used after signing in on the other machine — open its sign-in page there before confirming here.",
+  "accounts.sync.handoffConfirm": "Delete local credential and hand off",
+  "accounts.sync.handedOff": "“{name}” handed off — sign in to it on the other machine",
   "accounts.credential.diagnose": "Diagnose this account",
   "accounts.credential.history": "View check history",
   "accounts.credential.resume": "Resume auto-renewal",

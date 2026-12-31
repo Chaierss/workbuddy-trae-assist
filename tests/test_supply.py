@@ -33,7 +33,7 @@ from chaierww.domain.login_health import (
 )
 from chaierww.domain.pool_health import PoolHealthService, SupplyThresholds, credits_days
 from chaierww.domain.preferences import Preferences
-from chaierww.infra.db import open_database
+from chaierww.infra.db import SCHEMA_VERSION, open_database
 from chaierww.infra.secrets import InMemoryBox
 
 # ---------- A. 结构指纹 ----------
@@ -471,7 +471,7 @@ def test_v8_adds_login_and_catalog_columns(tmp_path):
         }
         assert "catalog_version" in run_columns
         # v8 的列仍然要加上；版本号随 1.9.0 的截止快照 / 隔离台账 / 流水原因一起前进。
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
         repo = AccountRepository(conn, InMemoryBox())
         repo.upsert(
