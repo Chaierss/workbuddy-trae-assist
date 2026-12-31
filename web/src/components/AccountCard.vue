@@ -12,7 +12,6 @@ import {
   Layers,
   Loader2,
   MoreHorizontal,
-  MonitorSmartphone,
   Pencil,
   QrCode,
   RefreshCw,
@@ -91,8 +90,6 @@ const emit = defineEmits<{
   stability: [account: Account];
   /** 点「同号 ×N」角标：把这组同号条目就地合并。 */
   mergeDuplicates: [account: Account];
-  /** 把这个号移交给另一台机器（本机删凭据、只留只读卡）。 */
-  handoff: [account: Account];
 }>();
 
 const PALETTE = [
@@ -137,12 +134,7 @@ const stateMap: Record<string, { textKey: MessageKey; tone: "warn" } | null> = {
 };
 
 /** 只有异常状态（需重新登录 / 未知）才显示徽标；正常/未切换过不显示。 */
-const stateInfo = computed(() =>
-  // 托管卡没有凭据，`unknown` 是「本机不持有」而不是「状态不明」，别挂一个黄色「未知」。
-  props.account.syncRole === "hosted"
-    ? null
-    : (stateMap[props.account.credentialState] ?? null),
-);
+const stateInfo = computed(() => stateMap[props.account.credentialState] ?? null);
 
 /**
  * 登录态徽标：只提示「不正常」的三种，正常（valid）不占位。
@@ -284,9 +276,6 @@ const creditTone = computed<"low" | "mid" | "normal">(() => {
 /** 卡片上的风险徽标：点击即按同一口径筛选号池。 */
 const risks = computed<Array<{ key: RiskKey; label: string; tone: string }>>(() => {
   const out: Array<{ key: RiskKey; label: string; tone: string }> = [];
-  // 托管卡在本机没有凭据：`credentialState` 是 `unknown` 而非「凭据异常」，
-  // 余额 / 到期这些本地读数对它也没有意义 —— 一个风险徽标都不该有。
-  if (props.account.syncRole === "hosted") return out;
   if (props.account.credentialState !== "usable") {
     out.push({
       key: "credential",
@@ -410,25 +399,6 @@ const showSecondary = computed(() => props.density !== "compact");
 const needsRelogin = computed(() => props.account.credentialState === "relogin_required");
 
 /**
- * 托管号（2.19.0）：这个号归另一台机器，本机只有一张只读卡（没有任何凭据）。
- *
- * 要分成两种：已经在对端名册里（`syncPending=false`，就是「在那儿用着」），
- * 和「刚从本机移交出去、对端还没登录」（`syncPending=true`）。后者是待办 ——
- * 只用「托管」一个词，用户会以为已经搬完了，其实那个号现在两边都不能用。
- */
-const hosted = computed(() => props.account.syncRole === "hosted");
-const hostedBadge = computed(() =>
-  props.account.syncPending ? t("accounts.sync.awaitingLogin") : t("accounts.sync.hosted"),
-);
-const hostedHint = computed(() => {
-  if (props.account.syncPending) return t("accounts.sync.pendingHint");
-  const seen = props.account.syncSeenAt;
-  return seen
-    ? t("accounts.sync.hint", { time: formatTime(seen) })
-    : t("accounts.sync.readonly");
-});
-
-/**
  * 凭据巡检明细：只在异常状态下展示，正常号不占高度。
  * 失败原文可能很长（上游英文），整行截断、完整内容放 tooltip。
  */
@@ -510,12 +480,11 @@ function toggleMenu(): void {
   window.addEventListener("resize", closeMenu);
 }
 
-function pickMenu(action: "diagnose" | "history" | "resume" | "remove" | "handoff"): void {
+function pickMenu(action: "diagnose" | "history" | "resume" | "remove"): void {
   closeMenu();
   if (action === "diagnose") emit("diagnose", props.account);
   else if (action === "history") emit("history", props.account);
   else if (action === "resume") emit("resumeCredential", props.account);
-  else if (action === "handoff") emit("handoff", props.account);
   else emit("remove", props.account);
 }
 
@@ -616,19 +585,6 @@ function formatCredits(value: number | null): string {
             :title="account.groupName"
           >
             {{ account.groupName }}
-          </span>
-          <!-- 托管徽标：这个号归另一台机器，本机只有只读卡（2.19.0） -->
-          <span
-            v-if="hosted"
-            class="shrink-0 rounded-full px-1.5 py-[1px] text-micro font-medium leading-none"
-            :class="
-              account.syncPending
-                ? 'bg-warn-soft text-warn'
-                : 'bg-brand-soft text-brand-dark'
-            "
-            :title="hostedHint"
-          >
-            {{ hostedBadge }}
           </span>
           <!-- 同号角标：平台换 uid 后同一个号会有多条记录，点一下就地合并 -->
           <button
@@ -936,12 +892,12 @@ function formatCredits(value: number | null): string {
         type="button"
         class="inline-flex flex-1 items-center justify-center gap-1 rounded-control px-2 py-[3px] text-caption transition-colors disabled:opacity-50"
         :class="
-          switchBlockedReason || hosted
+          switchBlockedReason
             ? 'cursor-not-allowed border border-line text-muted'
             : 'border border-brand/30 bg-brand-soft/50 text-brand-dark hover:bg-brand-soft hover:text-brand'
         "
-        :disabled="busy || Boolean(switchBlockedReason) || hosted"
-        :title="hosted ? t('accounts.sync.readonly') : (switchBlockedReason ?? t('accounts.switchTo'))"
+        :disabled="busy || Boolean(switchBlockedReason)"
+        :title="switchBlockedReason ?? t('accounts.switchTo')"
         @click="emit('switch', account)"
       >
         <Repeat2 :size="11" :stroke-width="2" /> {{ t("accounts.switch") }}
@@ -950,8 +906,8 @@ function formatCredits(value: number | null): string {
         v-if="account.credentialRefreshable"
         type="button"
         class="grid size-[22px] shrink-0 place-items-center rounded-badge text-muted transition-colors hover:bg-brand-soft hover:text-brand-dark disabled:opacity-50"
-        :disabled="busy || hosted"
-        :title="hosted ? t('accounts.sync.refreshBlocked') : t('accounts.credential.refreshNow')"
+        :disabled="busy"
+        :title="t('accounts.credential.refreshNow')"
         @click="emit('refreshCredential', account)"
       >
         <RefreshCw :size="12" :stroke-width="1.9" />
@@ -1007,29 +963,11 @@ function formatCredits(value: number | null): string {
           <ShieldCheck :size="12" :stroke-width="1.9" />
           {{ t("accounts.credential.resume") }}
         </button>
-        <!-- 移交给另一台机器：只在归本机的号上出现，放在删除之前（不可逆的在最后）。 -->
-        <button
-          v-if="!hosted"
-          type="button"
-          class="flex w-full items-center gap-2 rounded-control px-2 py-1.5 text-body-sm text-ink-soft transition-colors hover:bg-line-soft hover:text-ink"
-          role="menuitem"
-          @click="pickMenu('handoff')"
-        >
-          <MonitorSmartphone :size="12" :stroke-width="1.9" />
-          {{ t("accounts.sync.handoff") }}
-        </button>
         <div class="my-1 h-px bg-line-soft" aria-hidden="true" />
         <button
           type="button"
-          class="flex w-full items-center gap-2 rounded-control px-2 py-1.5 text-body-sm transition-colors disabled:cursor-not-allowed disabled:opacity-50"
-          :class="
-            hosted
-              ? 'text-muted'
-              : 'text-danger hover:bg-danger-soft'
-          "
+          class="flex w-full items-center gap-2 rounded-control px-2 py-1.5 text-body-sm text-danger transition-colors hover:bg-danger-soft"
           role="menuitem"
-          :disabled="hosted"
-          :title="hosted ? t('accounts.sync.deleteBlocked') : undefined"
           @click="pickMenu('remove')"
         >
           <Trash2 :size="12" :stroke-width="1.9" />

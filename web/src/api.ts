@@ -52,17 +52,6 @@ export interface Account {
   lastLoginProbeAt: string | null;
   /** 登录复检明细（探测失败原因 / 上游说明），没有为空串。 */
   loginProbeDetail: string;
-  /**
-   * 号池归属（2.19.0）：`hosted` = 这个号归另一台机器，本机只有一张只读卡
-   * （没有任何凭据，不可转发 / 签到 / 续期 / 删除）；`local` = 归本机。
-   */
-  syncRole: "local" | "hosted";
-  /** 已移交出去、但另一台机器还没登录这个号（界面上是「待对方登录」这一待办）。 */
-  syncPending: boolean;
-  /** 名册来源（对端指纹）；本机权威且对端也声明拥有它时非空（冲突提示）。 */
-  syncOrigin: string;
-  /** 最近一次在对端名册里看到它的时间（ISO）。 */
-  syncSeenAt: string | null;
   lastUsedAt: string | null;
   createdAt: string;
   updatedAt: string;
@@ -2201,54 +2190,6 @@ export interface LogQuery {
   file?: string;
 }
 
-/** 远程同步状态（2.19.0）。只读快照，不含任何密钥与令牌。 */
-export interface RemoteStatus {
-  /** 本机角色：authority（配对时收码的那台）/ follower（粘贴配对码的那台）/ 空串 = 未配对。 */
-  role: "authority" | "follower" | "";
-  host: string;
-  peer: {
-    baseUrl: string;
-    fingerprint: string;
-    state: string;
-    createdAt: string | null;
-    lastSeenAt: string | null;
-    lastPushAt: string | null;
-    lastPullAt: string | null;
-    seqOut: number;
-    seqIn: number;
-    pending: number;
-  } | null;
-  pairCode: { expiresAt: string } | null;
-  accounts: {
-    /** 归另一台机器、本机只有只读卡的号有多少张。 */
-    hosted: number;
-    /** 其中「已移交、但对方还没登录」的号：这是待办，不是已生效的状态。 */
-    pending: number;
-    /** 本机有凭据、对端名册也声明拥有它的号：需要人工移交到一边。 */
-    conflicts: number;
-    /** 最近一次收到对端名册的时间。 */
-    lastSeenAt: string | null;
-  };
-  log: RemoteLogItem[];
-  /** 建议填的本机地址（局域网 IP + 当前端口）。 */
-  suggestBaseUrl: string;
-}
-
-export interface RemoteLogItem {
-  at: string;
-  direction: "in" | "out";
-  kind: string;
-  result: string;
-  detail: string;
-}
-
-export interface RemoteActionResult {
-  code?: string;
-  baseUrl?: string;
-  result?: Record<string, unknown>;
-  status: RemoteStatus;
-}
-
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const requestId = newRequestId();
   let response: Response;
@@ -2300,44 +2241,6 @@ export const api = {
 
   /** 领取本机 API 会话 Cookie；守卫关闭时返回 guard=false。 */
   authSession: () => request<{ guard: boolean }>("/api/auth/session"),
-
-  /** 远程同步状态：角色、通道、待推送数、托管/冲突数与同步流水。 */
-  remoteStatus: () => request<RemoteStatus>("/api/remote/status"),
-
-  /** 收码方：生成一次性配对码（10 分钟有效，只能用一个）。 */
-  remotePairCode: (baseUrl: string) =>
-    request<RemoteActionResult>("/api/remote/pair-code", {
-      method: "POST",
-      body: JSON.stringify({ baseUrl }),
-    }),
-
-  /** 粘贴方：粘贴配对码连上对端，成功后立刻拿到首批名册。 */
-  remoteConnect: (pairCode: string, baseUrl: string) =>
-    request<RemoteActionResult>("/api/remote/connect", {
-      method: "POST",
-      body: JSON.stringify({ pairCode, baseUrl }),
-    }),
-
-  /** 解除配对：旧密钥立即失效。 */
-  remoteDisconnect: () =>
-    request<{ status: RemoteStatus }>("/api/remote/disconnect", { method: "POST" }),
-
-  /** 轮换密钥：作废旧通道并生成新配对码（需要对方重新配对）。 */
-  remoteRotate: (baseUrl: string) =>
-    request<RemoteActionResult>("/api/remote/rotate", {
-      method: "POST",
-      body: JSON.stringify({ baseUrl }),
-    }),
-
-  /** 立即同步一次，不等后台线程。 */
-  remotePush: () =>
-    request<{ outcome: Record<string, unknown>; status: RemoteStatus }>("/api/remote/push", {
-      method: "POST",
-    }),
-
-  /** 同步流水（只含账号标识与结论）。 */
-  remoteLog: (limit = 50) =>
-    request<{ items: RemoteLogItem[] }>(`/api/remote/log?limit=${limit}`),
 
   /** 运行健康度（版本、数据库、配置、备份、磁盘）。只含计数与状态，不含凭据。 */
   diagnosticsHealth: () => request<Record<string, unknown>>("/api/diagnostics/health"),
@@ -2880,13 +2783,6 @@ export const api = {
 
   deleteAccount: (accountId: string) =>
     request<{ ok: boolean }>(`/api/accounts/${accountId}`, { method: "DELETE" }),
-
-  /**
-   * 把账号移交给另一台机器：本机删掉凭据，只留一张只读卡。
-   * 不做凭据导出 —— refreshToken 一次性轮转，复制出去会立刻造出两条血统。
-   */
-  handoffAccount: (accountId: string) =>
-    request<Account>(`/api/accounts/${accountId}/handoff`, { method: "POST" }),
 
   /** `slot` 不传 = 该平台默认位；只读 / 未适配的位会被后端拒绝。 */
   switchAccount: (

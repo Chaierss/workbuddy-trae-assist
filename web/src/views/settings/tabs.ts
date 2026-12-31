@@ -4,7 +4,6 @@ import {
   CalendarClock,
   Database,
   FileCog,
-  MonitorSmartphone,
   Palette,
   Repeat2,
 } from "lucide-vue-next";
@@ -16,7 +15,6 @@ import AutomationTab from "./AutomationTab.vue";
 import DataTab from "./DataTab.vue";
 import ClientEnvTab from "./ClientEnvTab.vue";
 import DocsTab from "./DocsTab.vue";
-import RemoteHostTab from "./RemoteHostTab.vue";
 
 /**
  * 设置 tab 的唯一登记处。加一个 tab 只改这里。
@@ -85,14 +83,6 @@ export const SETTINGS_TABS: SettingsTab[] = [
     hintKey: "settings.clientEnv.hint",
     icon: FileCog,
     component: ClientEnvTab,
-  },
-  {
-    // 2.19.0 新增：Windows 权威 + Linux 跟随。只加一块，不动任何既有按钮的位次。
-    key: "remote",
-    labelKey: "settings.remote.label",
-    hintKey: "settings.remote.hint",
-    icon: MonitorSmartphone,
-    component: RemoteHostTab,
   },
   {
     key: "docs",

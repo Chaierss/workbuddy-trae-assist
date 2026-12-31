@@ -6,7 +6,7 @@ from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 12
 #: 迁移前备份保留份数（按文件名时间排序滚动）。
 KEEP_PRE_MIGRATE = 5
 
@@ -443,88 +443,6 @@ def _migrate_v12(conn: sqlite3.Connection) -> None:
         conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA_V12 + "\nCOMMIT;")
 
 
-#: v13：两台机器的号池归属（2.19.0）。
-#:
-#: 上游的 refreshToken 是一次性轮转的，两端各刷一次就互相作废（``invalid_grant``）。
-#: 所以这一版**不共享令牌**，而是把号分开：一个号只归一台机器，另一端只有一张
-#: 只读占位卡。机器之间只交换「名册」（谁拥有哪些号），不交换任何凭据。
-#:
-#: - ``accounts.sync_role``：``local``（归本机）/ ``hosted``（归对端，本机无凭据）；
-#: - ``accounts.sync_origin``：名册来自哪台主机（对方指纹）；本机权威的号上非空
-#:   = 对端名册也声明了它（冲突提示，不自动改写归属）；
-#: - ``accounts.sync_seen_at``：最近一次在对端名册里看到它的时刻；
-#: - ``remote_peers``：配对结果与单调序号（一条通道一行）；
-#: - ``remote_outbox``：待推送队列（落盘，重启后续传，按 ``seq`` 幂等）；
-#: - ``remote_log``：同步流水，只存账号标识与结果，不存任何令牌；
-#: - ``remote_pair_codes``：一次性配对码（只存哈希）。
-_SCHEMA_V13 = """
-CREATE TABLE IF NOT EXISTS remote_peers (
-    id           TEXT PRIMARY KEY,
-    role         TEXT NOT NULL,
-    base_url     TEXT NOT NULL DEFAULT '',
-    fingerprint  TEXT NOT NULL DEFAULT '',
-    key_sealed   BLOB NOT NULL,
-    state        TEXT NOT NULL DEFAULT 'active',
-    created_at   TEXT NOT NULL,
-    last_seen_at TEXT,
-    last_push_at TEXT,
-    last_pull_at TEXT,
-    seq_out      INTEGER NOT NULL DEFAULT 0,
-    seq_in       INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS remote_outbox (
-    seq             INTEGER PRIMARY KEY AUTOINCREMENT,
-    peer_id         TEXT NOT NULL,
-    kind            TEXT NOT NULL,
-    dedupe_key      TEXT NOT NULL DEFAULT '',
-    sealed          BLOB NOT NULL,
-    created_at      TEXT NOT NULL,
-    sent_at         TEXT,
-    attempts        INTEGER NOT NULL DEFAULT 0,
-    next_attempt_at TEXT,
-    last_error      TEXT NOT NULL DEFAULT ''
-);
-
-CREATE INDEX IF NOT EXISTS idx_remote_outbox_pending
-    ON remote_outbox (peer_id, sent_at, next_attempt_at);
-
-CREATE TABLE IF NOT EXISTS remote_log (
-    seq       INTEGER PRIMARY KEY AUTOINCREMENT,
-    at        TEXT NOT NULL,
-    direction TEXT NOT NULL,
-    kind      TEXT NOT NULL,
-    result    TEXT NOT NULL,
-    detail    TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS remote_pair_codes (
-    token_hash TEXT PRIMARY KEY,
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    used_at    TEXT
-);
-"""
-
-
-def _migrate_v13(conn: sqlite3.Connection) -> None:
-    conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA_V13 + "\nCOMMIT;")
-    # 列级变更逐列判断：迁移中途被打断时重跑不会卡在「列已存在」。
-    columns = {row["name"] for row in conn.execute("PRAGMA table_info(accounts)")}
-    additions = (
-        ("sync_role", "TEXT NOT NULL DEFAULT 'local'"),
-        ("sync_origin", "TEXT NOT NULL DEFAULT ''"),
-        ("sync_seen_at", "TEXT"),
-    )
-    with transaction(conn):
-        for name, decl in additions:
-            if name not in columns:
-                conn.execute(f"ALTER TABLE accounts ADD COLUMN {name} {decl}")
-        # 开发期用过的中间值 ``follower`` 统一改成 ``hosted``：语义从「跟随令牌」
-        # 变成「归对端」，值也一起改，免得两种含义混在同一个字段里。
-        conn.execute("UPDATE accounts SET sync_role = 'hosted' WHERE sync_role = 'follower'")
-
-
 def migrate(conn: sqlite3.Connection) -> int:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version >= SCHEMA_VERSION:
@@ -554,8 +472,6 @@ def migrate(conn: sqlite3.Connection) -> int:
         _migrate_v11(conn)
     if version < 12:
         _migrate_v12(conn)
-    if version < 13:
-        _migrate_v13(conn)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     return SCHEMA_VERSION
 

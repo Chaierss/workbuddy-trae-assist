@@ -172,6 +172,20 @@ else
   done
   [ "$UP" = 1 ] || die "服务没起来，先看日志：journalctl -u chaierww -n 50 或 $DATA_DIR/logs/console.log；回滚用 $0 --rollback"
   ok "服务已响应"
+
+  # 只确认「有东西在响应」不够：旧进程没被杀掉时，新进程会因端口占用直接退出，
+  # 健康检查打到的还是旧进程 —— 脚本一片绿，界面却还是旧版本。这里直接比对版本。
+  WANT="$(run_as 'git describe --tags --always' | sed 's/^v//')"
+  GOT="$(curl -s "http://127.0.0.1:$PORT/api/health" 2>/dev/null | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')"
+  if [ -n "$WANT" ] && [ -n "$GOT" ] && [ "$WANT" != "$GOT" ]; then
+    OWNER="$(ss -lntp 2>/dev/null | awk -v p=":$PORT" 'index($4, p) {print; exit}')"
+    die "跑起来的仍是旧进程：接口报 $GOT，代码是 $WANT。
+多半是旧进程没被杀掉（启动命令与 pgrep 匹配不上），新进程绑端口失败后退出。
+先看清谁占着端口：ss -lntp | grep $PORT → kill 那个 PID 后再启动；
+容器部署要重建镜像（宿主机 git 更新不影响容器内进程）。
+端口占用：$OWNER"
+  fi
+  ok "接口版本 $GOT 与代码 $WANT 一致"
 fi
 
 if [ "$MODE" = update ]; then

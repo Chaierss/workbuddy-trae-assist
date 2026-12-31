@@ -75,28 +75,17 @@ class AccountService:
         if getattr(target, "on_merge", None) is not None:
             self._associates.append(target)
 
-    def list_active(
-        self, scope: str, query: str | None = None, *, include_hosted: bool = False
-    ) -> list[Account]:
-        return self._repo.list_accounts(
-            scope, include_deleted=False, query=query, include_hosted=include_hosted
-        )
+    def list_active(self, scope: str, query: str | None = None) -> list[Account]:
+        return self._repo.list_accounts(scope, include_deleted=False, query=query)
 
     def list_merged(
-        self,
-        scopes: list[str] | tuple[str, ...],
-        query: str | None = None,
-        *,
-        include_hosted: bool = False,
+        self, scopes: list[str] | tuple[str, ...], query: str | None = None
     ) -> list[Account]:
         """合并号池：把多个已实现作用域的账号合成一张表。
 
         平台不在这里合并改写，只按多 scope 取；行各自的 scope 就是平台标签。
-        默认只返回**本机可服务**的号；只有画号池的接口会显式要 ``include_hosted``。
         """
-        return self._repo.list_all(
-            scopes, include_deleted=False, query=query, include_hosted=include_hosted
-        )
+        return self._repo.list_all(scopes, include_deleted=False, query=query)
 
     def list_recycle_bin(self, scope: str | None = None) -> list[Account]:
         """回收站：只取已软删除的账号。

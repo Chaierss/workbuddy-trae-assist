@@ -6,10 +6,7 @@
   请求里，本机浏览器直接打开 `127.0.0.1` 会 403，不能顺手套用网页版；
 - 独立用 `python -m chaierww.main` 启动时没有桌面密钥，网页版照常可用；
 - **不**拦截同一用户下的本机进程 —— 能读 `~/.chaierww/api-token` 的进程
-  本来就能读整个数据目录，鉴权在这里只负责把「不需要授权的网页」挡在外面；
-- 机器间同步接口（`/api/remote/pair|ingest|pull`）例外：它们要跨机访问，改由
-  配对码与请求签名鉴权（见 `REMOTE_MACHINE_PATHS`），本守卫直接放行。
-  这三条只交换号池名册，不传输任何登录凭据。
+  本来就能读整个数据目录，鉴权在这里只负责把「不需要授权的网页」挡在外面。
 
 桌面端不托管网页：界面由 Electron 以 `app://chaierww` 提供，`/api/*` 由主进程
 反代并注入桌面密钥 Header。所以那个 Header 本身就是桌面端的会话凭证，不再
@@ -43,16 +40,6 @@ CLIENT_VALUE = "web"
 DESKTOP_HEADER = "X-Chaierww-Desktop"
 #: 公开路径：健康检查与「领取会话」本身不能要求已持有会话。
 EXEMPT_PATHS = {"/api/health", "/api/auth/session"}
-#: 机器间同步接口（2.19.0）：两台机器互相推送 / 拉取号池名册（不含任何凭据）。
-#:
-#: 这三条要能从局域网访问，所以不能套「仅本机」守卫；但它们**不是**无鉴权接口：
-#: - ``/api/remote/pair``：必须带一次性配对码（10 分钟过期、只存哈希、限速）；
-#: - ``/api/remote/ingest`` / ``pull``：必须带 HMAC 签名（含时间窗）与单调 ``seq``。
-#:
-#: 放行的是「谁可以访问这条路」，不是「谁可以读数据」——未配对时这几条一律 4xx。
-REMOTE_MACHINE_PATHS = frozenset(
-    {"/api/remote/pair", "/api/remote/ingest", "/api/remote/pull"}
-)
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
@@ -125,11 +112,6 @@ def install_api_guard(app: FastAPI, settings: Settings) -> str | None:
 
     @app.middleware("http")
     async def api_guard(request: Request, call_next):  # type: ignore[no-untyped-def]
-        # 机器间同步接口自带鉴权（配对码 / HMAC 签名），并且必须允许跨机访问：
-        # 交给它自己拒，别在这里用「仅本机」把它挡成 403。
-        if request.url.path in REMOTE_MACHINE_PATHS:
-            return await call_next(request)
-
         host = _host_only(request.headers.get("host"))
         if host not in LOOPBACK_HOSTS:
             return _deny(403, "仅允许本机访问")

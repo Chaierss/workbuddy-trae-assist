@@ -18,11 +18,7 @@ from chaierww import __version__
 from chaierww.adapters.base import AdapterError, NotInstalled, NotLoggedIn, StateUnreadable
 from chaierww.domain import webview_state
 from chaierww.domain.accounts.models import Account, CredentialState
-from chaierww.domain.accounts.repository import (
-    AccountNotFound,
-    AccountNotInTrash,
-    HostedAccountError,
-)
+from chaierww.domain.accounts.repository import AccountNotFound, AccountNotInTrash
 from chaierww.domain.accounts.service import AccountBusyError, AccountInUseError, AccountService
 from chaierww.domain.activities import (
     ACTIVITY_KEYS,
@@ -189,13 +185,6 @@ def _account_payload(
         "loginState": login.get("state") or "unknown",
         "lastLoginProbeAt": login.get("at") or None,
         "loginProbeDetail": login.get("detail") or "",
-        # 号池归属（2.19.0）：`hosted` = 这个号归另一台机器，本机只有一张只读卡
-        # （没有凭据）。界面据此显示「托管」小标签并灰显所有动作入口。
-        "syncRole": account.sync_role,
-        # 已移交、但对端名册里还没出现 → 界面上是「待对方登录」而不是「已在对方机器上」。
-        "syncPending": account.is_hosted and account.source == "handoff",
-        "syncOrigin": account.sync_origin,
-        "syncSeenAt": account.sync_seen_at,
         "lastUsedAt": account.last_used_at,
         "createdAt": account.created_at,
         "updatedAt": account.updated_at,
@@ -316,9 +305,6 @@ def _handle(exc: Exception) -> HTTPException:
     if isinstance(exc, (AccountBusyError, AccountInUseError, ActivityBusyError)):
         return HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, AccountNotInTrash):
-        return HTTPException(status_code=409, detail=str(exc))
-    if isinstance(exc, HostedAccountError):
-        # 托管号只有一张只读卡：本机的任何动作都无从下手，得去归属的那台机器。
         return HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, (NotInstalled, NotLoggedIn, StateUnreadable)):
         return HTTPException(status_code=409, detail=str(exc))
@@ -1208,8 +1194,7 @@ def trae_oauth_cancel(request: Request, loginId: str) -> dict[str, Any]:
 @router.get("/accounts", summary="列出账号（不含回收站）", tags=["账号"])
 def list_accounts(request: Request, scope: str, q: str | None = None) -> dict[str, Any]:
     try:
-        # 号池要看得见托管号：它归另一台机器，本机只有一张只读卡（没有凭据）。
-        accounts = _service(request).list_active(scope, query=q, include_hosted=True)
+        accounts = _service(request).list_active(scope, query=q)
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
     return {"accounts": _accounts_payload(request, accounts)}
@@ -1219,7 +1204,7 @@ def list_accounts(request: Request, scope: str, q: str | None = None) -> dict[st
 def list_merged(request: Request, q: str | None = None) -> dict[str, Any]:
     try:
         implemented = [scope.key for scope in all_scopes() if scope.implemented]
-        accounts = _service(request).list_merged(implemented, query=q, include_hosted=True)
+        accounts = _service(request).list_merged(implemented, query=q)
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
     return {"accounts": _accounts_payload(request, accounts)}
@@ -2744,59 +2729,11 @@ def update_group(request: Request, account_id: str, body: GroupRequest) -> dict[
 
 @router.delete("/accounts/{account_id}", summary="把账号移入回收站（软删除）", tags=["账号"])
 def delete_account(request: Request, account_id: str) -> dict[str, Any]:
-    _reject_hosted(request, account_id)
     try:
         _service(request).delete(account_id)
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
     return {"ok": True}
-
-
-@router.post(
-    "/accounts/{account_id}/handoff",
-    summary="把账号移交给另一台机器（本机只留只读卡）",
-    tags=["账号"],
-)
-def handoff_account(request: Request, account_id: str) -> dict[str, Any]:
-    """移交：删掉本机凭据 + 置为托管，等对方重新登录那个号。
-
-    不做「导出凭据给对方导入」：上游 refreshToken 一次性轮转，复制出去会立刻
-    造出两条血统，谁先刷新谁把对方顶成 ``invalid_grant``。搬家只能重新登录。
-    """
-    remote = getattr(request.app.state, "remote", None)
-    peer = remote.peer() if remote is not None else None
-    if peer is None:
-        raise HTTPException(
-            status_code=409,
-            detail="还没有配对另一台机器：请先在设置 → 远程主机里完成配对再移交",
-        )
-    try:
-        account = request.app.state.repository.handoff(
-            account_id, origin=str(peer.get("fingerprint") or "")
-        )
-    except Exception as exc:  # noqa: BLE001
-        raise _handle(exc) from exc
-    return _account_payload(account)
-
-
-def _reject_hosted(request: Request, account_id: str) -> None:
-    """托管号在本机没有任何动作可做：统一在这里挡住并指向归属的那台机器。
-
-    不靠「凭据读不到」自然报错 —— 那样用户看到的是一句「无可用凭据」，
-    而不是「这个号在另一台机器上」。
-    """
-    try:
-        account = request.app.state.repository.get(account_id)
-    except Exception:  # noqa: BLE001 - 读不到就交给后续逻辑按 404 处理
-        return
-    if account.is_hosted:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"「{account.display_name}」归另一台机器，本机只有只读记录；"
-                "请在托管它的那台机器上操作"
-            ),
-        )
 
 
 @router.post("/accounts/{account_id}/restore", summary="从回收站恢复账号", tags=["账号"])
@@ -2922,7 +2859,6 @@ def switch_dry_run(request: Request, body: SwitchRequest) -> dict[str, Any]:
     保留的公开 HTTP 接口：`integrations/dsh` 等外部调用方用它先看计划再决定是否切换。
     前端切换弹层走 `migrationPreview`，但这里不能删 —— 外部调用方依赖它做干跑。
     """
-    _reject_hosted(request, body.accountId)
     try:
         scope = _resolve_scope(request, body)
         report = _engine(request).dry_run(scope, body.accountId, slot=body.slot)
@@ -2933,7 +2869,6 @@ def switch_dry_run(request: Request, body: SwitchRequest) -> dict[str, Any]:
 
 @router.post("/switch", summary="执行切换：确认退出、备份、原子写入、校验", tags=["切换"])
 def switch(request: Request, body: SwitchRequest) -> dict[str, Any]:
-    _reject_hosted(request, body.accountId)
     try:
         scope = _resolve_scope(request, body)
         # 迁移范围来自「设置 → 常规」的开关，切换时由后端读偏好决定复制哪几块数据。

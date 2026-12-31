@@ -35,11 +35,6 @@ function account(index: number, overrides: Partial<Account> = {}): Account {
     loginState: index % 9 === 0 ? "invalid" : index % 13 === 0 ? "expiring" : "valid",
     lastLoginProbeAt: null,
     loginProbeDetail: "",
-    // 这个用例只关心筛选口径：默认全是本机权威的号。
-    syncRole: "local",
-    syncPending: false,
-    syncOrigin: "",
-    syncSeenAt: null,
     lastUsedAt: new Date(Date.UTC(2026, 11, 1, 0, 0, index % 60)).toISOString(),
     createdAt: "2026-01-01T00:00:00Z",
     updatedAt: "2026-01-01T00:00:00Z",

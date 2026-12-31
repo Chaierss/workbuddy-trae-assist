@@ -892,7 +892,7 @@ function openJsonImport(): void {
 const confirm = reactive({
   open: false,
   busy: false,
-  mode: "" as "" | "delete" | "batch-delete" | "export" | "purge" | "purge-all" | "handoff",
+  mode: "" as "" | "delete" | "batch-delete" | "export" | "purge" | "purge-all",
   /** `purge` / `purge-all` 模式下装的是回收站里的行（RecycleBinAccount 是 Account 的子类型）。 */
   account: null as Account | null,
 });
@@ -2042,16 +2042,6 @@ function askDelete(account: Account): void {
   confirm.open = true;
 }
 
-/**
- * 移交：这个号从此归另一台机器，本机删掉凭据、只留只读卡。
- * 不做「搬迁凭据」——refreshToken 一次性轮转，复制出去等于给同一个号造两条血统。
- */
-function askHandoff(account: Account): void {
-  confirm.mode = "handoff";
-  confirm.account = account;
-  confirm.open = true;
-}
-
 async function onConfirm(): Promise<void> {
   const account = confirm.account;
   if (confirm.mode === "export") {
@@ -2098,21 +2088,6 @@ async function onConfirm(): Promise<void> {
       await Promise.all([loadRecycleBin(), refreshAll()]);
     } catch (error) {
       toastError(t("accounts.recycle.purgeFailed", { reason: (error as Error).message }));
-    } finally {
-      confirm.busy = false;
-    }
-    return;
-  }
-  if (confirm.mode === "handoff") {
-    if (!account) return;
-    confirm.busy = true;
-    try {
-      await api.handoffAccount(account.id);
-      toastSuccess(t("accounts.sync.handedOff", { name: account.displayName }));
-      confirm.open = false;
-      await refreshAll();
-    } catch (error) {
-      toastError((error as Error).message);
     } finally {
       confirm.busy = false;
     }
@@ -2199,14 +2174,6 @@ const confirmText = computed(() => {
           })
         : t("accounts.batchDelete.message", { count: selectedCount.value }),
       confirmText: t("accounts.batchDelete.confirm", { count: selectedCount.value }),
-      tone: "danger" as const,
-    };
-  }
-  if (confirm.mode === "handoff") {
-    return {
-      title: t("accounts.sync.handoffTitle"),
-      message: t("accounts.sync.handoffMessage", { name }),
-      confirmText: t("accounts.sync.handoffConfirm"),
       tone: "danger" as const,
     };
   }
@@ -2879,7 +2846,6 @@ const confirmText = computed(() => {
           class="h-full"
           @switch="(account) => openSwitch(account, 'manual')"
           @remove="askDelete"
-          @handoff="askHandoff"
           @toggle="toggleSelect"
           @edit-note="openNote"
           @filter="applyRisk"
