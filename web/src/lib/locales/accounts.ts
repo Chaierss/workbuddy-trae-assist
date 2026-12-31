@@ -86,7 +86,8 @@ export const accountsZh = {
   "accounts.poolIn": "一键入池",
   "accounts.clients.title": "客户端",
   "accounts.clients.notInstalled": "未安装",
-  "accounts.clients.serverless": "服务端部署，无需客户端",
+  "accounts.serverlessHint":
+    "服务端部署：账号用扫码登录或粘贴登录态导入；切号与会话同步在这台机器上不适用，需要它们请在装了客户端的电脑上用。",
   "accounts.clients.notRunning": "未运行",
   "accounts.clients.notLoggedIn": "未登录",
   "accounts.clients.locked": "运行中，退出后可入池",
@@ -627,7 +628,8 @@ export const accountsEn = {
   "accounts.poolIn": "Add to pool",
   "accounts.clients.title": "Clients",
   "accounts.clients.notInstalled": "not installed",
-  "accounts.clients.serverless": "server deployment; no client needed",
+  "accounts.serverlessHint":
+    "Server deployment: add accounts via QR sign-in or a pasted login state. Switching and session sync do not apply here — use a machine with the client installed for those.",
   "accounts.clients.notRunning": "not running",
   "accounts.clients.notLoggedIn": "not signed in",
   "accounts.clients.locked": "running; quit it to add to pool",

@@ -33,8 +33,25 @@ export const scope = ref("workbuddy-cn");
 export const scopes = ref<ScopeInfo[]>([]);
 export const detection = ref<Detection | null>(null);
 export const clientDetections = ref<ClientDetection[]>([]);
-/** 本机宿主：`desktop=false` 即服务端部署，切号 / 客户端同步按不可用处理。 */
+/** 本机宿主：`desktop=false` 表示系统本身不是桌面宿主（Windows / macOS 之外）。 */
 export const clientHost = ref<ClientHost | null>(null);
+
+/** 本机确实装了上游客户端（任意平台）。 */
+export const clientPresent = computed(() =>
+  clientDetections.value.some((item) => item.installed),
+);
+
+/**
+ * 服务端形态：不是桌面系统，而且确实没有可用客户端。
+ *
+ * 判定用「运行时事实」而不是「操作系统」：Linux 上装了客户端一样能切号、会话同步、
+ * 从客户端导入，按系统一刀切会把可用能力藏掉；反过来 Linux 服务器上这些入口
+ * （安装引导、启动客户端、从客户端导入、客户端设置）就不该出现。
+ * 号池、活动、用量、健康中心、网关不参与这一判定，两端都保留。
+ */
+export const serverlessHost = computed(
+  () => clientHost.value !== null && !clientHost.value.desktop && !clientPresent.value,
+);
 export const accounts = ref<Account[]>([]);
 export const credits = ref<Record<string, CreditInfo>>({});
 export const creditsLoading = ref(false);
@@ -311,9 +328,9 @@ export const clientRunning = computed(() => detection.value?.running === true);
 export const switchBlockedReason = computed(() => {
   if (!detection.value) return t("state.detecting");
   if (!detection.value.installed) {
-    // 服务端部署：没有也不该有本机客户端。别把用户引到「去设置装客户端」，
+    // 服务端形态：没有也不该有本机客户端。别把用户引到「去设置装客户端」，
     // 直接说明切号不可用、账号请用扫码或凭据导入。
-    if (clientHost.value && !clientHost.value.desktop) return t("state.serverNoClient");
+    if (serverlessHost.value) return t("state.serverNoClient");
     return t("state.clientMissing");
   }
   return null;
@@ -326,8 +343,8 @@ export const switchBlockedReason = computed(() => {
  */
 export const switchBlockedAction = computed<"redetect" | "settings" | null>(() => {
   if (!detection.value) return "redetect";
-  // 服务器上没有客户端可装，跳到「设置 → 环境」也解决不了，不给假动作。
-  if (clientHost.value && !clientHost.value.desktop) return null;
+  // 服务端形态没有客户端可装，跳到「设置 → 环境」也解决不了，不给假动作。
+  if (serverlessHost.value) return null;
   if (!detection.value.installed) return "settings";
   return null;
 });

@@ -12,10 +12,10 @@ import {
 } from "../../api";
 import {
   accounts as poolAccounts,
-  clientHost,
   loadPreferences,
   preferences as prefs,
   savePreferences,
+  serverlessHost,
 } from "../../stores/app";
 import { openSwitch, switchFlow } from "../../lib/switchFlow";
 import { t } from "../../lib/i18n";
@@ -56,12 +56,10 @@ const conversationsSupported = computed(() =>
 );
 
 /**
- * 服务端部署没有本机客户端：会话同步读的就是客户端本地库，这里一件也做不了。
+ * 服务端形态没有本机客户端：会话同步读的就是客户端本地库，这里一件也做不了。
  * 直接说清楚并关掉入口，比留一排永远失败（或空跑）的按钮好。
+ * `serverlessHost` 的判定收在 `stores/app.ts`：Linux 装了客户端一样要能用这一页。
  */
-const serverlessHost = computed(
-  () => clientHost.value !== null && !clientHost.value.desktop,
-);
 
 async function loadStatus(): Promise<void> {
   loading.value = true;

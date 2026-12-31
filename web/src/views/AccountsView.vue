@@ -64,7 +64,6 @@ import {
   activityPulse,
   attentionCount,
   clientDetections,
-  clientHost,
   credentialHealth,
   credentialIssueAccounts,
   credits,
@@ -79,6 +78,7 @@ import {
   refreshPool,
   refreshPoolLive,
   scopedPath,
+  serverlessHost,
   switchBlockedAction,
   switchBlockedReason,
   syncError,
@@ -1484,14 +1484,6 @@ const pendingClients = computed(() =>
   ),
 );
 /**
- * 服务端部署（Linux 服务器等）：本机没有上游桌面客户端，也不该引导去装。
- * 相关入口（下载 / 从客户端导入）统一按这一处判断收敛，避免各处口径漂移。
- */
-const serverlessHost = computed(
-  () => clientHost.value !== null && !clientHost.value.desktop,
-);
-
-/**
  * 旧目录里残留的另一份登录态：客户端 5.13 之后只认新目录，
  * 旧文件被谁写着都说明「两份登录态分叉」，切号看着成功、客户端不跟随多源于此。
  */
@@ -1517,6 +1509,9 @@ interface ClientRow {
 
 const clientRows = computed<ClientRow[]>(() => {
   const rows: ClientRow[] = [];
+  // 服务端形态：没有客户端可装、可启动、可入池，逐平台列一排「服务端部署」只是噪声。
+  // 这里整条收起，页面上改由一行说明代替（见模板 serverlessHint）。
+  if (serverlessHost.value) return rows;
   for (const client of clientDetections.value) {
     const base = {
       scope: client.scope,
@@ -1524,15 +1519,13 @@ const clientRows = computed<ClientRow[]>(() => {
       label: client.label || platformLabel(client.platform),
     };
     if (!client.installed) {
-      // 服务端部署没有桌面宿主：不提示下载，说明账号从哪来即可。
+      // 服务端形态已在上面整体返回，这里只会是「系统能装但还没装」。
       rows.push({
         ...base,
         tone: "normal",
-        status: serverlessHost.value
-          ? t("accounts.clients.serverless")
-          : t("accounts.clients.notInstalled"),
-        action: serverlessHost.value ? "" : client.downloadUrl ? "download" : "",
-        href: serverlessHost.value ? undefined : client.downloadUrl ?? undefined,
+        status: t("accounts.clients.notInstalled"),
+        action: client.downloadUrl ? "download" : "",
+        href: client.downloadUrl ?? undefined,
       });
       continue;
     }
@@ -2386,6 +2379,14 @@ const confirmText = computed(() => {
         </button>
       </div>
     </div>
+
+    <!-- 服务端形态：没有客户端可装 / 可启动，只留一句账号来源说明，不再逐平台列状态 -->
+    <p
+      v-else-if="serverlessHost"
+      class="mt-3 rounded-card border border-line bg-surface px-4 py-2.5 text-caption leading-relaxed text-muted"
+    >
+      {{ t("accounts.serverlessHint") }}
+    </p>
 
     <!-- 号池健康度：只留 4 个资产维度；凭据明细与今日活动的处置各去对应页面，
          号池不再长出第二套事件列表。 -->

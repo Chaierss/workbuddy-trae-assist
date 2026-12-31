@@ -11,6 +11,7 @@ import {
   loadPreferences,
   preferences as sharedPreferences,
   savePreferences,
+  serverlessHost,
 } from "../stores/app";
 import { t } from "./i18n";
 import { track } from "./metrics";
@@ -85,7 +86,8 @@ export const onboardingVisible = computed(() => {
   const prefs = onboardingPrefs.value;
   if (!prefs || prefs.onboardingDismissedAt) return false;
   const done = items.value.filter((item) => item.done).length;
-  return done < ONBOARDING_STEPS.length;
+  // 与服务端形态下实际展示的步骤数比较，而不是固定 6 步。
+  return done < items.value.length;
 });
 
 /** 四个步骤的当前态。`done` 每次由信号重算，避免持久化值与现实打架。 */
@@ -95,7 +97,10 @@ export const items = computed<OnboardingItem[]>(() => {
   const hasAccounts = accounts.value.length > 0;
   const installed = anyClientInstalled.value;
   const firstSwitch = Boolean(prefs?.firstSwitchAt);
-  const lastThreeDone = installed && hasAccounts && firstSwitch;
+  // 服务端形态没有「装客户端 / 首次切号」这两步，前序条件只看号池有没有账号。
+  const lastThreeDone = serverlessHost.value
+    ? hasAccounts
+    : installed && hasAccounts && firstSwitch;
 
   // checkin 默认已启用，用「历史里有记录」判断它跑过，而不是 enabled 字段。
   const checkinRan =
@@ -108,7 +113,7 @@ export const items = computed<OnboardingItem[]>(() => {
     saved.has("auto_run") ||
     scheduleTasks.value.some((task) => task.key === "activity_run" && task.enabled);
 
-  return [
+  const all: OnboardingItem[] = [
     {
       step: "install",
       title: t("onboarding.install.title"),
@@ -168,13 +173,19 @@ export const items = computed<OnboardingItem[]>(() => {
       locked: !(lastThreeDone && retentionDone && autoRunOn),
     },
   ];
+
+  // 服务端形态：安装客户端与首次切号在这台机器上不存在，整条去掉，
+  // 否则清单永远差两步，既完成不了也退不掉。
+  return serverlessHost.value
+    ? all.filter((item) => item.step !== "install" && item.step !== "first_switch")
+    : all;
 });
 
 export const completedCount = computed(() => items.value.filter((item) => item.done).length);
 export const progressLabel = computed(() =>
   t("onboarding.progress", {
     done: completedCount.value,
-    total: ONBOARDING_STEPS.length,
+    total: items.value.length,
   }),
 );
 

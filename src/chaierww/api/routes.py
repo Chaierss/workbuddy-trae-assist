@@ -1288,14 +1288,18 @@ def _import_scope(request: Request, scope: str | None) -> str:
     """
     if scope:
         return scope
+    installed = False
     for key, adapter in request.app.state.adapters.items():
-        if adapter.detect().logged_in:
+        status = adapter.detect()
+        if status.logged_in:
             return key
-    if not _client_host()["desktop"]:
-        # 服务端部署本来就没有客户端可登录：别让用户去装一个装不上的东西，
-        # 直接指向本工具自己的两个入口。
-        raise NotLoggedIn("没有检测到已登录的客户端；服务端部署请用扫码登录或粘贴登录态导入")
-    raise NotLoggedIn("没有检测到已登录的客户端，请先在客户端登录后再导入")
+        installed = installed or status.installed
+    # 装了客户端只是没登录：无论系统是不是桌面宿主，都让用户去客户端登录。
+    # 只有「这台机器本来就不该有客户端」的服务端形态，才改指本工具自己的两个入口
+    # （Linux 装了客户端、只是没登录时会走上面那条，不能再劝用户去装一个装不上的东西）。
+    if installed or _client_host()["desktop"]:
+        raise NotLoggedIn("没有检测到已登录的客户端，请先在客户端登录后再导入")
+    raise NotLoggedIn("没有检测到已登录的客户端；服务端部署请用扫码登录或粘贴登录态导入")
 
 
 @router.post("/accounts/import-json", summary="粘贴 JSON 导入账号（自动识别平台）", tags=["账号"])
